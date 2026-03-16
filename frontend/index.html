@@ -1,0 +1,835 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+  <link rel="icon" type="image/x-icon" href="/favicon.ico">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Capacity Intelligence Dashboard</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/css/styles.css"></head>
+<body>
+
+<!-- Loading overlay -->
+<div id="loadingOverlay">
+  <div class="loading-box">
+    <div class="spinner"></div>
+    <div>Loading capacity data…</div>
+  </div>
+</div>
+
+<!-- Error banner -->
+<div id="errorBanner" style="display:none;"></div>
+
+<!-- STICKY SHELL: header + method strip + kpis + filters all stick together -->
+<div id="stickyShell">
+
+<!-- HEADER -->
+<header>
+  <div>
+    <h1>FULFILLMENT NETWORK · <span>CAPACITY INTELLIGENCE</span></h1>
+    <div class="header-meta" id="headerMeta">Universe of Capacity + Historical Capacity · live from SQL Server</div>
+  </div>
+  <div style="display:flex;gap:12px;align-items:center;">
+    <span id="refreshedAt" class="refreshed-at">—</span>
+    <button id="btnRefresh" onclick="refreshData().then(payload => { setData(payload); initFilters(); applyFilters(); buildTrendChart(); buildRegionChart(); buildHistChart(); buildContractChart(); buildMerchantLeaderboard(); buildForecastPanel(); buildPipelinePanel(); buildOccupancyStory(); buildGrowthPanel(); buildAlertPanel(); })">
+      ↻ Refresh
+    </button>
+    <!-- Tools pill dropdown -->
+    <div id="toolsPill" style="position:relative;">
+      <button id="btnTools" onclick="toggleToolsMenu()" style="background:#2a2a27;color:#e8e6e1;border:1px solid #444;border-radius:20px;padding:7px 14px 7px 12px;font-family:'IBM Plex Mono',monospace;font-size:11px;font-weight:600;cursor:pointer;letter-spacing:0.3px;display:flex;align-items:center;gap:6px;">
+        <span>⚙</span> Tools <span id="toolsChevron" style="font-size:9px;transition:transform 0.15s;">▼</span>
+      </button>
+      <div id="toolsMenu" style="display:none;position:absolute;right:0;top:calc(100% + 6px);background:#1e1e1c;border:1px solid #333;border-radius:6px;min-width:180px;overflow:hidden;z-index:1000;box-shadow:0 4px 16px rgba(0,0,0,0.4);">
+        <button onclick="toggleExcelDiag();closeToolsMenu();" style="width:100%;background:none;border:none;border-bottom:1px solid #2a2a27;color:#e8e6e1;font-family:'IBM Plex Mono',monospace;font-size:11px;font-weight:500;cursor:pointer;padding:10px 16px;text-align:left;display:flex;align-items:center;gap:8px;" onmouseover="this.style.background='#2a2a27'" onmouseout="this.style.background='none'">
+          <span style="font-size:13px;">🗄</span> Data Freshness
+        </button>
+        <button onclick="toggleMbrPage();closeToolsMenu();" style="width:100%;background:none;border:none;border-bottom:1px solid #2a2a27;color:#e8e6e1;font-family:'IBM Plex Mono',monospace;font-size:11px;font-weight:500;cursor:pointer;padding:10px 16px;text-align:left;display:flex;align-items:center;gap:8px;" onmouseover="this.style.background='#2a2a27'" onmouseout="this.style.background='none'">
+          <span style="font-size:13px;">📋</span> MBR Scorecard
+        </button>
+        <button onclick="openBriefModal();closeToolsMenu();" style="width:100%;background:none;border:none;color:#e8e6e1;font-family:'IBM Plex Mono',monospace;font-size:11px;font-weight:500;cursor:pointer;padding:10px 16px;text-align:left;display:flex;align-items:center;gap:8px;" onmouseover="this.style.background='#2a2a27'" onmouseout="this.style.background='none'">
+          <span style="font-size:13px;">📄</span> Capacity Brief
+        </button>
+      </div>
+    </div>
+    <span class="badge" id="liveBadge">LIVE</span>
+  </div>
+</header>
+
+<!-- Excel Data Freshness Panel (collapsed by default) -->
+<div id="excelDiagPanel" style="display:none;background:#1a1a18;border-bottom:1px solid #333;padding:12px 16px;font-family:'IBM Plex Mono',monospace;"></div>
+
+<!-- Methodology strip -->
+<div class="method-strip">
+  <div class="method-item"><strong>Loc Cube Util</strong> = Total_cube_capacity_occupied ÷ Total_cube_capacity</div>
+  <div class="method-item"><strong>Product Cube %</strong> = Product_cube_stored ÷ Total_cube_capacity</div>
+  <div class="method-item"><strong>Loc Fill Rate</strong> = Occupied_reachable_locs ÷ Total_reachable_locs</div>
+  <div class="method-item"><strong>Outside Map</strong> = Product stored outside WMS mapped locations</div>
+  <div class="method-item"><strong>Sellable Cube</strong> = Product_cube_stored − Packaging_mat_cube</div>
+</div>
+
+<!-- KPIs -->
+<div class="kpi-row">
+  <div class="kpi"><div class="kpi-label">Active Sites</div><div class="kpi-value" id="kpiSites">—</div><div class="kpi-sub">with historical data</div></div>
+  <div class="kpi"><div class="kpi-label">Network Loc Cube Util</div><div class="kpi-value kv-green" id="kpiLocCube">—</div><div class="kpi-sub">network weighted average</div></div>
+  <div class="kpi"><div class="kpi-label">Network Loc Fill Rate</div><div class="kpi-value kv-blue" id="kpiLocFill">—</div><div class="kpi-sub">network weighted average</div></div>
+  <div class="kpi" style="cursor:pointer;" title="Sites where Loc Fill Rate ≥ 85% — click to filter bar chart">
+    <div class="kpi-label">At-Risk Sites</div>
+    <div class="kpi-value kv-red" id="kpiRisk">—</div>
+    <div class="kpi-sub">loc fill rate ≥ 85% · click to filter</div>
+  </div>
+  <div class="kpi"><div class="kpi-label">Outside-Map Sites</div><div class="kpi-value kv-purple" id="kpiOutside">—</div><div class="kpi-sub">product beyond mapped locs</div></div>
+  <div class="kpi"><div class="kpi-label">Network Sq Ft</div><div class="kpi-value" id="kpiSqft">—</div><div class="kpi-sub">filtered sites total</div></div>
+</div>
+
+<!-- Network situation narrative line -->
+<div id="networkNarrative" style="
+  font-family:'IBM Plex Mono',monospace;font-size:11px;font-weight:500;
+  color:#8a8880;padding:6px 16px 0;letter-spacing:0.2px;
+  border-top:1px solid #1e1e1c;margin:0 0 2px;
+"></div>
+
+<!-- Filters -->
+<div class="filters">
+  <div class="fg"><label>Region</label>
+    <select id="fRegion" onchange="applyFilters(); buildMerchantLeaderboard(); buildForecastPanel(); buildPipelinePanel(); buildOccupancyStory(); buildGrowthPanel(); buildContractChart();"><option value="">All Regions</option></select>
+  </div>
+  <div class="fdiv"></div>
+  <div class="fg"><label>FC Type</label>
+    <select id="fType" onchange="applyFilters()"><option value="">All Types</option></select>
+  </div>
+  <div class="fdiv"></div>
+  <div class="fg"><label>Country</label>
+    <select id="fCountry" onchange="applyFilters()"><option value="">All Countries</option></select>
+  </div>
+  <div class="fdiv"></div>
+  <div class="fg"><label>Outside Map</label>
+    <select id="fOutside" onchange="applyFilters()">
+      <option value="">All Sites</option>
+      <option value="yes">Outside Map Only</option>
+      <option value="no">No Outside Map</option>
+    </select>
+  </div>
+  <div class="fdiv"></div>
+  <div class="fg"><label>Bar Chart Metric</label>
+    <select id="fMetric" onchange="applyFilters()">
+      <option value="loc_cube_util_pct">Loc Cube Util %</option>
+      <option value="loc_fill_pct">Loc Fill Rate %</option>
+      <option value="product_cube_pct">Product Cube %</option>
+      <option value="dist_SKUs_sum">SKU Count</option>
+      <option value="Total_Sq_ft">Sq Ft</option>
+          <option value="cap_density">Cap Density (Total cu ft / sq ft)</option>
+          <option value="occ_density">Occ Density (Occupied cu ft / sq ft)</option>
+          <option value="prod_density">Prod Density (Product cu ft / sq ft)</option>
+          <option value="occ_prod_density">Prod Density (cu ft / sq ft)</option>
+    </select>
+  </div>
+</div>
+
+</div><!-- /stickyShell -->
+
+<!-- Charts grid -->
+<div class="grid">
+
+  <div class="panel full">
+    <div class="panel-title" id="barTitle">Location Cube Utilization % by Site — Latest Snapshot</div>
+    <div class="panel-sub">
+      Total_cube_capacity_occupied ÷ Total_cube_capacity ·
+      <span style="color:var(--red);font-weight:600;">■</span> ≥85% critical &nbsp;
+      <span style="color:var(--amber);font-weight:600;">■</span> 70–84% watch &nbsp;
+      <span style="color:var(--green);font-weight:600;">■</span> &lt;70% healthy &nbsp;
+      <span style="color:var(--purple);font-weight:600;">●</span> outside-map product
+    </div>
+    <div class="chart-wrap xtall"><canvas id="cBar" style="cursor:pointer;"></canvas></div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">Utilization Trend by Region</div>
+    <div class="panel-sub">Weighted avg % per region · monthly · <span style="font-weight:600;">click</span> to isolate · <span style="font-weight:600;">Ctrl+click</span> to multi-select · <span style="font-weight:600;">click again</span> to reset</div>
+    <div style="display:flex;gap:8px;margin-bottom:10px;">
+      <button class="tab-btn active-btn" onclick="setTrendMetric('loc_cube_util_pct',this)">Loc Cube Util</button>
+      <button class="tab-btn" onclick="setTrendMetric('loc_fill_pct',this)">Loc Fill Rate</button>
+      <button class="tab-btn" onclick="setTrendMetric('product_cube_pct',this)">Product Cube %</button>
+    </div>
+    <div class="chart-wrap"><canvas id="cTrend"></canvas></div>
+  </div>
+
+  <div class="panel right">
+    <div class="panel-title">Site Size vs Location Cube Utilization</div>
+    <div class="panel-sub">Bubble size = Sq Ft · colour = util tier (red/amber/green) · border = region · <strong>click bubble</strong> to drill down · <strong>legend click</strong> to isolate region</div>
+    <div class="chart-wrap"><canvas id="cScatter"></canvas></div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-title">Region Summary — Loc Cube Util vs Loc Fill Rate</div>
+    <div class="panel-sub">Weighted avg % per region · bars = loc cube util · line = loc fill rate</div>
+    <div class="chart-wrap"><canvas id="cRegion"></canvas></div>
+  </div>
+
+  <div class="panel right">
+    <div class="panel-title">Utilization Distribution — All Sites</div>
+    <div class="panel-sub">Loc cube util % (green) and loc fill rate % (blue) · distribution across all sites</div>
+    <div class="chart-wrap"><canvas id="cHist"></canvas></div>
+  </div>
+
+  <div class="panel full" style="padding-bottom:0;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+      <div>
+        <div class="panel-title">Site-Level Detail Table</div>
+        <div class="panel-sub">Latest snapshot per site · click column headers to sort · ● = outside-map product present</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button onclick="toggleTable()" id="btnExpandTable" style="background:#2a2a27;color:#8a8880;border:1px solid #2a2a27;padding:6px 14px;border-radius:3px;font-family:'IBM Plex Mono',monospace;font-size:11px;font-weight:600;cursor:pointer;">
+          ⤢ Expand
+        </button>
+        <button id="btnExport" onclick="exportToExcel()" style="background:#22c55e;color:#fff;border:none;padding:6px 14px;border-radius:3px;font-family:'IBM Plex Mono',monospace;font-size:11px;font-weight:600;cursor:pointer;letter-spacing:0.5px;">
+          ↓ Export Excel
+        </button>
+      </div>
+    </div>
+    <div class="tbl-wrap" id="tblWrap" style="max-height:340px;overflow-y:auto;transition:max-height 0.3s ease;">
+      <table>
+        <thead><tr>
+          <th data-sort="SiteName"                  onclick="onSortChange(this.dataset.sort)">Site ↕</th>
+          <th data-sort="regionname"                onclick="onSortChange(this.dataset.sort)">Region ↕</th>
+          <th data-sort="FulfillmentCenterTypeDesc" onclick="onSortChange(this.dataset.sort)">FC Type ↕</th>
+          <th data-sort="Country"                   onclick="onSortChange(this.dataset.sort)">Country ↕</th>
+          <th data-sort="loc_cube_util_pct"         onclick="onSortChange(this.dataset.sort)" class="sorted">Loc Cube Util ① ↕</th>
+          <th data-sort="loc_fill_pct"              onclick="onSortChange(this.dataset.sort)">Loc Fill Rate ② ↕</th>
+          <th data-sort="product_cube_pct"          onclick="onSortChange(this.dataset.sort)">Product Cube % ③ ↕</th>
+          <th data-sort="Outside_map_cube"          onclick="onSortChange(this.dataset.sort)">Outside Map ④ ↕</th>
+          <th data-sort="Sellable_product_cube"     onclick="onSortChange(this.dataset.sort)">Sellable Cube ↕</th>
+          <th data-sort="dist_SKUs_sum"             onclick="onSortChange(this.dataset.sort)">SKUs (zonal) ↕</th>
+          <th data-sort="Total_Sq_ft"               onclick="onSortChange(this.dataset.sort)">Total Sq Ft ↕</th>
+          <th title="Product cube stored ÷ sq ft">Prod Density ↕</th>
+          <th title="Product cube stored ÷ sq ft · product loading per floor area">Prod Density ↕</th>
+          <th data-sort="FMS_LiveDate"              onclick="onSortChange(this.dataset.sort)">FMS Live ↕</th>
+          <th>SC Status</th>
+          <th>Temp Ctrl</th>
+          <th>DG</th>
+          <th>Haz</th>
+        </tr></thead>
+        <tbody id="tBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+</div>
+
+<!-- NETWORK ACTIVITY PANEL: WoW Story + Merchant Detail -->
+<div class="panel-row" style="padding:0 16px 16px;">
+  <div class="panel full" id="networkActivityPanel">
+
+    <!-- Shared header + region filter -->
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">
+      <div>
+        <div class="panel-title">Network Activity · WoW Occupancy Story &amp; Merchant Detail</div>
+        <div class="panel-sub" id="networkActivitySub">Region WoW movement · who added or released locations · which merchants are filling the network</div>
+      </div>
+      <select id="osRegion" onchange="buildOccupancyStory();buildMerchantLeaderboard();"
+        style="font-family:'IBM Plex Mono',monospace;font-size:11px;padding:4px 8px;border:1px solid #2a2a27;border-radius:3px;background:#161614;">
+        <option value="">All Regions</option>
+      </select>
+    </div>
+
+    <!-- Tab bar -->
+    <div style="display:flex;border-bottom:1px solid #2a2a27;margin-bottom:16px;">
+      <button id="naTab1" onclick="setNetworkActivityTab('story',this)"
+        style="font-family:'IBM Plex Mono',monospace;font-size:11px;padding:7px 18px;border:none;border-bottom:3px solid #1d4ed8;background:transparent;color:#1d4ed8;font-weight:700;cursor:pointer;margin-bottom:-2px;">
+        📊 WoW Story
+      </button>
+      <button id="naTab2" onclick="setNetworkActivityTab('merchants',this)"
+        style="font-family:'IBM Plex Mono',monospace;font-size:11px;padding:7px 18px;border:none;border-bottom:3px solid transparent;background:transparent;color:#8a8880;cursor:pointer;margin-bottom:-2px;">
+        🏪 Merchant Detail
+      </button>
+    </div>
+
+    <!-- TAB 1: WoW Story -->
+    <div id="naStoryPanel">
+      <div style="margin-bottom:10px;">
+        <select id="osView" onchange="buildOccupancyStory()"
+          style="font-family:'IBM Plex Mono',monospace;font-size:11px;padding:4px 8px;border:1px solid #2a2a27;border-radius:3px;background:#161614;">
+          <option value="auto">↕ Auto (by region)</option>
+          <option value="locs_released">↓ Locs Released</option>
+          <option value="locs_added">↑ Locs Added</option>
+          <option value="cube_dropped">↓ Cube Dropped</option>
+          <option value="cube_added">↑ Cube Added</option>
+        </select>
+      </div>
+      <div id="occupancyStoryBody"></div>
+    </div>
+
+    <!-- TAB 2: Merchant Detail -->
+    <div id="naMerchantsPanel" style="display:none;">
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px;">
+
+        <!-- FC multi-select -->
+        <div class="ml-multisel" id="mlFcWrap">
+          <button class="ml-multisel-btn" id="mlFcBtn" onclick="toggleMlDropdown('mlFcMenu',this)">
+            FC <span class="ml-multisel-count" id="mlFcCount"></span> ▾
+          </button>
+          <div class="ml-multisel-menu" id="mlFcMenu" style="width:220px;max-height:260px;">
+            <input type="text" placeholder="Search FC…" oninput="filterMlDropdown('mlFcMenu',this.value)"
+              style="width:calc(100% - 16px);margin:6px 8px 4px;padding:4px 6px;font-family:IBM Plex Mono,monospace;font-size:10px;border:1px solid #2a2a27;border-radius:2px;">
+            <label class="ml-multisel-item ml-select-all">
+              <input type="checkbox" id="mlFcAll" checked onchange="mlSelectAll('mlFcMenu','mlFc',this)"> All FCs
+            </label>
+            <div class="ml-multisel-divider"></div>
+          </div>
+        </div>
+
+        <select id="mlSegFilter" onchange="buildMerchantLeaderboard()" style="font-family:'IBM Plex Mono',monospace;font-size:11px;padding:4px 8px;border:1px solid #2a2a27;border-radius:3px;background:#161614;">
+          <option value="">All Segments</option>
+          <option value="SMB">SMB</option><option value="Mid-Market">Mid-Market</option>
+          <option value="Enterprise">Enterprise</option><option value="Strategic">Strategic</option>
+          <option value="Micro">Micro</option><option value="Small">Small</option>
+        </select>
+        <select id="mlIppFilter" onchange="buildMerchantLeaderboard()" style="font-family:'IBM Plex Mono',monospace;font-size:11px;padding:4px 8px;border:1px solid #2a2a27;border-radius:3px;background:#161614;">
+          <option value="">IPP + Non-IPP</option>
+          <option value="IPP">IPP Only</option><option value="Non-IPP">Non-IPP Only</option>
+        </select>
+        <select id="mlSortBy" onchange="buildMerchantLeaderboard()" style="font-family:'IBM Plex Mono',monospace;font-size:11px;padding:4px 8px;border:1px solid #2a2a27;border-radius:3px;background:#161614;">
+          <option value="cube">Sort: Cube</option><option value="locs">Sort: Locations</option>
+          <option value="units">Sort: Units</option><option value="growth">Sort: Growth ▲</option>
+        </select>
+        <select id="mlCatFilter" onchange="buildMerchantLeaderboard()" style="font-family:'IBM Plex Mono',monospace;font-size:11px;padding:4px 8px;border:1px solid #2a2a27;border-radius:3px;background:#161614;">
+          <option value="">All Categories</option>
+        </select>
+        <input id="mlSearch" type="text" placeholder="Search merchant…" oninput="buildMerchantLeaderboard()"
+          style="font-family:'IBM Plex Mono',monospace;font-size:11px;padding:4px 8px;border:1px solid #2a2a27;border-radius:3px;width:160px;">
+        <div style="display:flex;align-items:center;gap:8px;margin-left:auto;">
+          <span id="merchantLeaderSub" style="font-family:'IBM Plex Mono',monospace;font-size:10px;color:#9ca3af;"></span>
+          <button onclick="exportLeaderboard()" style="background:#22c55e;color:#fff;border:none;padding:5px 12px;border-radius:3px;font-family:'IBM Plex Mono',monospace;font-size:11px;font-weight:600;cursor:pointer;white-space:nowrap;">↓ Export CSV</button>
+        </div>
+      </div>
+      <div id="merchantLeaderBody" style="max-height:520px;overflow-y:auto;margin-top:8px;"></div>
+    </div>
+
+  </div>
+</div>
+
+
+<!-- CAPACITY FORECAST PANEL — dark theme -->
+<div class="panel-row" style="padding:0 16px 16px;">
+  <div class="panel full" id="forecastPanel">
+    <!-- Header -->
+    <div class="fc-header">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;padding-bottom:14px;">
+        <div>
+          <h2>Capacity Forecast · Which Sites Need Attention and When</h2>
+          <div class="fc-sub" id="forecastSub">Loc Fill Rate % · 90-day weighted regression · adjusted for inbound WROs + outbound depletion</div>
+        </div>
+        <div style="display:flex;gap:8px;">
+        </div>
+      </div>
+      <!-- KPI strip -->
+      <div class="fc-kpi-strip" id="fcKpiStrip"></div>
+    </div>
+
+    <!-- Filters -->
+    <div class="fc-filters">
+      <label>SORT:</label>
+      <button class="fc-sort-btn active" data-sort="d85" onclick="setFcSort(this)" title="Sort by days until Loc Fill Rate hits 85%">Days to 85%</button>
+      <button class="fc-sort-btn" data-sort="d90" onclick="setFcSort(this)" title="Sort by days until Loc Fill Rate hits 90%">Days to 90%</button>
+      <button class="fc-sort-btn" data-sort="util" onclick="setFcSort(this)" title="Sort by current Loc Fill Rate %">Fill Rate</button>
+      <button class="fc-sort-btn" data-sort="slope" onclick="setFcSort(this)" title="Sort by fill speed (%/week)">Fill Speed</button>
+      <button class="fc-sort-btn" data-sort="inbound" onclick="setFcSort(this)" title="Sort by inbound WRO pressure">Inbound Pressure</button>
+      <span style="width:1px;height:16px;background:#2a2a27;margin:0 6px;"></span>
+      <label style="display:flex;align-items:center;gap:4px;color:#8a8880;">
+        <input type="checkbox" id="fcOnlyFilling" onchange="buildForecastPanel()" checked> Filling only
+      </label>
+      <button onclick="exportForecast()" class="fc-export-btn">↓ Export CSV</button>
+    </div>
+
+    <!-- Column headers -->
+    <div class="fc-col-headers">
+      <div class="fc-col-hdr">SITE</div>
+      <div class="fc-col-hdr" title="Loc Fill Rate % — Occupied reachable locations ÷ Total reachable locations. Primary metric for usable space pressure.">LOC FILL RATE</div>
+      <div class="fc-col-hdr center" title="Sparkline of Loc Fill Rate % over the last 14 days">14D TREND</div>
+      <div class="fc-col-hdr center" title="Rate of change in Loc Fill Rate — %/week, 90-day weighted regression">FILL SPEED (%/wk)</div>
+      <div class="fc-col-hdr center" title="Days until Loc Fill Rate hits 85%">→ 85%</div>
+      <div class="fc-col-hdr center" title="Days until Loc Fill Rate hits 90%">→ 90%</div>
+      <div class="fc-col-hdr center" title="Days until Loc Fill Rate hits 100%">→ 100%</div>
+    </div>
+
+    <!-- Body -->
+    <div id="forecastBody" style="max-height:580px;overflow-y:auto;"></div>
+
+    <!-- Footer legend -->
+    <div class="fc-footer">
+      <div class="fc-legend"><div class="fc-legend-dot" style="background:#ef4444;"></div> AT CAPACITY / CRITICAL</div>
+      <div class="fc-legend"><div class="fc-legend-dot" style="background:#f59e0b;"></div> APPROACHING 85%</div>
+      <div class="fc-legend"><div class="fc-legend-dot" style="background:#d97706;"></div> FILLING STEADILY</div>
+      <div class="fc-legend"><div class="fc-legend-dot" style="background:#22c55e;"></div> HEALTHY / DECLINING</div>
+      <div style="margin-left:auto;display:flex;gap:12px;">
+        <div class="fc-legend"><div class="fc-legend-dot" style="background:rgba(239,68,68,0.7);border:1px solid #ef4444;"></div> Backdated WRO</div>
+        <div class="fc-legend"><div class="fc-legend-dot" style="background:rgba(59,130,246,0.55);"></div> Future WRO</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- MERCHANT PIPELINE PANEL -->
+<div class="panel-row" style="padding:0 16px 16px;">
+  <div class="panel full" id="pipelinePanel">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px;">
+      <div>
+        <div class="panel-title">Merchant Pipeline · Incoming Demand by FC</div>
+        <div class="panel-sub" id="pipelineSub">JIRA tickets + Salesforce opportunities → FC impact</div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+        <select id="pipelineStageFilter" onchange="buildPipelinePanel()" style="background:var(--panel2);color:var(--fg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;font-size:10px;font-family:'IBM Plex Mono',monospace;">
+          <option value="">All Stages</option>
+        </select>
+        <select id="pipelineFcFilter" onchange="buildPipelinePanel()" style="background:var(--panel2);color:var(--fg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;font-size:10px;font-family:'IBM Plex Mono',monospace;">
+          <option value="">All FCs / Regions</option>
+        </select>
+        <button onclick="_pipelineData=null;buildPipelinePanel()" style="background:var(--panel2);color:var(--muted);border:1px solid var(--border);border-radius:4px;padding:4px 10px;font-size:10px;font-family:'IBM Plex Mono',monospace;cursor:pointer;">Refresh</button>
+      </div>
+    </div>
+    <div id="pipelineKpis" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px;"></div>
+    <div id="pipelineBody" style="max-height:500px;overflow-y:auto;"></div>
+  </div>
+</div>
+
+<!-- NETWORK GROWTH PLAN PANEL -->
+<div class="panel-row" style="padding:0 16px 16px;">
+  <div class="panel full" id="networkGrowthPanel">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;flex-wrap:wrap;gap:8px;">
+      <div>
+        <div class="panel-title">Network Growth Plan · Is Capacity Supply Keeping Up with Demand?</div>
+        <div class="panel-sub" id="growthPlanSub">2024–2028 · Existing + New Launches + Closures</div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center;">
+<div id="gpLocType" style="display:flex;gap:4px;align-items:center;">
+          <span style="font-size:9px;color:#9ca3af;font-family:'IBM Plex Mono',monospace;text-transform:uppercase;margin-right:2px;">Type</span>
+          <button class="loc-pill" data-val="SFN"         onclick="toggleLocPill(this)" style="background:#2a2a27;border:1px solid #d1d5db;color:#8a8880;padding:3px 8px;border-radius:2px;font-family:'IBM Plex Mono',monospace;font-size:10px;cursor:pointer;white-space:nowrap;">SFN</button>
+          <button class="loc-pill" data-val="Hub"         onclick="toggleLocPill(this)" style="background:#2a2a27;border:1px solid #d1d5db;color:#8a8880;padding:3px 8px;border-radius:2px;font-family:'IBM Plex Mono',monospace;font-size:10px;cursor:pointer;white-space:nowrap;">Hub</button>
+          <button class="loc-pill" data-val="Sort Center" onclick="toggleLocPill(this)" style="background:#2a2a27;border:1px solid #d1d5db;color:#8a8880;padding:3px 8px;border-radius:2px;font-family:'IBM Plex Mono',monospace;font-size:10px;cursor:pointer;white-space:nowrap;">Sort Center</button>
+          <button class="loc-pill" data-val="SIC"         onclick="toggleLocPill(this)" style="background:#2a2a27;border:1px solid #d1d5db;color:#8a8880;padding:3px 8px;border-radius:2px;font-family:'IBM Plex Mono',monospace;font-size:10px;cursor:pointer;white-space:nowrap;">SIC</button>
+        </div>
+        <select id="gpHorizon" onchange="buildGrowthPanel()" style="font-family:'IBM Plex Mono',monospace;font-size:11px;padding:4px 8px;border:1px solid #2a2a27;border-radius:3px;background:#161614;">
+          <option value="90">Next 90 days</option>
+          <option value="180">Next 180 days</option>
+          <option value="365" selected>Next 12 months</option>
+          <option value="999">All upcoming</option>
+        </select>
+      </div>
+    </div>
+    <!-- Sq Ft chart -->
+    <div style="height:220px;margin-bottom:20px;"><canvas id="cSqFtGrowth"></canvas></div>
+    <!-- KPI pills -->
+    <div id="growthKpis" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px;"></div>
+    <!-- Launch + Closures side by side -->
+    <div style="display:flex;gap:16px;flex-wrap:wrap;">
+      <div style="flex:1;min-width:400px;">
+        <div style="font-size:9px;color:#9ca3af;font-family:'IBM Plex Mono',monospace;font-weight:500;letter-spacing:0.5px;margin-bottom:6px;">UPCOMING LAUNCHES</div>
+        <div id="launchTimelineBody" style="max-height:380px;overflow-y:auto;"></div>
+      </div>
+      <div style="flex:1;min-width:400px;">
+        <div style="font-size:9px;color:#9ca3af;font-family:'IBM Plex Mono',monospace;font-weight:500;letter-spacing:0.5px;margin-bottom:6px;">CLOSURES &amp; CONTRACT EXITS</div>
+        <div id="closureTimelineBody" style="max-height:380px;overflow-y:auto;"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+
+<!-- ALERT PANEL -->
+<div class="panel-row" style="padding:0 16px 16px;">
+  <div class="panel full">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+      <div>
+        <div class="panel-title">Capacity Alerts <span id="alertBadge">0</span></div>
+        <div class="panel-sub">What needs action now · space pressure · consolidation · rebalance · click any row to drill in</div>
+      </div>
+      <button onclick="buildAlertPanel()" style="background:var(--panel2);color:var(--text);border:1px solid var(--border);padding:5px 12px;border-radius:3px;font-family:'IBM Plex Mono',monospace;font-size:11px;cursor:pointer;">↻ Recompute</button>
+    </div>
+    <div id="alertPanel" style="max-height:500px;overflow-y:auto;border:1px solid var(--border);border-radius:4px;margin-top:8px;">
+      <div style="padding:24px;text-align:center;color:#9ca3af;font-family:'IBM Plex Mono',monospace;font-size:11px;">Hit Refresh to compute alerts</div>
+    </div>
+  </div>
+</div>
+
+<!-- CONTRACT EXIT RISK PANEL -->
+<div class="panel-row" style="padding:0 16px 16px;">
+  <div class="panel full">
+    <div class="panel-title">Contract / Exit Risk Radar</div>
+    <div class="panel-sub">Sites with known contract end dates · bubble size = Sq Ft · Y = Loc Cube Util · colour = urgency · sites expiring within 90 days highlighted</div>
+    <div class="chart-wrap" style="height:320px;"><canvas id="cContract"></canvas></div>
+  </div>
+</div>
+
+<!-- MBR Scorecard Page -->
+<div id="mbrPage" style="display:none;background:#1e1e1c;min-height:80vh;border-top:3px solid #6366f1;"></div>
+
+<footer>
+  ① Loc Cube Util = Total_cube_capacity_occupied ÷ Total_cube_capacity — WMS location occupancy (bounded ≤100%). &nbsp;|&nbsp;
+  ② Loc Fill Rate = Occupied_reachable_locs ÷ Total_reachable_locs. &nbsp;|&nbsp;
+  ③ Product Cube % = Product_cube_stored ÷ Total_cube_capacity (can exceed 100%). &nbsp;|&nbsp;
+  ④ Outside Map = CubeStoredOutsideMap. &nbsp;|&nbsp;
+  SKUs summed across storage zones — may include cross-zone duplicates.
+</footer>
+
+<!-- JS: load order matters — api → filters → charts → table → init -->
+<script src="/static/js/api.js"></script>
+<script src="/static/js/alerts.js"></script>
+<script src="/static/js/alert_panel.js"></script>
+<script src="/static/js/filters.js"></script>
+<script src="/static/js/charts.js"></script>
+<script src="/static/js/table.js"></script>
+<script src="/static/js/mbr.js"></script>
+<script src="/static/js/brief.js"></script>
+<script>
+  // ── Forecast panel helpers ──────────────────────────────────────
+  function setFcSort(el) {
+    document.querySelectorAll('.fc-sort-btn').forEach(b => b.classList.remove('active'));
+    el.classList.add('active');
+    buildForecastPanel();
+  }
+  function toggleFcDetail(rowId, siteName) {
+    const el = document.getElementById(rowId);
+    if (!el) return;
+    if (el.style.display !== 'none') {
+      el.style.display = 'none';
+      el.innerHTML = '';
+      return;
+    }
+    const s = (ALL_SITES || []).find(x => x.SiteName === siteName);
+    if (!s) return;
+
+    const fmtCube = v => v >= 1e6 ? (v/1e6).toFixed(2)+'M cu' : (v/1e3).toFixed(1)+'K cu';
+    const fmtUnits = v => v >= 1e6 ? (v/1e6).toFixed(1)+'M' : v >= 1e3 ? (v/1e3).toFixed(0)+'K' : (v||0).toFixed(0);
+
+    // WRO data
+    const wroRows = (_inboundWroData || []).filter(r => r.SiteName === siteName);
+    const todayStr = new Date().toISOString().slice(0,10);
+    const backdatedCube = wroRows.filter(r => (r.Date||'').slice(0,10) < todayStr).reduce((a,r) => a + (r.Inbound_Cube||0), 0);
+    const futureCube = wroRows.filter(r => (r.Date||'').slice(0,10) >= todayStr && (r.Date||'').slice(0,4) !== '9999').reduce((a,r) => a + (r.Inbound_Cube||0), 0);
+    const totalWroCube = backdatedCube + futureCube;
+    const backdatedPct = totalWroCube > 0 ? ((backdatedCube / totalWroCube) * 100).toFixed(0) : 0;
+
+    const cap = s.Total_cube_capacity || s.Occ_loc_cube || 1;
+    const stored = s.Product_cube_stored || s.Occ_loc_cube || 0;
+    const fillRate = s.loc_fill_pct || '—';
+
+    // Outbound forecast data
+    const fcId = s.FulfillmentCenterId ? String(Math.round(s.FulfillmentCenterId)) : null;
+    const ufData = window._unitForecastData || [];
+    const fcUnitRows = fcId ? ufData.filter(r => r.FC_Id != null && String(Math.round(r.FC_Id)) === fcId) : [];
+    const futureUnits = fcUnitRows
+      .filter(r => (r.Date||'').slice(0,10) >= todayStr)
+      .sort((a,b) => (a.Date||'') > (b.Date||'') ? 1 : -1);
+    const totalFcstUnits = futureUnits.reduce((s,r) => s + (r.Total_Forecasted_Units||0), 0);
+    const fcstDays = futureUnits.length;
+    const dailyAvgUnits = fcstDays > 0 ? totalFcstUnits / fcstDays : 0;
+
+    // Build a mini weekly outbound chart (last/next 4 weeks)
+    const weekBuckets = {};
+    futureUnits.slice(0, 56).forEach(r => {
+      const d = new Date(r.Date + 'T12:00:00');
+      const sun = new Date(d); sun.setDate(d.getDate() - d.getDay());
+      const wk = sun.toISOString().slice(0,10);
+      if (!weekBuckets[wk]) weekBuckets[wk] = { units: 0, days: 0 };
+      weekBuckets[wk].units += (r.Total_Forecasted_Units || 0);
+      weekBuckets[wk].days += 1;
+    });
+    const outWeeks = Object.entries(weekBuckets).sort((a,b) => a[0] > b[0] ? 1 : -1).slice(0, 8);
+    const maxWkUnits = outWeeks.length ? Math.max(...outWeeks.map(w => w[1].units)) : 0;
+    let outboundBarsHtml = '';
+    if (outWeeks.length) {
+      outboundBarsHtml = '<div style="display:flex;gap:3px;align-items:flex-end;height:40px;margin-top:8px;">' +
+        outWeeks.map(([wk, d]) => {
+          const h = maxWkUnits > 0 ? Math.max(4, (d.units / maxWkUnits) * 36) : 4;
+          return '<div title="' + wk + ': ' + fmtUnits(d.units) + ' units/wk" style="width:16px;height:' + h.toFixed(0) + 'px;border-radius:2px;background:rgba(34,197,94,0.5);"></div>';
+        }).join('') +
+        '</div><div style="font-size:8px;color:#5a5953;margin-top:2px;font-family:\'IBM Plex Mono\',monospace;">Weekly outbound forecast (next 8 wks)</div>';
+    }
+
+    // Cube per unit for context
+    const siteHistRows = (SITE_HISTORY || []).filter(d => d.SiteName === siteName);
+    const latestCpu = siteHistRows.filter(r => r.reachable_cube_per_unit > 0)
+      .sort((a,b) => b.weekstart > a.weekstart ? 1 : -1)[0];
+    const cubePerUnit = latestCpu ? latestCpu.reachable_cube_per_unit : 0.03;
+    const outboundCubePerDay = dailyAvgUnits * cubePerUnit;
+    const outboundPctPerDay = cap > 0 ? (outboundCubePerDay / cap * 100) : 0;
+
+    el.style.display = 'block';
+    el.innerHTML = '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:0 24px 14px;">' +
+      // Card 1: Storage + Inbound side by side
+      '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">' +
+        '<div class="fc-detail-card">' +
+          '<div class="fc-detail-title">STORAGE POSITION</div>' +
+          '<div class="fc-detail-grid">' +
+            '<div><div class="fc-detail-label">Total Capacity</div><div class="fc-detail-value" style="color:#e8e6e1;">' + fmtCube(cap) + '</div></div>' +
+            '<div><div class="fc-detail-label">Product Stored</div><div class="fc-detail-value" style="color:#e8e6e1;">' + fmtCube(stored) + '</div></div>' +
+            '<div><div class="fc-detail-label">Loc Cube Util</div><div class="fc-detail-value" style="color:' + ((s.loc_cube_util_pct||0) >= 85 ? '#ef4444' : '#e8e6e1') + ';">' + (s.loc_cube_util_pct||0).toFixed(1) + '%</div></div>' +
+            '<div><div class="fc-detail-label">Loc Fill Rate</div><div class="fc-detail-value" style="color:#e8e6e1;">' + (typeof fillRate === 'number' ? fillRate.toFixed(1)+'%' : fillRate) + '</div></div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="fc-detail-card">' +
+          '<div class="fc-detail-title">INBOUND WRO PRESSURE</div>' +
+          '<div class="fc-detail-grid">' +
+            '<div><div class="fc-detail-label">Open WROs</div><div class="fc-detail-value" style="color:#e8e6e1;">' + wroRows.length + '</div></div>' +
+            '<div><div class="fc-detail-label">Future Cube</div><div class="fc-detail-value" style="color:#06b6d4;">' + fmtCube(futureCube) + '</div></div>' +
+            '<div><div class="fc-detail-label">Backdated Cube</div><div class="fc-detail-value" style="color:#ef4444;">' + fmtCube(backdatedCube) + '</div></div>' +
+            '<div><div class="fc-detail-label">% Backdated</div><div class="fc-detail-value" style="color:' + (backdatedPct > 40 ? '#ef4444' : '#8a8880') + ';">' + backdatedPct + '%</div></div>' +
+          '</div>' +
+          (backdatedPct > 30 ? '<div class="fc-backdated-warn">⚠ High backdated WRO — backlog spread across 14 days in slope calculation</div>' : '') +
+        '</div>' +
+      '</div>' +
+      // Card 2: Outbound forecast — big card
+      '<div class="fc-detail-card" style="border-left:2px solid #22c55e44;">' +
+        '<div class="fc-detail-title" style="color:#22c55e;">OUTBOUND FORECAST (DEPLETION)</div>' +
+        (fcUnitRows.length > 0 ?
+          '<div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">' +
+            '<div><div class="fc-detail-label">Forecast Horizon</div><div class="fc-detail-value" style="color:#e8e6e1;">' + fcstDays + ' days</div></div>' +
+            '<div><div class="fc-detail-label">Total Fcst Units</div><div class="fc-detail-value" style="color:#22c55e;">' + fmtUnits(totalFcstUnits) + '</div></div>' +
+            '<div><div class="fc-detail-label">Daily Avg Units</div><div class="fc-detail-value" style="color:#22c55e;">' + fmtUnits(dailyAvgUnits) + '/day</div></div>' +
+            '<div><div class="fc-detail-label">Cube/Unit</div><div class="fc-detail-value" style="color:#e8e6e1;">' + cubePerUnit.toFixed(4) + ' cu ft</div></div>' +
+            '<div><div class="fc-detail-label">Outbound Cube/Day</div><div class="fc-detail-value" style="color:#22c55e;">' + fmtCube(outboundCubePerDay) + '/day</div></div>' +
+            '<div><div class="fc-detail-label">Depletion Rate</div><div class="fc-detail-value" style="color:#22c55e;font-weight:700;">' + outboundPctPerDay.toFixed(3) + '%/day</div></div>' +
+          '</div>' +
+          '<div style="margin-top:8px;padding:6px 10px;background:rgba(34,197,94,0.06);border:1px solid rgba(34,197,94,0.15);border-radius:4px;font-size:10px;color:#8a8880;font-family:\'IBM Plex Mono\',monospace;line-height:1.6;">' +
+            'Outbound ships <span style="color:#22c55e;font-weight:600;">' + fmtUnits(dailyAvgUnits) + ' units/day</span> × ' +
+            '<span style="color:#e8e6e1;">' + cubePerUnit.toFixed(4) + ' cu ft/unit</span> = ' +
+            '<span style="color:#22c55e;font-weight:600;">' + fmtCube(outboundCubePerDay) + '/day</span> leaving the site. ' +
+            'This reduces fill pressure by <span style="color:#22c55e;font-weight:700;">' + (outboundPctPerDay * 7).toFixed(2) + '%/wk</span> of total capacity.' +
+          '</div>' +
+          outboundBarsHtml
+        :
+          '<div style="padding:12px 0;color:#5a5953;font-size:11px;font-family:\'IBM Plex Mono\',monospace;">' +
+            'No outbound forecast data for this site (FC ID: ' + (fcId || 'unmapped') + ')' +
+          '</div>'
+        ) +
+      '</div>' +
+    '</div>';
+  }
+
+  // ── Bootstrap: fetch data then render everything ──────────────
+  (async () => {
+    // Safety net: dismiss loading overlay after 15s even if fetch hangs
+    const safetyTimer = setTimeout(() => {
+      showLoadingState(false);
+      showError("Backend not responding — is uvicorn running on :8000?");
+    }, 15000);
+    try {
+      // Load site directory in parallel — non-blocking, used for status flags
+      loadSiteDirectory();
+      const payload = await loadDashboard();
+      clearTimeout(safetyTimer);
+      _currentSource = payload.data_source;
+      setData(payload);
+      initFilters();
+      applyFilters();
+      buildTrendChart();
+      buildRegionChart();
+      buildHistChart();
+      buildContractChart();
+      buildMerchantLeaderboard();
+      buildForecastPanel();
+      buildPipelinePanel();
+      buildOccupancyStory();
+      buildGrowthPanel();
+      buildAlertPanel();
+      // If loaded from Excel, start polling for live data
+      if (payload.data_source !== "live") {
+        startLivePoller();
+      }
+    } catch (err) {
+      clearTimeout(safetyTimer);
+      showLoadingState(false);
+      console.error("Dashboard failed to load:", err);
+    }
+  })();
+
+function toggleMbrPage() {
+  const mbr  = document.getElementById('mbrPage');
+  const btn  = document.getElementById('btnMbr');
+  const grid = document.querySelector('.grid');
+  const stickyShell = document.getElementById('stickyShell');
+  const showing = mbr.style.display !== 'none';
+  mbr.style.display   = showing ? 'none' : 'block';
+  if (grid) grid.style.display = showing ? '' : 'none';
+  // hide other sections too
+  document.querySelectorAll('.panel, #forecastSection, #alertSection, #growthSection, footer')
+    .forEach(el => { if(el) el.style.display = showing ? '' : 'none'; });
+  btn.style.background = showing ? '#6366f1' : '#1a1a18';
+  btn.textContent = showing ? '📋 MBR' : '✕ Close MBR';
+  if (!showing) buildMbrPage();
+}
+</script>
+<!-- Site Drill-Down Modal -->
+<div id="siteModal" style="display:none;position:fixed;inset:0;background:#000000cc;z-index:1000;align-items:center;justify-content:center;">
+  <div style="background:#161614;border:1px solid #2a2a27;border-radius:6px;width:90%;max-width:900px;max-height:88vh;overflow-y:auto;padding:28px;position:relative;font-family:'IBM Plex Sans',sans-serif;">
+    <button onclick="closeModal()" style="position:absolute;top:14px;right:18px;background:none;border:none;font-size:20px;cursor:pointer;color:#8a8880;">✕</button>
+    <div id="modalSiteName" style="font-size:18px;font-weight:700;color:#e8e6e1;margin-bottom:2px;"></div>
+    <div id="modalSiteMeta" style="font-size:11px;color:#8a8880;font-family:'IBM Plex Mono',monospace;margin-bottom:18px;"></div>
+    <!-- KPI pills -->
+    <div id="modalKpis" style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:12px;"></div>
+    <!-- Capability badges -->
+    <div id="modalCaps" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:20px;"></div>
+    <!-- Chart tabs -->
+    <div style="display:flex;gap:8px;margin-bottom:12px;">
+      <button class="tab-btn active-btn" onclick="setModalMetric('loc_cube_util_pct',this)" id="mTab1">Loc Cube Util</button>
+      <button class="tab-btn" onclick="setModalMetric('loc_fill_pct',this)" id="mTab2">Loc Fill Rate</button>
+      <button class="tab-btn" onclick="setModalMetric('product_cube_pct',this)" id="mTab3">Product Cube %</button>
+      <button class="tab-btn" onclick="setModalMetric('dist_SKUs_sum',this)" id="mTab4">SKUs</button>
+      <button class="tab-btn" onclick="setModalTab('merchants',this)" id="mTab5" style="margin-left:8px;border-left:1px solid #e5e7eb;padding-left:16px;">🏪 Merchants</button>
+    </div>
+    <div id="modalTrendPanel" style="height:260px;"><canvas id="cModalTrend"></canvas></div>
+    <div id="modalMerchantsPanel" style="display:none;"></div>
+  </div>
+</div>
+
+<button id="backToTop" onclick="window.scrollTo({top:0,behavior:'smooth'})" title="Back to top">↑</button>
+
+<script>
+// ── Sticky shell scroll behaviour ────────────────────────────
+(function() {
+  const shell     = document.getElementById('stickyShell');
+  const backToTop = document.getElementById('backToTop');
+  let   ticking   = false;
+
+  window.addEventListener('scroll', () => {
+    if (!ticking) {
+      requestAnimationFrame(() => {
+        const scrolled = window.scrollY > 80;
+        shell.classList.toggle('scrolled', scrolled);
+        backToTop.classList.toggle('visible', window.scrollY > 400);
+        ticking = false;
+      });
+      ticking = true;
+    }
+  }, { passive: true });
+})();
+</script>
+
+<script>
+// ── Excel Data Freshness Diagnostics ─────────────────────────
+function toggleToolsMenu() {
+  const menu    = document.getElementById('toolsMenu');
+  const chevron = document.getElementById('toolsChevron');
+  const open    = menu.style.display === 'none';
+  menu.style.display = open ? 'block' : 'none';
+  chevron.style.transform = open ? 'rotate(180deg)' : 'rotate(0deg)';
+}
+
+function closeToolsMenu() {
+  const menu    = document.getElementById('toolsMenu');
+  const chevron = document.getElementById('toolsChevron');
+  if (menu) menu.style.display = 'none';
+  if (chevron) chevron.style.transform = 'rotate(0deg)';
+}
+
+// Close tools menu when clicking outside
+document.addEventListener('click', function(e) {
+  const pill = document.getElementById('toolsPill');
+  if (pill && !pill.contains(e.target)) closeToolsMenu();
+});
+
+let _excelDiagOpen = false;
+
+function toggleExcelDiag() {
+  _excelDiagOpen = !_excelDiagOpen;
+  const panel = document.getElementById('excelDiagPanel');
+  if (!panel) return;
+  if (_excelDiagOpen) {
+    panel.style.display = 'block';
+    renderExcelDiag();
+  } else {
+    panel.style.display = 'none';
+  }
+}
+
+function renderExcelDiag(data) {
+  const panel = document.getElementById('excelDiagPanel');
+  if (!panel) return;
+
+  // Use data passed from payload, or fetch fresh
+  if (data) {
+    _renderDiagHTML(panel, data);
+  } else if (window._lastExcelDiag) {
+    _renderDiagHTML(panel, window._lastExcelDiag);
+  } else {
+    panel.innerHTML = '<div style="color:#8a8880;font-size:11px;">Loading diagnostics…</div>';
+    fetch('/api/excel-diagnostics')
+      .then(r => r.json())
+      .then(d => { window._lastExcelDiag = d; _renderDiagHTML(panel, d); })
+      .catch(e => { panel.innerHTML = `<div style="color:#f87171;font-size:11px;">Error: ${e.message}</div>`; });
+  }
+}
+
+function _renderDiagHTML(panel, d) {
+  if (!d || !d.file_exists) {
+    panel.innerHTML = `<div style="color:#f87171;font-size:12px;font-weight:600;">⚠ fallback.xlsx not found at ${d?.file_path || 'unknown path'}</div>`;
+    return;
+  }
+
+  const sheetOrder = ['historical', 'user_breakdown', 'unit_forecast', 'inbound_wro', 'merchant_dim', 'universe'];
+  const sheetLabels = {
+    historical: 'Historical Capacity',
+    user_breakdown: 'User Breakdown (14d)',
+    unit_forecast: 'Unit Forecast (B2B+D2C)',
+    inbound_wro: 'Inbound WRO',
+    merchant_dim: 'Merchant Dim',
+    universe: 'Universe of Capacity',
+  };
+
+  const statusColor = {
+    fresh:    { bg: '#064e3b', fg: '#6ee7b7', label: 'FRESH' },
+    recent:   { bg: '#422006', fg: '#fbbf24', label: 'RECENT' },
+    stale:    { bg: '#450a0a', fg: '#f87171', label: 'STALE' },
+    ok:       { bg: '#1e3a5f', fg: '#93c5fd', label: 'OK' },
+    empty:    { bg: '#333',    fg: '#8a8880', label: 'EMPTY' },
+    missing:  { bg: '#450a0a', fg: '#f87171', label: 'MISSING' },
+    no_dates: { bg: '#333',    fg: '#8a8880', label: 'NO DATES' },
+    error:    { bg: '#450a0a', fg: '#f87171', label: 'ERROR' },
+  };
+
+  const cards = sheetOrder.map(sheet => {
+    const info = d.sheets[sheet];
+    if (!info) return '';
+    const st = statusColor[info.status] || statusColor.error;
+    const dateStr = info.latest_date
+      ? `<span style="color:#e8e6e1;font-size:13px;font-weight:700;">${info.latest_date}</span>`
+      : `<span style="color:#555;font-size:12px;">—</span>`;
+    const rangeStr = info.earliest_date && info.latest_date
+      ? `<span style="color:#6b7280;font-size:9px;">${info.earliest_date} → ${info.latest_date}</span>`
+      : '';
+    const ageStr = info.age_days != null
+      ? `<span style="color:${info.age_days <= 1 ? '#6ee7b7' : info.age_days <= 7 ? '#fbbf24' : '#f87171'};font-size:10px;font-weight:600;">${info.age_days}d ago</span>`
+      : '';
+
+    return `
+      <div style="background:#222;border:1px solid #333;border-radius:5px;padding:10px 14px;min-width:150px;flex:1;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <span style="color:#9ca3af;font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:0.5px;">${sheetLabels[sheet] || sheet}</span>
+          <span style="background:${st.bg};color:${st.fg};font-size:9px;font-weight:700;padding:2px 6px;border-radius:3px;letter-spacing:0.5px;">${st.label}</span>
+        </div>
+        <div style="margin-bottom:4px;">${dateStr} ${ageStr}</div>
+        <div>${rangeStr}</div>
+        <div style="color:#555;font-size:10px;margin-top:4px;">${info.rows.toLocaleString()} rows${info.error ? ' · ' + info.error : ''}</div>
+      </div>`;
+  }).join('');
+
+  panel.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <div>
+        <span style="color:#e8e6e1;font-size:12px;font-weight:700;letter-spacing:0.5px;">EXCEL SHEET FRESHNESS</span>
+        <span style="color:#555;font-size:10px;margin-left:8px;">fallback.xlsx · ${d.file_size_mb || '?'} MB · last modified ${d.file_modified_utc || 'unknown'}</span>
+      </div>
+      <button onclick="fetch('/api/excel-diagnostics').then(r=>r.json()).then(d=>{window._lastExcelDiag=d;_renderDiagHTML(document.getElementById('excelDiagPanel'),d);})" style="background:#333;color:#8a8880;border:none;border-radius:3px;padding:4px 10px;font-size:10px;font-family:'IBM Plex Mono',monospace;cursor:pointer;">↻ Re-check</button>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">${cards}</div>
+    <div style="color:#555;font-size:9px;margin-top:8px;">
+      <strong style="color:#6ee7b7;">FRESH</strong> = latest data ≤1d old · 
+      <strong style="color:#fbbf24;">RECENT</strong> = 2–7d old · 
+      <strong style="color:#f87171;">STALE</strong> = >7d old · 
+      <strong style="color:#f87171;">MISSING</strong> = sheet doesn't exist in Excel
+    </div>`;
+}
+</script>
+
+</body>
+</html>

@@ -1,0 +1,17 @@
+.env
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+.DS_Store
+
+# Large binary files — too big for git
+*.xlsx
+*.zip
+*.xls
+data/.cache.json
+data/site_forecast.json
+backend/.cache.json
+.claude/
