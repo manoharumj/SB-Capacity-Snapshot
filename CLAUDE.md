@@ -14,20 +14,22 @@ python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
 
-# Run server (use 8001 — port 8000 may have stale processes that are hard to kill)
-uvicorn backend.main:app --reload --host 127.0.0.1 --port 8001
+# Run server
+uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
 
 # Dashboard URL
-http://127.0.0.1:8001
+http://127.0.0.1:8000
 
 # API docs (auto-generated)
-http://127.0.0.1:8001/docs
+http://127.0.0.1:8000/docs
 
 # Force cache refresh
-GET http://127.0.0.1:8001/api/refresh
+GET http://127.0.0.1:8000/api/refresh
 ```
 
 No test suite or linter is configured.
+
+**Note**: `data/` is gitignored. The app will start without it but will return errors until `data/fallback.xlsx` exists. Run `python -m backend.build_fallback` (requires DB access) to populate it, or copy from a colleague's machine.
 
 ## Architecture
 
@@ -36,11 +38,22 @@ No test suite or linter is configured.
 **Data flow**:
 1. `backend/queries/*.sql` → `backend/db.py` (ODBC to Azure Synapse) → pandas DataFrames
 2. `backend/transform.py` aggregates raw frames into metrics (per site, per region, per week)
-3. `backend/cache.py` holds results in memory + `data/.cache.json` (60-min TTL)
+3. `backend/cache.py` holds results in memory + `backend/.cache.json` (60-min TTL)
 4. `backend/main.py` FastAPI routes serve JSON to frontend
 5. `frontend/js/api.js` fetches `/api/all` on load → hydrates JS state → `charts.js` renders
 
-**Caching strategy** (important): Most endpoints use an Excel-first cache pattern. On startup (and on DB failure), the app reads from `data/fallback.xlsx`. Background jobs upsert fresh DB results back into that file. Unit forecast refreshes if >12h stale; inbound WRO if >4h stale. All Excel writes are atomic (tempfile → rename) and protected by per-sheet threading locks.
+**Caching strategy** (important): Most endpoints use an Excel-first cache pattern. On startup (and on DB failure), the app reads from `data/fallback.xlsx`. Background jobs upsert fresh DB results back into that file. Per-sheet staleness TTLs: unit_forecast >12h, inbound_wro >4h, merchant_dim >4h, user_breakdown >2h. Staleness is tracked per-sheet in `_sheet_last_refreshed` (not by file mtime, which is shared across all sheets). All Excel writes are atomic (tempfile → rename) and protected by per-sheet threading locks.
+
+**`data_source` states**: The payload and `/api/health` carry a `data_source` field that drives the frontend status badge and auto-reload poller:
+- `"live"` — full DB load succeeded (universe + historical both from Synapse)
+- `"partial_live"` — universe loaded from DB, historical still loading in a background thread
+- `"excel"` — both came from `fallback.xlsx` (DB unavailable or load not complete)
+
+The frontend (`api.js`) polls `/api/health` every 15 seconds and automatically reloads the full dashboard when `data_source` transitions to `"live"`.
+
+**Frontend global state**: `setData(payload)` in `filters.js` populates module-level vars (`ALL_SITES`, `ALL_REGIONS`, `SITE_HISTORY`, etc.) and also mirrors them onto `window.*` so that `alerts.js`, `charts.js`, and other modules can access the same data without imports. Pre-seeded lazy caches (`window._unitForecastData`, `window._lastExcelDiag`) prevent redundant fetches on first panel open.
+
+**Sq ft priority chain** (important for correct site area): `Site_Forecast_Ramp_view.xlsx` (_Data sheet, "Sqft" col) → `SB_Sq_ft` from live DB (`DIM_FCBuildingInformationSnapshot.SuqareFootageShipbobArea`) → `SB_Sq_ft` from fallback.xlsx → 0. The `Total_Sq_ft` DB field is the entire building floor area (not ShipBob's portion) and must not be used for utilization math.
 
 **Two databases**:
 - `synapse_sql_datawarehouse` on Azure Synapse: universe, historical capacity, merchant pipeline, inbound WRO
@@ -48,21 +61,83 @@ No test suite or linter is configured.
 
 **Connection quirks**: ODBC connections use TCP explicitly (`Server=tcp:...`) to avoid Azure firewall errors (40615/53). Auth is `ActiveDirectoryInteractive`. Retry logic handles transient TCP errors (10053, 10054, 10060, 258).
 
+**`run_query` internals**: Handles multi-statement SQL (temp tables via `DROP/CREATE` + final `SELECT`) by advancing through resultsets with `cursor.nextset()` until one has columns. Also casts all pyodbc `Decimal` columns to `float` at the DB boundary — downstream pandas arithmetic should never need to handle `Decimal` objects.
+
+**FC type exclusions**: `clean_universe()` in `transform.py` drops rows where `FulfillmentCenterTypeDesc` is `"Hub"` or `"Long Term Storage"` before any metrics are computed. These site types never appear in the dashboard even if present in the DB.
+
 ## Key Files
 
 | File | Purpose |
 |------|---------|
-| `backend/main.py` | All FastAPI routes (~1200 lines); payload builders for `/api/all` |
+| `backend/main.py` | All FastAPI routes; payload builders for `/api/all` |
 | `backend/db.py` | ODBC queries, Excel I/O, atomic writes, retry logic |
 | `backend/transform.py` | Pandas aggregation; all metric definitions (Loc Cube Util %, Product Cube %, Loc Fill Rate %) |
-| `backend/cache.py` | TTL cache with disk persistence to `.cache.json` |
+| `backend/cache.py` | TTL cache with disk persistence to `backend/.cache.json` |
 | `backend/forecast_accuracy.py` | Daily snapshots of forecast projections; reconciles actuals vs projected; writes `data/accuracy.xlsx` |
 | `backend/brief_builder.py` | Generates `.docx` capacity briefs from API payload |
+| `backend/slotting.py` | Merchant slotting decision engine: scores/ranks sites for a new merchant based on cube headroom, reachable fill, and trajectory; called by `POST /api/slot-merchant` |
+| `backend/planning.py` | Capacity planning engine: converts 26-week forecast-ts deltas into short-term (0–13 wk) and mid-term (13–26 wk) projections; status classification (At Risk/Watch/On Track/Needs Fill); per-site/region rollups and alert lists; called by `GET /api/planning` |
+| `backend/planning_v2.py` | Planning sandbox overlay: takes the standard planning payload and adds (1) per-site overdue pipeline reconciliation (LIVE / WAS LIVE, ZEROED / PENDING / STUCK / NO USER ID) by joining `merchant_pipeline` against `user_site_history`, (2) per-site top-2 concentration share, and (3) "clean" projections that subtract phantom (stuck+pending) cube from worst-case. Splits headline lists into `genuine_at_risk` (real ops problem) vs `phantom_only_at_risk` (pipeline-hygiene fix). Called by `GET /api/planning-sandbox` |
+| `backend/admin_notes.py` | Persistent site/region/network annotations stored in `data/admin_notes.json`; thread-safe CRUD with atomic writes; `notes_for_context()` formats notes as plain-text block injected into the chat system prompt; supports four note types: `action`, `info`, `warning`, `exit` |
 | `backend/config.py` | Pydantic settings loaded from `.env` |
 | `frontend/js/charts.js` | All Chart.js visualizations (~8 chart types) |
+| `frontend/js/slotting.js` | Slotting UI (Tools → Slot Merchant): prefills merchant data, calls backend, renders ranked site table |
+| `frontend/js/planning.js` | Planning UI: lazy-fetches `/api/planning`, renders network/region summary cards and site-level table with expand-to-merchant-arrivals; toggles between short-term and mid-term views |
+| `frontend/js/planning_v2.js` | Planning Sandbox UI: lazy-fetches `/api/planning-sandbox`, renders parallel "Sales Track" (overdue reconciliation → "is it coming or kill it?") and "Ops Track" (clean vs worst-case projection → "what to actually plan for") views into `#planSbxPanel`. Toggles between st (wk13) / mt (wk26) horizons |
+| `frontend/js/mbr.js` | MBR Scorecard: computes monthly history from `SITE_HISTORY`, renders per-region summary for monthly business review. Hazmat inventory and OtPP are **lazy-fetched** (not in `/api/all`) when the MBR panel opens. |
+| `frontend/js/table.js` | Site-level data table with sorting/filtering |
+| `frontend/js/fts_table.js` | Stepped forecast table: 26-week hierarchical capacity projection (Network → Region → Site → Merchants); lazy-fetches `/api/forecast-ts`; renders expandable rows with per-week util% heat bands |
+| `frontend/js/filters.js` | Global filter state (region, site, date range) shared across all views |
+| `frontend/js/alerts.js` / `alert_panel.js` | Capacity alert logic and alert panel rendering |
+| `frontend/js/brief.js` | Triggers `.docx` brief generation via `POST /api/generate-brief` (body: `{regions: [...]}`) |
+| `frontend/js/chat.js` | Claude-powered capacity chat agent; streams responses from `POST /api/chat`; renders lightweight markdown (bold, bullets) in-place during streaming |
+| `frontend/js/admin_notes.js` | Admin notes UI: modal to create/edit/delete site/region/network annotations; calls `GET|POST|PUT|DELETE /api/admin/notes` |
+| `frontend/js/site_plan_admin.js` | Site Plan editor UI (Tools → Edit Site Plan): loads `Site Plan.xlsx` rows via `GET /api/admin/site-plan`, inline-edits fields (open/close dates, sq ft, status, region, notes), persists via `POST /api/admin/site-plan/update` which also rebuilds `site_forecast.json` |
 | `frontend/index.html` | Single-page app shell |
-| `data/fallback.xlsx` | 19MB Excel fallback cache (sheets: universe, historical, unit_forecast, merchant_dim, user_breakdown, inbound_wro) |
-| `data/Site_Forecast_Ramp_view.xlsx` | Authoritative source for site sq ft (overrides DB values) |
+| `data/fallback.xlsx` | Excel fallback cache (sheets: universe, historical, unit_forecast, merchant_dim, user_breakdown, inbound_wro) — `data/` is gitignored; these files are local-only |
+| `data/accuracy.xlsx` | Forecast accuracy output — per-site MAE/RMSE/bias written by `forecast_accuracy.py` |
+| `data/historical_raw.xlsx` | Dump of the raw historical sheet for offline inspection |
+| `data/Site Plan.xlsx` | Authoritative site directory (280 rows, 17 cols): open/close dates, sq ft timeline, airport codes; red-font rows auto-classified as Closed via openpyxl; status derived as Closed / To be Closed / New Launch / Existing; source for `/api/site-directory` and `/api/site-forecast` |
+| `data/Site_Forecast_Ramp_view.xlsx` | Fallback for site sq ft if `Site Plan.xlsx` parsing fails |
+| `data/admin_notes.json` | Persisted admin annotations (auto-created on first note save; gitignored) |
+| `data/site_forecast.json` | Generated on startup from `Site Plan.xlsx` by `build_site_forecast_from_plan()`; served by `/api/site-forecast` and `/api/site-directory`; regenerated without restart via `GET /api/rebuild-site-forecast` |
+| `data/.last_live_fetch` | ISO timestamp of the last successful live DB fetch; written by `db.py` after a full Synapse load completes |
+| `backend/queries/hazmat_inventory.sql` | Per-site hazmat inventory weight (lbs); served by `GET /api/hazmat-inventory` for MBR |
+| `backend/queries/merchant_dim.sql` | Merchant dimension table (merchant name, ID mapping); used to enrich pipeline and forecast data |
+| `backend/queries/orders_per_pallet.sql` | OtPP (Orders per Total Pallet, annualized); served by `GET /api/orders-per-pallet` — uses `Hist_ShipbobLive.dbo_Shipment`; endpoint returns `{status: "live"\|"sql_needs_orders_table"\|"unavailable", data: [...]}` |
+| `backend/queries/user_breakdown.sql` | Last-14d per-(date, site, UserId, TypeId) inventory grain; populates `user_site_history` (lazy-fetched via `/api/user-history` after the main `/api/all` payload renders); always use `true_dist_SKUs` (not `dist_SKUs`) for total merchant SKU counts — `dist_SKUs` is per-TypeId and double-counts merchants stored across multiple location types |
+| `backend/queries/dim_packagetype.sql` | Authoritative `TypeId → TypeName + PEConversionFactor` from `dbo.DIM_PackageType`. Names preserved as-stored (e.g. "Pallette" not "Pallet") because gas-tank columns key off the raw value |
+| `backend/queries/hist_inbound.sql` / `hist_inbound_units.sql` | Last 12 months of received WRO units per (UserId, FC, MonthStart), scoped to the **active-merchant cohort** (non-zero inventory yesterday) so churn doesn't inflate seasonality. Drives per-FC inbound-ramp multipliers in the gas-tank |
+| `backend/queries/hist_outbound.sql` / `hist_outbound_units.sql` | Last 12 months of shipped units per (UserId, FC, MonthStart) — same active-merchant cohort. Drives per-FC outbound seasonality multipliers (captures BF/CM peak from prior-year actuals) |
+
+**`/api/all` constituent endpoints** — `api.js` calls `/api/all` on load, which internally aggregates these lower-level routes (each also callable directly):
+- `GET /api/sites` — per-site current metrics (loc cube util, fill rate, product cube %)
+- `GET /api/regions` — capacity-weighted region rollup
+- `GET /api/trend` — per-site regression slopes and trend lines
+- `GET /api/unit-forecast` — 26-week unit forecast from Analytics DB (refreshed if >12h stale)
+- `GET /api/inbound-wro` — inbound WRO data (refreshed if >4h stale)
+- `GET /api/merchant-pipeline` — SF+JIRA pipeline data
+
+Other notable API endpoints (not reflected by a dedicated file):
+- `GET /api/planning` — short-term (wk 4/8/13) and mid-term (wk 26) capacity projections; per-site and per-region status, alert lists, and incoming merchant timelines; lazy-fetched when Planning tab opens
+- `GET /api/planning-sandbox` — same shape as `/api/planning` plus `sites[name].reconciliation`, `sites[name].concentration`, `sites[name].clean`, and a top-level `sandbox` block (`sales_track`, `ops_track`, `thresholds`). Joins `merchant_pipeline` × `user_site_history` to classify overdue rows, computes top-2 pipeline share per site, and produces "clean" (worst minus phantom) projections; powers the Planning Sandbox panel
+- `GET /api/forecast-ts` — raw 26-week forecast time-series used by planning and timeline charts; calls `get_forecast_ts()` which uses the in-memory cache
+- `GET /api/site-forecast` — sq ft timeline + launch list from `Site_Forecast_Ramp_view.xlsx`
+- `GET /api/site-directory` — full site list with status, open/close dates, and notes (also from that xlsx)
+- `GET /api/excel-diagnostics` — per-sheet row count + latest date for `fallback.xlsx`; frontend "Data Freshness" panel
+- `POST /api/send-alert-email` — sends HTML alert digest to `ALERT_RECIPIENTS` via smtplib
+- `GET|POST|PUT|DELETE /api/admin/notes` — CRUD for persistent admin annotations (see `backend/admin_notes.py`)
+- `POST /api/chat` — streams a Claude response grounded in the live dashboard payload + pipeline + planning data + admin notes; requires `ANTHROPIC_API_KEY` in `.env`; uses `claude-haiku-4-5-20251001`
+- `GET /api/accuracy/snapshot` — manually trigger a forecast accuracy snapshot
+- `GET /api/accuracy/backfill?weeks_back=N` — retroactively compute accuracy from existing history (idempotent, cap 104 weeks)
+- `GET /api/accuracy/data` — return per-site accuracy metrics from `data/accuracy.xlsx`
+- `GET /api/rebuild-site-forecast` — regenerate `site_forecast.json` from `data/Site Plan.xlsx` without server restart
+- `GET /api/health` — liveness check; returns `{status: "ok"}`
+- `GET /api/user-history` — per-merchant inventory grain (UserId × Site × Date × TypeId, last 14 days); split out of `/api/all` and lazy-fetched by the frontend after main paint to keep initial render fast. Pre-compresses the response body and caches the gzipped bytes (so warm hits don't re-gzip ~200 MB on every request); falls back to raw bytes if `Accept-Encoding` doesn't include gzip.
+- `GET /api/unit-forecast-merchant` — per-merchant unit forecast (Date × FC × UserID grain) from Analytics DB; lazy-fetched, Excel-first cache, 12h staleness window. Used for per-merchant outbound attribution and churn-aware planning. Returns `source: "excel_cache"` / `"analytics_db_seed"` / `"unavailable"`.
+- `GET /api/chat/refresh-context` — force-rebuilds the chat system prompt context (clears cached payload snapshot used by `/api/chat`)
+- `GET /api/admin/site-plan` — loads all `Site Plan.xlsx` rows as JSON for the Site Plan editor UI
+- `POST /api/admin/site-plan/update` — patches a single site's fields in `Site Plan.xlsx` and triggers `site_forecast.json` rebuild (this and the GET above are the only endpoints that mutate `Site Plan.xlsx`)
 
 ## Metric Definitions
 
@@ -73,9 +148,48 @@ Defined in `transform.py` and documented in the dashboard methodology strip:
 - **Sellable Cube**: `Product_cube_stored − Packaging_mat_cube`
 - **Outside Map**: Product stored outside WMS-mapped locations
 
+**Location type → cubic feet conversion** (from `historical.sql`; also drives slotting PE input where 1 PE = 60 cu ft):
+
+| TypeId | Type | Cu ft/loc |
+|--------|------|-----------|
+| 1 | Bin slot | 0.91 |
+| 2 | Pallet | 60.0 |
+| 3 | Shelf | 6.71 |
+| 4 | Half-pallet | 30.0 |
+| 5 | Double-pallet | 120.0 |
+| 6 | Tote | 0.11 |
+| 7 | Cart | 2.0 |
+
+**Historical SQL date granularity** (`historical.sql`): data is stored at three resolutions — monthly snapshots pre-2026, Sunday week-starts from 2026 up to 14 days ago, and daily for the last 14 days. This affects how trend lines look and why gap sizes vary on the timeline charts.
+
 ## Environment Variables (`.env`)
 
-Required: `SYNAPSE_SERVER`, `SYNAPSE_DB`, `ANALYTICS_SERVER`, `ANALYTICS_DB`, `SMTP_HOST`, `SMTP_PORT`, `ALERT_FROM`, `ALERT_TO`, `CACHE_TTL_MINUTES`
+Most keys are read by `backend/config.py` via pydantic-settings (uppercase in `.env`). Exception: `ANTHROPIC_API_KEY` is **not** in the `Settings` class — the `anthropic` SDK reads it directly from `os.environ`. Do not add it to `Settings`.
+
+| Variable | Purpose |
+|----------|---------|
+| `DB_SERVER` | Azure Synapse server hostname |
+| `DB_DATABASE` | Synapse database name (`synapse_sql_datawarehouse`) |
+| `DB_USERNAME` / `DB_PASSWORD` | Synapse credentials |
+| `DB_DRIVER` | ODBC driver name (default: `ODBC Driver 18 for SQL Server`) |
+| `ANALYTICS_SERVER` | Analytics DB server (`shipbobanalytics.database.windows.net`) |
+| `ANALYTICS_DATABASE` / `ANALYTICS_USERNAME` / `ANALYTICS_PASSWORD` | Analytics DB credentials |
+| `SMTP_HOST` / `SMTP_PORT` | Mail relay (defaults: `localhost` / `587`) |
+| `SMTP_USER` / `SMTP_PASS` / `SMTP_FROM` | SMTP auth + sender address |
+| `ALERT_RECIPIENTS` | Comma-separated recipient list for alert emails |
+| `CACHE_TTL_MINUTES` | In-memory cache TTL (default: `60`) |
+| `APP_HOST` / `APP_PORT` | Uvicorn bind (defaults: `127.0.0.1` / `8000`) |
+| `ANTHROPIC_API_KEY` | Required for `POST /api/chat`; install `anthropic>=0.40.0` (`pip install anthropic`) |
+
+**Replit migration env vars** (only needed when `PBI_CLIENT_ID` is set; switches `db.py` to query a Power BI semantic model via `executeQueries` instead of ODBC, for headless environments where `ActiveDirectoryInteractive` auth can't open a browser):
+
+| Variable | Purpose |
+|----------|---------|
+| `PBI_TENANT_ID` | Azure AD tenant ID for service principal auth |
+| `PBI_CLIENT_ID` | App registration client ID — setting this switches `db.py` to use `pbi.py` instead of ODBC |
+| `PBI_CLIENT_SECRET` | App registration client secret |
+| `PBI_DATASET_ID` | Power BI dataset ID (from dataset settings URL) |
+| `PBI_WORKSPACE_ID` | Power BI workspace ID (from workspace URL) |
 
 ## Background Jobs
 
@@ -84,4 +198,107 @@ Required: `SYNAPSE_SERVER`, `SYNAPSE_DB`, `ANALYTICS_SERVER`, `ANALYTICS_DB`, `S
 2. Reconciles prior snapshots against actuals from `SITE_HISTORY`
 3. Computes per-site MAE/RMSE/bias, writes to `data/accuracy.xlsx`
 
-On startup, the lifespan handler also cleans up any stale `tmp*.xlsx` / `tmp*.json` files left from interrupted writes.
+Tracked metrics: `loc_cube_util_pct`, `loc_fill_pct`, `product_cube_pct`. Reconciliation horizons: 7, 14, 30 days.
+
+**Backfill**: `GET /api/accuracy/backfill?weeks_back=16` calls `backfill_accuracy()` to retroactively compute accuracy from existing `SITE_HISTORY` without lookahead. Idempotent — skips already-reconciled keys. Cap is 104 weeks. The per-site accuracy is surfaced in the site detail modal under an "Accuracy" tab (rendered by `charts.js`).
+
+On startup, the lifespan handler also cleans up any stale `tmp*.xlsx` / `tmp*.json` files left from interrupted writes in the `data/` directory. Two cleanup gaps to be aware of:
+- `admin_notes.py` uses `_NOTES_FILE.with_suffix(".tmp")` for its atomic write, producing `data/admin_notes.tmp` — not a `tmp*.json` pattern, so the sweep skips it.
+- `cache.py` writes `backend/.cache.json` via `tempfile.mkstemp(suffix=".json", dir=backend/)`, leaving `backend/tmp*.json` on a crashed write. The sweep only scans `data/`, so these accumulate in `backend/`.
+
+Delete either manually if the server crashed mid-write.
+
+## Utility Scripts
+
+One-off scripts in `backend/` (run directly with `python -m backend.<script>`):
+- `build_fallback.py` — rebuilds `data/fallback.xlsx` from scratch by querying all DB sheets
+- `dump_historical.py` — dumps the `historical` sheet to CSV for inspection
+- `clear_stale_unit_forecast.py` — wipes the `unit_forecast` sheet to force a full DB reload on next request
+- `check_columns.py` — prints column names from all fallback.xlsx sheets (useful for debugging schema drift)
+- `build_flowchart.py` — regenerates `data/Capacity_Dashboard_Flowchart.pdf` (8-page architecture/algorithm map). Requires `reportlab` (in requirements.txt).
+- `build_mdw11_chart.py` — regenerates `data/MDW11_capacity_brief.pdf` (6-page MDW-11 capacity brief: KPIs, time-series with pipeline+WRO+outbound, merchant attribution, overdue reconciliation). Requires `matplotlib` (in requirements.txt). Pulls live data from a running uvicorn (must be on :8000). Per-merchant outbound from Analytics DB if reachable, mix-constant approximation otherwise.
+- `build_uk_eu_gastank.py` — builds `data/gastank.xlsx` (or region-scoped `data/<slug>_gastank.xlsx` if `TARGET_REGIONS` is set at the top of the file): per-site, per-week capacity projection over a 35-week horizon (extends past forecast_ts' 26 wk to cover BF/CM). Formula: `end_cube = start_cube + inbound_total + pipeline − outbound_total`. Inbound multiplier = `SEASONALITY_WEIGHT × seasonal_idx + RECENCY_WEIGHT × recency_idx`; outbound applies a peak-uplift on top of `unit_forecast × cube_per_unit`. **Floor `organic` inbound fallback at 0** — outbound already captures decay; negative organic double-counts.
+- `build_gastank_v2.py` — builds `data/gastank_v2.xlsx`: per-**(Site, UserId)** 8-month forward projection. Routes each merchant into one of four buckets — `Established` (≥6mo tenure: 6mo linear slope × prior-year-same-month seasonality), `New_lite` (thin history: weighted blend of own × parent × planning-category × network averages), `Pipeline_only` (in `merchant_pipeline.xlsx` with `EstimatedCube > 0` but no current storage; lump-sum at expected_arrival, ramp outbound 0/30/60/100% over 4mo), `Deadwood` (>6mo tenure + zero outbound 90d → flat). Inbound layering per month: `committed_in = max(pipeline, wro_scheduled)`; falls back to organic baseline if zero. Per-type loc growth allocates excess cube to `Pallette` (using `dim_packagetype.PEConversionFactor`). Caches SQL results to `data/.gastank_v2_cache/` (12h TTL); pass `--refresh-queries` to bypass.
+
+## Planning Engine
+
+`backend/planning.py` converts `get_forecast_ts()` output into structured planning projections. Key logic:
+- **Input**: the same 26-week forecast-ts data structure used by the timeline charts (site deltas broken into `pipeline`, `wro`, and per-merchant arrival rows)
+- **Status thresholds** (based on projected Loc Cube Util %): At Risk ≥85%, Watch ≥75%, On Track ≥60%, Needs Fill <60%
+- **Horizons**: short-term = weeks 1–13 (snapshots at wk 4, 8, 13); mid-term = week 26 cumulative from now
+- **Projection method**: cumulative from current occupancy — adds `pipeline + wro` deltas only; outbound is intentionally excluded (already baked into the regression baseline in `transform.py`)
+- **Regional rollup**: capacity-weighted (not site-count-weighted) — sums raw cube values across sites, then divides by total regional capacity
+- **Alert lists**: at-risk sites sorted descending by projected %; needs-fill sites sorted ascending; both scoped to the selected horizon
+
+`GET /api/planning` is a **synchronous** endpoint (no separate cache) — it calls `get_forecast_ts()` which internally uses the in-memory cache.
+
+## Planning Sandbox
+
+`backend/planning_v2.py` overlays two analyses on top of `build_planning_data()` output. The motivation is that the standard planning view silently counts overdue pipeline as committed inbound — sites can show "At Risk" purely because of stale rows that will never actually arrive.
+
+**Two parallel tracks** (the frontend `planning_v2.js` renders these as side-by-side workstreams):
+- **Sales Track**: overdue reconciliation — STUCK + PENDING rows are *phantom* cube; chase the merchant or kill the row
+- **Ops Track**: `clean = max(worst − phantom, 0)` projections; this is what ops should actually plan to
+
+**Reconciliation verdicts** (`_classify` in `planning_v2.py`) — applied only to rows where `expected_arrival < today`:
+- `LIVE` — UserId currently has stored cube at the site
+- `WAS LIVE, ZEROED` — Had cube in the last 14d but is now 0
+- `PENDING` — Never appeared in stored history; <60d overdue
+- `STUCK` — Never appeared; ≥60d overdue (likely abandoned)
+- `NO USER ID` — Pipeline row has no UserId to match
+
+**Phantom-cube subtraction** (important): `clean_cube = max(worst_cube_floored − phantom_cube, 0)` where `worst_cube_floored = max(worst_cube, 0)`. The double-floor matters because `_cumulative_pct` in `planning.py` can return negative cube when organic regression decay outpaces ingest (unphysical), so we floor at 0 *before* subtracting phantom; otherwise the subtraction can produce nonsense at sites with low ingest.
+
+**Headline list split**: any site where `worst_status == "At Risk"` is bucketed by `clean_status`:
+- `genuine_at_risk_*` — clean is also At Risk → real ops problem
+- `phantom_only_at_risk_*` — clean is below At Risk → pure pipeline-hygiene fix
+
+**Concentration / fragility**: `build_concentration` aggregates merchant arrival cube across all 26 weeks of `forecast_ts.sites[*].deltas[*].merchants[*]`. A site is `fragile` when top-2 share ≥ 75% AND merchant_count ≥ 2 AND total_pipeline_cube > 0.
+
+**Thresholds** (mirrored back in the response under `sandbox.thresholds`): `STUCK_DAYS=60`, `PENDING_DAYS=14` (used as the cutoff for "recent enough to still be PENDING"), `fragile_top2_pct=75`. These reuse `_status` from `planning.py` for At Risk/Watch.
+
+## Slotting Engine
+
+`backend/slotting.py` scores sites for new merchant placement. Key logic:
+- Hard knock-outs: capability flags (hazmat, temp control, GMP/GFSI, DG, B2B), site closing within 12 months of go-live
+- Scoring weights: cube headroom 40%, reachable fill 40%, trajectory 20%
+- Cube headroom accounts for current occupancy + committed pipeline (`merchant_pipeline.EstimatedCube`) + awaiting WRO + merchant ask
+- Default SKU density fallback: 3.0 SKUs/loc when a site has no occupancy data
+- Pipeline rows outside a ±120-day window (older than 120 days past OR more than 120 days future) are excluded — mirrors the window in `merchant_pipeline.sql`
+- Low-SKU merchants (<5 loc ask) pass through reachable-bin saturation as a warning, not a hard knock-out
+- `preferred_region` is a **client-side** sort in `slotting.js` — it reorders qualified results but is not sent to the backend
+- PE input in the UI converts to cube: `1 PE = 60 cu ft` (matches Pallet type above)
+
+`POST /api/slot-merchant` request body (`requested_pes` is an alternative input — converted to cube as `PEs × 60`):
+```json
+{
+  "requested_cube": 0.0,
+  "requested_pes": 0.0,
+  "sku_count": 0,
+  "needs_hazmat": false,
+  "needs_temp_control": false,
+  "needs_gfsi": false,
+  "needs_dg": false,
+  "is_b2b": false,
+  "golive_date": "YYYY-MM-DD"
+}
+```
+
+## Pipeline SQL Data Sources
+
+`backend/queries/merchant_pipeline.sql` is built from **raw SF + JIRA tables**, not the derived fact tables:
+
+| Stage | Source table | Key fields added vs old approach |
+|-------|-------------|----------------------------------|
+| JIRA (`#ticketdata`) | `sco.FACT_JiraSCOPSTickets` | `D2C_SPM`, `B2B_SPM` (split), `UPO`, `ticket_kitting`, `needs_extra_storage`, `InboundType`, `B2BDestination`, `ticket_ids` (comma list), `TicketCreatedDate` |
+| SF (`#sfoppdata`) | `SalesForceOpportunity` + `SalesForceAccount` + `salesforceuser` | `IMName` (impl. mgr), `AEName`, `SFNCapabilities` (raw multi-select string), `PeakMonths/PeakVolume`, `IPPBilling`, `Probability`, `AccountSpecifics` |
+
+**PE fix (v2)**: `GREATEST(SKUs, pallets)` with a 550-cap guard — catches two zero-PE cases: (1) merchants where only `Pallet_on_Hand__c` is populated (not `NumberofPalletsSentinFirstWRO`), and (2) merchants with 0 pallets but nonzero SKU data. Logic: if `GREATEST(SKUs, pallets) ≤ 550` use that value; if `> 550` trust pallets if non-zero, else estimate `SKUs / 5`. Old code used `sco.FACT_SalesforcePallets` and had no SKU fallback.
+
+**Capability flags from SF**: parsed with LIKE from `SFN_Capabilities_Needed__c` (semicolon-delimited multi-select). Patterns: `%Hazmat%|%Hazardous%|%Dangerous Goods%`, `%Temperature%|%Temp Control%|%Cold%`, `%B2B%`, `%GFSI%|%GMP%`, `%Kitting%`.
+
+**FC resolution in Parts C/D**: joins `DIM_FulfillmentCenter` by name (`NearestAirport_Code_SequenceNumber + ' ' + CenterName = Fulfillment_Center_s__c`) instead of by ID, since raw SF stores site names.
+
+## Planned Migration: Replit + Power BI
+
+The team plans to host on Replit for shared URL access. Because `ActiveDirectoryInteractive` ODBC auth requires a browser, direct Azure Synapse connections are incompatible with headless servers. The migration replaces `db.py` Synapse calls with a `backend/pbi.py` module that queries a Power BI semantic model (Import mode) via the REST `executeQueries` API using a service principal. The frontend and transform/cache layers remain unchanged. (The `pbi.py` module has not yet been written; setting `PBI_CLIENT_ID` today will not change behavior.)
