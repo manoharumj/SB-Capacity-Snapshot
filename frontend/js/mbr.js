@@ -4,6 +4,65 @@ const MBR_MONTHS       = ["JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP",
 const MBR_CURRENT_MONTH = new Date().getMonth(); // 0-indexed
 const US_REGIONS       = ['Northeast','Southeast','Southwest','Midwest','West Coast'];
 
+// ── Hazmat inventory cache (fetched once per session when MBR opens) ──────────
+let _hazmatData     = null;   // null = not fetched yet, [] = fetched but empty
+let _hazmatFetching = false;
+
+// ── OtPP cache (Orders per Total Pallet Available) ───────────────────────────
+let _otppData     = null;   // null = not fetched, [] = fetched but empty/unavailable
+let _otppFetching = false;
+let _otppStatus   = null;   // 'live' | 'sql_needs_orders_table' | 'unavailable'
+
+async function _loadOtppData() {
+  if (_otppData !== null || _otppFetching) return;
+  _otppFetching = true;
+  try {
+    const res = await fetch('/api/orders-per-pallet');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const j = await res.json();
+    _otppData   = j.data   || [];
+    _otppStatus = j.status || 'live';
+    console.info(`OtPP loaded: ${_otppData.length} rows, status=${_otppStatus}`);
+  } catch (e) {
+    console.warn('OtPP fetch failed (non-fatal):', e);
+    _otppData   = [];
+    _otppStatus = 'unavailable';
+  } finally {
+    _otppFetching = false;
+    buildMbrPage();
+  }
+}
+
+// Return OtPP_annualized for a site code prefix (e.g. 'ABE-1') and month index (0-based)
+function _getOtpp(sitePrefix, monthIndex) {
+  if (!_otppData || !_otppData.length) return null;
+  const mk = `${MBR_YEAR}-${String(monthIndex + 1).padStart(2, '0')}`;
+  const entry = _otppData.find(r =>
+    (r.SiteName || '').toUpperCase().indexOf(sitePrefix.toUpperCase()) === 0 &&
+    (r.MonthStart || '').slice(0, 7) === mk
+  );
+  return entry ? Math.round(entry.OtPP_annualized) : null;
+}
+
+async function _loadHazmatInventory() {
+  if (_hazmatData !== null || _hazmatFetching) return;
+  _hazmatFetching = true;
+  try {
+    const res = await fetch('/api/hazmat-inventory');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const j = await res.json();
+    _hazmatData = j.data || [];
+    logger.info?.(`Hazmat inventory loaded: ${_hazmatData.length} sites`);
+  } catch (e) {
+    console.warn('Hazmat inventory fetch failed (non-fatal):', e);
+    _hazmatData = [];
+  } finally {
+    _hazmatFetching = false;
+    // Re-render MBR now that hazmat data is available
+    buildMbrPage();
+  }
+}
+
 // ── Per-month metrics from SITE_HISTORY ──────────────────────────────────────
 function computeMonthlyHistory() {
   const universe    = window.ALL_SITES    || [];
@@ -45,11 +104,11 @@ function computeMonthlyHistory() {
     const us_sites = sites.filter(s => {
       const liveDate = s.FMS_LiveDate ? String(s.FMS_LiveDate).slice(0,10) : null;
       return US_REGIONS.includes(s._region)
-        && (+s.SB_Sq_ft||0) > 0
+        && (+s.Total_Sq_ft||0) > 0
         && liveDate && liveDate <= mo_end_str;
     });
     const avg_sqft = us_sites.length
-      ? Math.round(us_sites.reduce((a,s) => a + (+s.SB_Sq_ft||0), 0) / us_sites.length) : 0;
+      ? Math.round(us_sites.reduce((a,s) => a + (+s.Total_Sq_ft||0), 0) / us_sites.length) : 0;
 
     const tot_cube_occ = sites.reduce((a,s) => a + (s.Occ_loc_cube||0), 0);
     const tot_cube_cap = sites.reduce((a,s) => a + (s.Total_cube_capacity||0), 0);
@@ -86,16 +145,38 @@ function computeMonthlyHistory() {
 // ── Build MBR page ────────────────────────────────────────────────────────────
 function buildMbrPage() {
   const container = document.getElementById('mbrPage');
-  if (!container) return;
+  if (!container || container.style.display === 'none') return;
 
   const universe    = window.ALL_SITES    || [];
   const siteHistory = window.SITE_HISTORY || [];
 
   if (!siteHistory.length || !universe.length) {
-    container.innerHTML = `<div style="padding:40px;text-align:center;font-family:'IBM Plex Mono',monospace;color:#9ca3af;">
-      No data — hit Refresh first<br><small>ALL_SITES: ${universe.length}, SITE_HISTORY: ${siteHistory.length}</small></div>`;
+    // Data not ready yet — show spinner and auto-retry every 2s (up to 30 attempts)
+    if (!window._mbrRetryCount) window._mbrRetryCount = 0;
+    if (window._mbrRetryCount < 30) {
+      window._mbrRetryCount++;
+      container.innerHTML = `
+        <div style="padding:60px;text-align:center;font-family:'IBM Plex Mono',monospace;color:#5a5953;">
+          <div style="margin-bottom:10px;font-size:13px;">⏳ Waiting for site data…</div>
+          <div style="font-size:10px;color:#3a3a37;">Auto-retrying (${window._mbrRetryCount}/30) · or hit ↻ Refresh</div>
+        </div>`;
+      clearTimeout(window._mbrRetryTimer);
+      window._mbrRetryTimer = setTimeout(buildMbrPage, 2000);
+    } else {
+      window._mbrRetryCount = 0;
+      container.innerHTML = `<div style="padding:40px;text-align:center;font-family:'IBM Plex Mono',monospace;color:#9ca3af;">
+        No data available — hit ↻ Refresh to load from DB.<br>
+        <small style="color:#3a3a37;">ALL_SITES: ${universe.length} · SITE_HISTORY: ${siteHistory.length}</small></div>`;
+    }
     return;
   }
+  // Data arrived — clear retry state
+  window._mbrRetryCount = 0;
+  clearTimeout(window._mbrRetryTimer);
+
+  // Kick off hazmat + OtPP fetches (non-blocking — re-render when ready)
+  if (_hazmatData === null && !_hazmatFetching) _loadHazmatInventory();
+  if (_otppData   === null && !_otppFetching)   _loadOtppData();
   try {
 
   const univMap = {};
@@ -131,19 +212,33 @@ function buildMbrPage() {
   const sites_cube_under70 = latestSites.filter(s => (s.loc_cube_util_pct||0) <  70).length;
   const sites_fill_over80  = sites_over80;
   const sites_fill_under60 = sites_under60;
-  // Sqft: use SB_Sq_ft (ShipBob's leased portion) — matches OKR definition
-  // Filter: US region, has SB_Sq_ft, FMS_LiveDate <= snapshot date
+  // Sqft: use Total_Sq_ft — this is the authoritative value after the backend priority chain:
+  //   Site_Forecast_Ramp_view.xlsx → SB_Sq_ft (live DB) → Excel fallback (see main.py)
+  //   SB_Sq_ft alone misses new launches and B2B-only sites that only exist in the ramp view.
+  // Filter: US region, has Total_Sq_ft > 0, FMS_LiveDate <= snapshot date
   const as_of_date = as_of || '9999-12-31';
   const us_sites = latestSites.filter(s => {
     const liveDate = s.FMS_LiveDate ? String(s.FMS_LiveDate).slice(0,10) : null;
     return US_REGIONS.includes(s._region)
-      && (+s.SB_Sq_ft||0) > 0
+      && (+s.Total_Sq_ft||0) > 0
       && liveDate && liveDate <= as_of_date;
   });
   const avg_sqft = us_sites.length
-    ? Math.round(us_sites.reduce((a,s) => a + (+s.SB_Sq_ft||0), 0) / us_sites.length) : 0;
+    ? Math.round(us_sites.reduce((a,s) => a + (+s.Total_Sq_ft||0), 0) / us_sites.length) : 0;
 
   const hist = computeMonthlyHistory();
+
+  // ── Hazmat: # non-haz sites with >10k lbs flammable on-hand ─────────────
+  // Cross-reference _hazmatData (from /api/hazmat-inventory) with latestSites WC_Haz_flag.
+  // A "non-haz" site is one whose WC_Haz_flag is absent, 'No', or '-'.
+  const hazmatSiteMap = {};
+  (_hazmatData || []).forEach(r => { hazmatSiteMap[r.SiteName] = r.hazmat_lbs; });
+  const nonHazSitesOver10k = latestSites.filter(s => {
+    const isNonHaz = !s.WC_Haz_flag || s.WC_Haz_flag === 'No' || s.WC_Haz_flag === '-';
+    return isNonHaz && (hazmatSiteMap[s.SiteName] || 0) > 10000;
+  }).length;
+  // Show spinner while fetch is in-flight; count once resolved
+  const hazmatAutoVal = _hazmatData === null ? '⏳' : nonHazSitesOver10k;
 
   // ── Compliance auto-values ────────────────────────────────────────────────
   const CERT_FLAGS = ['GMP','AIB','SQF','GFSI+'];
@@ -203,14 +298,17 @@ function buildMbrPage() {
   }
 
   // ── Row builder ─────────────────────────────────────────────────────────────
-  // autoVal: value for current month
+  // autoVal: value for current month (overridden by customVals if provided)
   // histKey: key into hist[monthKey] for past months
   // editable: show input for past + current if no auto value
-  function row(label, autoVal, histKey, editable, key, target, higherIsBad=true, indent=false) {
+  // customVals: optional array[12] — if provided, overrides autoVal + histKey for all months
+  function row(label, autoVal, histKey, editable, key, target, higherIsBad=true, indent=false, customVals=null) {
     const cells = MBR_MONTHS.map((mo, i) => {
       const monthKey = `${MBR_YEAR}-${String(i+1).padStart(2,'0')}`;
       let val = null;
-      if (i === MBR_CURRENT_MONTH) val = autoVal;
+      if (customVals) {
+        val = customVals[i] ?? null;
+      } else if (i === MBR_CURRENT_MONTH) val = autoVal;
       else if (i < MBR_CURRENT_MONTH && histKey) val = hist[monthKey]?.[histKey] ?? null;
       // Build site change tooltip for this month
       let tooltip = '';
@@ -315,27 +413,43 @@ function buildMbrPage() {
           ${row('Increase US Average FC Square Footage per Site (SB Sq Ft)',
                 avg_sqft > 0 ? avg_sqft.toLocaleString() : '—', 'avg_us_sqft', false, 'avg_sqft', null)}
 
-          ${subheader('SICs >650 OtPP/yr (Adj. Orders per Total Pallet Avail.) · manual entry — needs order data')}
-          ${row('ABE-1', null, null, true, 'otpp_abe1', 650, false, true)}
-          ${row('ARR-1', null, null, true, 'otpp_arr1', 650, false, true)}
-          ${row('FTW-1', null, null, true, 'otpp_ftw1', 650, false, true)}
-          ${row('ONT-1', null, null, true, 'otpp_ont1', 650, false, true)}
+          ${(() => {
+            // OtPP: auto from /api/orders-per-pallet when SQL is wired; fallback to manual entry
+            const otppReady   = _otppData && _otppData.length > 0;
+            const otppPending = _otppData === null || _otppFetching;
+            const needsTable  = _otppStatus === 'sql_needs_orders_table';
+            const statusNote  = otppPending ? '⏳ loading…'
+                              : needsTable  ? 'data pending — manual entry enabled'
+                              : otppReady   ? 'auto from orders_per_pallet.sql'
+                              :               'manual entry';
+            const makeVals = site => MBR_MONTHS.map((_, i) => {
+              const v = _getOtpp(site, i);
+              return v !== null ? v : (otppPending ? '⏳' : null);
+            });
+            const isEditable = !otppReady && !otppPending;
+            return `
+          ${subheader(`SICs >650 OtPP/yr (Adj. Orders per Total Pallet Avail.) · ${statusNote}`)}
+          ${row('ABE-1', null, null, isEditable, 'otpp_abe1', 650, false, true, otppReady || otppPending ? makeVals('ABE-1') : null)}
+          ${row('ARR-1', null, null, isEditable, 'otpp_arr1', 650, false, true, otppReady || otppPending ? makeVals('ARR-1') : null)}
+          ${row('FTW-1', null, null, isEditable, 'otpp_ftw1', 650, false, true, otppReady || otppPending ? makeVals('FTW-1') : null)}
+          ${row('ONT-1', null, null, isEditable, 'otpp_ont1', 650, false, true, otppReady || otppPending ? makeVals('ONT-1') : null)}`;
+          })()}
 
           ${section('②', 'NETWORK FULLNESS · Target: <80% FC Fullness & <85% Reachable Q1–Q3')}
 
           ${subheader('CUBE UTILISATION % · Total_cube_capacity_occupied ÷ Total_cube_capacity')}
-          ${row('Network Cube Util Actual (%)', net_cube_util + '%', 'net_cube_util_pct', false, 'net_cube_util', null, true, false, 'net_cube_util_pct')}
-          ${row('# Sites ≥85% Cube Util', sites_cube_over85, 'sites_cube_over85', false, 'c_over85', null, true, false, 'sites_cube_over85')}
-          ${row('# Sites <70% Cube Util', sites_cube_under70, 'sites_cube_under70', false, 'c_under70', null, true, false, 'sites_cube_under70')}
+          ${row('Network Cube Util Actual (%)', net_cube_util + '%', 'net_cube_util_pct', false, 'net_cube_util', null)}
+          ${row('# Sites ≥85% Cube Util', sites_cube_over85, 'sites_cube_over85', false, 'c_over85', null)}
+          ${row('# Sites <70% Cube Util', sites_cube_under70, 'sites_cube_under70', false, 'c_under70', null)}
 
           ${subheader('LOC FILL RATE % · Occupied_reachable_locs ÷ Total_reachable_locs')}
-          ${row('Network Loc Fill Rate Actual (%)', net_fill + '%', 'net_fill_pct', false, 'net_fill', null, true, false, 'net_fill_pct')}
-          ${row('# Sites ≥80% Loc Fill', sites_fill_over80, 'sites_fill_over80', false, 'f_over80', null, true, false, 'sites_fill_over80')}
-          ${row('# Sites <60% Loc Fill', sites_fill_under60, 'sites_fill_under60', false, 'f_under60', null, true, false, 'sites_fill_under60')}
+          ${row('Network Loc Fill Rate Actual (%)', net_fill + '%', 'net_fill_pct', false, 'net_fill', null)}
+          ${row('# Sites ≥80% Loc Fill', sites_fill_over80, 'sites_fill_over80', false, 'f_over80', null)}
+          ${row('# Sites <60% Loc Fill', sites_fill_under60, 'sites_fill_under60', false, 'f_under60', null)}
 
           ${section('③', 'HAZMAT & GMP+ STORAGE COMPLIANCE')}
-          ${subheader('# Non-Haz Sites >10k lbs Flammable Hazmat On-Hand · manual entry — needs inventory weight data')}
-          ${row('# Non-Haz Sites with Flammable Hazmat On-Hand', null, null, true, 'haz_onhand', 0, true)}
+          ${subheader('# Non-Haz Sites >10k lbs Flammable On-Hand · auto from fact_item.is_hazmat × WeightOz (yesterday\'s snapshot)')}
+          ${row('# Non-Haz Sites >10k lbs Flammable Hazmat On-Hand', hazmatAutoVal, null, false, 'haz_onhand', 0, true)}
           ${subheader('% GMP+ Inventory in non-GMP+ Cert. Sites — avg Cube Util % across non-certified sites (auto)')}
           ${row('% GMP+ Inventory in non-GMP+ Cert. Sites (Cube Util %)',
                 noncertCubeUtil, 'noncert_cube_util', false, 'gmp_cube', null, false)}

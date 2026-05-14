@@ -25,7 +25,6 @@ async function loadSiteDirectory() {
       const m = (entry.site_name || "").match(/\b([A-Z]{2,4}-\d+[A-Z]?)\b/);
       if (m) window._siteDirByCode[m[1].toUpperCase()] = entry;
     });
-    console.log(`Site directory loaded: ${window._siteDirectory.length} entries`);
   } catch (e) {
     console.warn("Site directory fetch failed (non-fatal):", e);
   }
@@ -49,12 +48,34 @@ async function loadDashboard() {
     const payload = await res.json();
     showLoadingState(false);
     updateRefreshedAt(payload.refreshed_at);
-    updateDataSource(payload.data_source);
+    updateDataSource(payload.data_source, false);
     return payload;
   } catch (err) {
     showLoadingState(false);
     showError(err.message);
     throw err;
+  }
+}
+
+/**
+ * Lazy-fetches the per-merchant grain (user_site_history) and re-renders
+ * the panels that depend on it. /api/all ships an empty user_site_history
+ * so the dashboard paints fast; this fills it in once the heavy payload
+ * lands. Safe to call multiple times — it just refreshes window state.
+ */
+async function loadUserHistory() {
+  try {
+    const res = await fetch(`${API_BASE}/api/user-history`);
+    if (!res.ok) return;
+    const j = await res.json();
+    const rows = j.user_site_history || [];
+    if (typeof USER_SITE_HISTORY !== "undefined") USER_SITE_HISTORY = rows;
+    window.USER_SITE_HISTORY = rows;
+    // Re-run the consumers that rendered with empty data on initial paint.
+    if (typeof buildAlertPanel === "function") buildAlertPanel();
+    if (typeof buildMerchantLeaderboard === "function") buildMerchantLeaderboard();
+  } catch (e) {
+    console.warn("loadUserHistory failed (non-fatal):", e);
   }
 }
 
@@ -100,24 +121,28 @@ function updateRefreshedAt(ts) {
 }
 
 /**
- * Poll /api/health every 30s.
- * When data_source flips to 'live', reload the full dashboard automatically.
+ * Poll /api/health every 15s.
+ * Updates the status badge on every tick so users see loading progress in real time.
+ * When data_source flips to 'live', reloads the full dashboard automatically.
  */
 let _currentSource = null;
+let _pollFailCount = 0;
 function startLivePoller() {
-  console.log("Live poller started — checking every 30s for live data.");
   const interval = setInterval(async () => {
     try {
       const res = await fetch(`${API_BASE}/api/health`);
-      if (!res.ok) return;
+      if (!res.ok) { _pollFailCount++; _updateBadgeUnreachable(); return; }
+      _pollFailCount = 0;
       const health = await res.json();
-      console.log("Poller: data_source =", health.data_source);
+      // Update badge on every tick — shows LOADING… state in real time
+      if (health.data_source !== "live") {
+        updateDataSource(health.data_source, health.bg_loading);
+      }
       if (health.data_source === "live" && _currentSource !== "live") {
         _currentSource = "live";
-        console.log("Poller: live data ready — reloading dashboard.");
-        clearInterval(interval); // stop polling once live
+        // Keep polling — don't clearInterval — so we can detect server restarts
         const payload = await loadDashboard();
-        updateDataSource(payload.data_source);
+        updateDataSource(payload.data_source, false);
         setData(payload);
         initFilters();
         applyFilters();
@@ -128,30 +153,97 @@ function startLivePoller() {
         buildMerchantLeaderboard();
         buildForecastPanel();
         buildPipelinePanel();
-        // Reset retry state before calling — live data is now available
         window._osRetryCount = 0;
         clearTimeout(window._osRetryTimer);
         buildOccupancyStory();
         buildGrowthPanel();
+        loadUserHistory();
+        // Rebuild MBR if it's currently open (was showing spinner while data loaded)
+        if (typeof buildMbrPage === 'function') {
+          window._mbrRetryCount = 0;
+          clearTimeout(window._mbrRetryTimer);
+          buildMbrPage();
+        }
+      } else if (health.data_source !== "live" && _currentSource === "live") {
+        // Server regressed (restart, refresh in progress, or DB connection lost)
+        _currentSource = health.data_source;
+        updateDataSource(health.data_source, health.bg_loading);
+      } else if (health.data_source === "live" && _currentSource === "partial_live") {
+        // Historical finished loading — promote to full LIVE and reload dashboard
+        _currentSource = "live";
+        const payload = await loadDashboard();
+        updateDataSource(payload.data_source, false);
+        setData(payload);
+        initFilters();
+        applyFilters();
+        buildTrendChart();
+        buildRegionChart();
+        buildHistChart();
+        buildContractChart();
+        buildMerchantLeaderboard();
+        buildForecastPanel();
+        buildPipelinePanel();
+        window._osRetryCount = 0;
+        clearTimeout(window._osRetryTimer);
+        buildOccupancyStory();
+        buildGrowthPanel();
+        loadUserHistory();
       }
-    } catch (e) { console.warn("Poller error:", e); }
-  }, 30000); // poll every 30 seconds
+    } catch (e) { _pollFailCount++; _updateBadgeUnreachable(); }
+  }, 15000); // poll every 15 seconds
 }
 
-/** Update the LIVE/NOT LIVE badge and subtitle based on data source */
-function updateDataSource(source) {
-  const badge    = document.getElementById("liveBadge");
-  const meta     = document.getElementById("headerMeta");
-  const isLive   = source === "live";
+function _updateBadgeUnreachable() {
+  const badge = document.getElementById("liveBadge");
+  const meta  = document.getElementById("headerMeta");
+  if (badge) {
+    badge.textContent        = "OFFLINE";
+    badge.style.background   = "#6b7280";
+    badge.style.color        = "#fff";
+    badge.style.animation    = "none";
+    badge.title = `Backend unreachable — ${_pollFailCount} consecutive failure(s). Check if uvicorn is running.`;
+  }
+  if (meta) meta.textContent = "Cannot reach backend server — data shown is from last cached load";
+}
+
+/** Update the status badge: 3 states — LIVE / LOADING… / NOT LIVE */
+function updateDataSource(source, bgLoading) {
+  const badge = document.getElementById("liveBadge");
+  const meta  = document.getElementById("headerMeta");
 
   if (badge) {
-    badge.textContent = isLive ? "LIVE" : "NOT LIVE";
-    badge.style.background   = isLive ? "#6ee7b7" : "#f87171";
-    badge.style.color        = isLive ? "#1a1a18" : "#1a1a18";
+    if (source === "live") {
+      badge.textContent      = "LIVE";
+      badge.style.background = "#6ee7b7";
+      badge.style.color      = "#1a1a18";
+      badge.style.animation  = "none";
+      badge.title = "Connected to Azure Synapse DB — all data current";
+    } else if (source === "partial_live" || bgLoading) {
+      badge.textContent      = "LOADING…";
+      badge.style.background = "#f59e0b";
+      badge.style.color      = "#1a1a18";
+      badge.style.animation  = "_badge-pulse 1.2s ease-in-out infinite";
+      badge.title = source === "partial_live"
+        ? "Universe live — fetching historical capacity from Synapse (stage 2)…"
+        : "Background DB load in progress — dashboard will auto-refresh when ready";
+    } else {
+      badge.textContent      = "NOT LIVE";
+      badge.style.background = "#f87171";
+      badge.style.color      = "#1a1a18";
+      badge.style.animation  = "none";
+      badge.title = "Showing Excel fallback data — DB load did not complete. Click Refresh to retry.";
+    }
   }
+
   if (meta) {
-    meta.textContent = isLive
-      ? "Universe of Capacity + Historical Capacity · live from SQL Server"
-      : "Universe of Capacity + Historical Capacity · loaded from Excel fallback";
+    if (source === "live") {
+      meta.textContent = "Universe of Capacity + Historical Capacity · live from SQL Server";
+    } else if (source === "partial_live") {
+      meta.textContent = "Universe + forecasts live · historical capacity loading from Synapse…";
+    } else if (bgLoading) {
+      meta.textContent = "Connecting to Azure Synapse in background · showing Excel cache · will auto-refresh when DB responds";
+    } else {
+      meta.textContent = "Showing Excel fallback — DB load stopped or timed out · click ↻ Refresh to retry";
+    }
   }
 }

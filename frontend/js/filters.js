@@ -62,10 +62,11 @@ function getMerchant(userId) {
 
 // ── Populate dropdown options ─────────────────────────────────────
 function initFilters() {
-  populateSelect("fRegion",  ALL_SITES.map(s => s.regionname));
-  populateSelect("osRegion", ALL_SITES.map(s => s.regionname));
-  populateSelect("fType",    ALL_SITES.map(s => s.FulfillmentCenterTypeDesc));
-  populateSelect("fCountry", ALL_SITES.map(s => s.Country));
+  populateSelect("fRegion",       ALL_SITES.map(s => s.regionname));
+  populateSelect("osRegion",      ALL_SITES.map(s => s.regionname));
+  populateSelect("mlRegionFilter",ALL_SITES.map(s => s.regionname));
+  populateSelect("fType",         ALL_SITES.map(s => s.FulfillmentCenterTypeDesc));
+  populateSelect("fCountry",      ALL_SITES.map(s => s.Country));
 }
 
 function populateSelect(id, values) {

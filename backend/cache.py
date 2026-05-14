@@ -124,6 +124,15 @@ class TTLCache:
             self._store.clear()
             self._disk_clear()
 
+    def get_mem_only(self, key: str) -> Any | None:
+        """Read a value from memory only — does not fall back to disk."""
+        return self._mem_get(key)
+
+    def set_mem_only(self, key: str, value: Any) -> None:
+        """Store a value in memory only — not persisted to disk.
+        Use for non-JSON-serialisable values (e.g. pre-serialized bytes)."""
+        self._mem_set(key, value, time.time())
+
     def age_seconds(self, key: str) -> int | None:
         if key in self._store:
             timestamp, _ = self._store[key]

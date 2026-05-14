@@ -9,7 +9,7 @@ DECLARE @WeekStartSunday DATE = DATEADD(WEEK, DATEDIFF(WEEK, '19000107', @Today)
    1) Weekly scorecard (this week only)
    ======================================= */
 scorecard AS (
-    SELECT
+    SELECT DISTINCT
         UPPER(LTRIM(RTRIM(REPLACE(sc.SiteCode, ' ', '')))) AS SiteCodeKey,  -- e.g., 'ABE-1'
         sc.weekStartdate,
         sc.SiteCode,
@@ -30,7 +30,7 @@ scorecard AS (
    2) Active FCs (SFN / SIC / HUB/FMS)
    ======================================= */
 active_fc AS (
-    SELECT
+    SELECT DISTINCT
         fc.FulfillmentCenterId,
         fc.NearestAirport_Code_SequenceNumber + ' ' + fc.CenterName AS SiteName,
         fc.RegionName,
@@ -40,30 +40,29 @@ active_fc AS (
         fc.IsActive,
         fc.IsTestFulfillmentCenter,
         CAST(fc.InsertDate AS DATE) AS FMS_LiveDate,
-		fc.StreetAddress1+', '+fc.Country+', '+fc.ZipCode [Address],
-		CASE WHEN hub.CenterName IS NULL THEN 'Not Part of Hub Network' ELSE hub.CenterName end AS Hub,
-		fc.Country
-		FROM dbo.DIM_FulfillmentCenter fc
-	LEFT JOIN Hist_InboundManagement.dbo_ReceivingHubToSpokeMapping h ON h.SpokeFulfillmentCenterId=fc.FulfillmentCenterId
-	LEFT JOIN dbo.DIM_FulfillmentCenter hub ON hub.FulfillmentCenterId=h.HubFulfillmentCenterId
-    WHERE fc.FulfillmentCenterTypeId IN (1, 2, 5)      -- include Hubs (5)
+        fc.StreetAddress1+', '+fc.Country+', '+fc.ZipCode [Address],
+        CASE WHEN hub.CenterName IS NULL THEN 'Not Part of Hub Network' ELSE hub.CenterName end AS Hub
+    FROM dbo.DIM_FulfillmentCenter fc
+    LEFT JOIN Hist_InboundManagement.dbo_ReceivingHubToSpokeMapping h ON h.SpokeFulfillmentCenterId=fc.FulfillmentCenterId
+    LEFT JOIN dbo.DIM_FulfillmentCenter hub ON hub.FulfillmentCenterId=h.HubFulfillmentCenterId
+    WHERE fc.FulfillmentCenterTypeId IN (1, 2)          -- SFN (1) and Innovation Center/SIC (2) only
       AND fc.IsTestFulfillmentCenter = 0
       AND fc.IsActive=1
-      
+
 ),
 
 /* =======================================
    3) FC Building Info – include hubs; no snapshot column used
    ======================================= */
 fc_info AS (
-    SELECT
+    SELECT DISTINCT
         fci.FulfillmentCenterId,
         fci.AirportCode,
         fci.FulfillmentCenterStatus          AS BI_status,
         fci.GoLiveDate                       AS FCI_LiveDate,
         fci.YearBuilt,
-        ISNULL(TRY_CONVERT(FLOAT, fci.SuqareFootageTotalBuilding), 0) AS Total_Sq_ft,
-        ISNULL(TRY_CONVERT(FLOAT, fci.SuqareFootageShipbobArea), 0) AS SB_Sq_ft,
+        fci.SuqareFootageTotalBuilding       AS Total_Sq_ft,
+        fci.SuqareFootageShipbobArea         AS SB_Sq_ft,
         fci.HeatingType,
         fci.HeatingFuel,
         fci.SecurityAlarms,
@@ -87,10 +86,10 @@ fc_info AS (
         fci.InboundDockSpaceInSQFT,
         fci.OutboundDockSpaceInSQFT,
         fci.SheetReference,
-		fci.CloseOrContractEndDate
+        fci.CloseOrContractEndDate
 
     FROM sco.DIM_FCBuildingInformationSnapshot fci
-    WHERE fci.FulfillmentCenterId IS NOT NULL  -- include all sites that have building info
+    WHERE fci.FulfillmentCenterId IS NOT NULL
 ),
 
 /* =======================================
@@ -132,9 +131,9 @@ joined AS (
         afc.FulfillmentCenterTypeDesc,
         afc.IsActive,
         afc.FMS_LiveDate,
-		afc.Address,
-		afc.Hub,
-		afc.Country,
+        afc.Address,
+        afc.Hub,
+
         -- Scorecard (may be NULL if missing this week)
         sc.weekStartdate             AS SC_WeekStart,
         sc.SiteCode                  AS SC_SiteCode,
@@ -159,8 +158,8 @@ joined AS (
 
         -- Building meta
         fi.YearBuilt,
-        ISNULL(fi.Total_Sq_ft, 0) AS Total_Sq_ft,
-        ISNULL(fi.SB_Sq_ft, 0)    AS SB_Sq_ft,
+        fi.Total_Sq_ft,
+        fi.SB_Sq_ft,
         fi.HeatingType,
         fi.HeatingFuel,
         fi.SecurityAlarms,
@@ -180,7 +179,7 @@ joined AS (
         fi.InboundDockSpaceInSQFT,
         fi.OutboundDockSpaceInSQFT,
         fi.SheetReference,
-		fi.CloseOrContractEndDate
+        fi.CloseOrContractEndDate
     FROM universe u
     LEFT JOIN active_fc     afc ON afc.FcSiteCodeKey          = u.SiteCodeKey
     LEFT JOIN scorecard     sc  ON sc.SiteCodeKey              = u.SiteCodeKey
@@ -265,9 +264,8 @@ SELECT
     FulfillmentCenterTypeDesc,
     IsActive,
     FMS_LiveDate,
-	Address,
-	Hub,
-	Country,
+    Address,
+    Hub,
 
     -- Scorecard
     SC_status,
@@ -291,7 +289,7 @@ SELECT
 
     -- Building meta
     YearBuilt,
-    Total_Sq_ft ,
+    Total_Sq_ft,
     SB_Sq_ft,
     HeatingType,
     HeatingFuel,
@@ -301,7 +299,7 @@ SELECT
     FireAlarms,
     PestControlTypes,
     FDARegistrationNumber,
-    ReceivingDockDoors ,
+    ReceivingDockDoors,
     OutboundDockDoors,
     SecureLotForTrailers,
     ClearanceHeight,
@@ -312,13 +310,13 @@ SELECT
     InboundDockSpaceInSQFT,
     OutboundDockSpaceInSQFT,
     SheetReference,
-	CloseOrContractEndDate
+    CloseOrContractEndDate
 FROM flagged
 
 WHERE (flagged.SheetReference IS NULL
-   OR flagged.SheetReference NOT IN ('closed sfn + sic  locations')
-   )
-AND CASE WHEN flagged.IsActive IS NULL THEN 'Not in FMS'
-       ELSE 'Existing' END = 'Existing'
+   OR flagged.SheetReference NOT IN ('closed sfn + sic  locations'))
+  AND (flagged.FulfillmentCenterTypeId IN (1, 2) OR flagged.FulfillmentCenterTypeId IS NULL)
+  AND COALESCE(flagged.FulfillmentCenterTypeDesc, '') NOT IN ('Hub', 'Long Term Storage')
+
 ORDER BY
     SiteCodeKey;

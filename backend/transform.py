@@ -15,13 +15,23 @@ import pandas as pd
 # UNIVERSE
 # ─────────────────────────────────────────────────────────────────────────────
 
+_EXCLUDE_FC_TYPES = {"Hub", "Long Term Storage"}
+
 def clean_universe(df: pd.DataFrame) -> pd.DataFrame:
     """
     Deduplicate universe (identical rows for same SiteName are an upstream
     data issue — safe to keep first occurrence).
     """
+    if "FulfillmentCenterTypeDesc" in df.columns:
+        df = df[~df["FulfillmentCenterTypeDesc"].isin(_EXCLUDE_FC_TYPES)].copy()
+    # Drop rows with null/blank SiteName — these are data-quality artifacts
+    # from the live DB universe query (e.g. dim rows for non-FC entries) and
+    # blow up downstream sort keys in slotting / region rollups in planning.
+    df = df[df["SiteName"].notna()].copy()
+    df = df[df["SiteName"].astype(str).str.strip() != ""].copy()
     df = df.drop_duplicates(subset="SiteName", keep="first").copy()
-    df["Country"] = df["Country"].astype(str).str.strip()
+    if "Country" in df.columns:
+        df["Country"] = df["Country"].astype(str).str.strip()
     df["FMS_LiveDate"] = pd.to_datetime(df["FMS_LiveDate"], format="mixed", errors="coerce").dt.strftime("%Y-%m-%d")
     if "FCI_LiveDate" in df.columns:
         df["FCI_LiveDate"] = pd.to_datetime(df["FCI_LiveDate"], format="mixed", errors="coerce").dt.strftime("%Y-%m-%d")
@@ -93,8 +103,9 @@ def aggregate_site_week(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
 
     group_keys = ["weekstart", "SiteName", "regionname"]
-    # (UserId is intentionally dropped for site-level aggregation;
-    #  the user-level path is handled by build_user_site_history.)
+    # UserId is intentionally dropped for site-level aggregation;
+    # per-merchant grain comes from user_breakdown.sql, which is loaded
+    # straight into payload["user_site_history"] via to_records (no transform).
 
     # Reachable cube/units columns only exist when loading from live SQL.
     # Excel fallback won't have them — default to 0 so the groupby doesn't fail.
@@ -102,6 +113,14 @@ def aggregate_site_week(df: pd.DataFrame) -> pd.DataFrame:
         df["Reachable_cube_stored"]  = 0.0
     if "Reachable_units_stored" not in df.columns:
         df["Reachable_units_stored"] = 0.0
+
+    # SiteStatus: "Active Sites" or "Closed Sites" from historical SQL.
+    # Carry it forward by taking the LAST value per site-week group (matches the
+    # most recent DB snapshot status for that period).  Falls back to "Unknown"
+    # if the column is absent (old Excel without this field).
+    has_status = "SiteStatus" in df.columns
+    if not has_status:
+        df["SiteStatus"] = "Unknown"
 
     agg = df.groupby(group_keys, as_index=False).agg(
         Total_cube_capacity     =("Total_cube_capacity",              "sum"),
@@ -119,6 +138,7 @@ def aggregate_site_week(df: pd.DataFrame) -> pd.DataFrame:
         Reachable_cube_stored   =("Reachable_cube_stored",            "sum"),
         Reachable_units_stored  =("Reachable_units_stored",           "sum"),
         units_stored            =("units_stored",                     "sum"),
+        SiteStatus              =("SiteStatus",                       "last"),
     )
 
     # Min historical date per site — used as launch date fallback
@@ -133,15 +153,14 @@ def aggregate_site_week(df: pd.DataFrame) -> pd.DataFrame:
         agg["Occ_loc_cube"] / agg["Total_cube_capacity"].replace(0, np.nan) * 100
     ).round(2)
 
-    # Product Cube %: actual product volume vs mapped capacity (can exceed 100%)
+    # Capped at 100% — has_outside_map already signals overfill.
     agg["product_cube_pct"] = (
         agg["Product_cube_stored"] / agg["Total_cube_capacity"].replace(0, np.nan) * 100
-    ).round(2)
+    ).clip(upper=100).round(2)
 
-    # Loc Fill Rate: reachable locations used
     agg["loc_fill_pct"] = (
         agg["Occupied_reachable_locs"] / agg["Total_reachable_locs"].replace(0, np.nan) * 100
-    ).round(2)
+    ).clip(upper=100).round(2)
 
     # ── IsReachable-based cube-per-unit ratios ────────────────────────────
     # reachable_cube_per_unit: avg cube per unit in IsReachable=1 locations
@@ -162,6 +181,27 @@ def aggregate_site_week(df: pd.DataFrame) -> pd.DataFrame:
 
     # Outside-map flag
     agg["has_outside_map"] = agg["Outside_map_cube"] > 0
+
+    # ── Pallet Equivalence (PE) metrics ───────────────────────────────────
+    # PE_capacity: from DIM_PackageType.PEConversionFactor (historical.sql adds
+    # Total_PE_capacity = SUM(LocationCount × PEConversionFactor)).
+    # Fallback to /60 for rows loaded from older Excel cache without that column.
+    if "Total_PE_capacity" in df.columns:
+        pe_cap_src = df.groupby(group_keys, as_index=False).agg(
+            Total_PE_capacity=("Total_PE_capacity", "sum")
+        )
+        agg = agg.merge(pe_cap_src, on=group_keys, how="left")
+        agg["PE_capacity"] = pd.to_numeric(agg["Total_PE_capacity"], errors="coerce").fillna(
+            agg["Total_cube_capacity"] / 60.0
+        ).round(1)
+        agg = agg.drop(columns=["Total_PE_capacity"])
+    else:
+        # Excel fallback: no PEConversionFactor column, use cube / 60
+        agg["PE_capacity"] = (agg["Total_cube_capacity"] / 60.0).round(1)
+    agg["PE_stored"]   = (agg["Product_cube_stored"] / 60.0).round(1)
+    agg["PE_util_pct"] = (
+        agg["Product_cube_stored"] / agg["Total_cube_capacity"].replace(0, np.nan) * 100
+    ).round(2)  # same as loc_cube_util_pct but useful for PE-lens views
 
     agg["weekstart"] = agg["weekstart"].dt.strftime("%Y-%m-%d")
     return agg
@@ -229,14 +269,44 @@ UNIVERSE_COLS = [
 
 def merge_universe(latest: pd.DataFrame, universe: pd.DataFrame) -> pd.DataFrame:
     available_cols = [c for c in UNIVERSE_COLS if c in universe.columns]
-    merged = latest.merge(universe[available_cols], on="SiteName", how="left")
+    # Universe-first LEFT JOIN so brand-new sites with no historical snapshots still appear.
+    # regionname lives in universe (as "regionname" after normalise_columns) but is excluded
+    # from UNIVERSE_COLS to avoid _x/_y collisions with historical rows that also carry it.
+    # Handle it explicitly: bring it from universe, then coalesce with historical regionname.
+    uni_cols = available_cols.copy()
+    has_uni_region = "regionname" in universe.columns and "regionname" not in uni_cols
+    if has_uni_region:
+        uni_cols = uni_cols + ["regionname"]
+    merged = universe[uni_cols].merge(latest, on="SiteName", how="left", suffixes=("_uni", ""))
+    # Coalesce: prefer historical regionname (from latest), fall back to universe regionname
+    if has_uni_region and "regionname_uni" in merged.columns:
+        merged["regionname"] = merged["regionname"].fillna(merged["regionname_uni"])
+        merged = merged.drop(columns=["regionname_uni"])
+    # Debug: log any universe sites missing from merged (should not happen with LEFT join)
+    import logging as _log
+    _logger = _log.getLogger(__name__)
+    _logger.info("merge_universe: universe=%d rows, latest=%d rows, merged=%d rows", len(universe), len(latest), len(merged))
+    _mdw = merged[merged["SiteName"].str.contains("MDW-13", na=False)]
+    if not _mdw.empty:
+        row = _mdw.iloc[0]
+        _logger.info("MDW-13 found in merged: regionname=%s, loc_cube_util_pct=%s, Total_cube_capacity=%s",
+                     row.get("regionname"), row.get("loc_cube_util_pct"), row.get("Total_cube_capacity"))
+    else:
+        _logger.warning("MDW-13 NOT in merged — checking universe: %s",
+                        universe[universe["SiteName"].str.contains("MDW-13", na=False)][["SiteName"]].to_dict())
     # Ensure numeric and fill nulls for key fields
     merged["Total_Sq_ft"] = pd.to_numeric(merged.get("Total_Sq_ft", 0), errors="coerce").fillna(0)
     merged["SB_Sq_ft"]    = pd.to_numeric(merged.get("SB_Sq_ft", 0),    errors="coerce").fillna(0)
+    # Ensure metric columns exist for sites with no history (show as 0 / null)
+    for col in ["Occ_loc_cube", "Total_cube_capacity", "loc_cube_util_pct",
+                "Occupied_reachable_locs", "Total_reachable_locs", "loc_fill_pct",
+                "Product_cube_stored", "product_cube_pct"]:
+        if col not in merged.columns:
+            merged[col] = np.nan
     # Launch date: FCI_LiveDate (universe) with fallback to min historical weekstart
     if "FCI_LiveDate" not in merged.columns:
         merged["FCI_LiveDate"] = pd.NaT
-    if "min_weekstart" in latest.columns:
+    if "min_weekstart" in merged.columns:
         merged["launch_date"] = merged["FCI_LiveDate"].fillna(merged["min_weekstart"])
     else:
         merged["launch_date"] = merged["FCI_LiveDate"]
@@ -260,13 +330,13 @@ def build_trend(site_week: pd.DataFrame) -> pd.DataFrame:
     )
     agg["loc_cube_util_pct"] = (
         agg["occ_cube"] / agg["tot_cube"].replace(0, np.nan) * 100
-    ).round(2)
+    ).clip(upper=100).round(2)
     agg["loc_fill_pct"] = (
         agg["occ_locs"] / agg["tot_locs"].replace(0, np.nan) * 100
-    ).round(2)
+    ).clip(upper=100).round(2)
     agg["product_cube_pct"] = (
         agg["occ_product"] / agg["tot_cube"].replace(0, np.nan) * 100
-    ).round(2)
+    ).clip(upper=100).round(2)
     trend = agg.drop(columns=["occ_cube","tot_cube","occ_locs","tot_locs","occ_product"])
     return trend
 
@@ -286,41 +356,11 @@ def build_region_summary(merged: pd.DataFrame) -> pd.DataFrame:
         total_sqft        =("Total_Sq_ft",               "sum"),
         outside_map_sites =("has_outside_map",           "sum"),
     )
-    agg["med_loc_cube_util"] = (agg["occ_cube"]    / agg["tot_cube"].replace(0, np.nan) * 100).round(1)
-    agg["med_loc_fill"]      = (agg["occ_locs"]    / agg["tot_locs"].replace(0, np.nan) * 100).round(1)
-    agg["med_product_cube"]  = (agg["occ_product"] / agg["tot_cube"].replace(0, np.nan) * 100).round(1)
+    agg["med_loc_cube_util"] = (agg["occ_cube"]    / agg["tot_cube"].replace(0, np.nan) * 100).clip(upper=100).round(1)
+    agg["med_loc_fill"]      = (agg["occ_locs"]    / agg["tot_locs"].replace(0, np.nan) * 100).clip(upper=100).round(1)
+    agg["med_product_cube"]  = (agg["occ_product"] / agg["tot_cube"].replace(0, np.nan) * 100).clip(upper=100).round(1)
     region = agg.drop(columns=["occ_cube","tot_cube","occ_locs","tot_locs","occ_product"])
     return region
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# USER × SITE × DATE — merchant-level breakdown (last 14 days only)
-# ─────────────────────────────────────────────────────────────────────────────
-
-def build_user_site_history(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Aggregate raw historical (with UserId) to one row per
-    (date, SiteName, UserId) for the last 14 days.
-    Used for merchant concentration and DoD delta views.
-    """
-    if "UserId" not in df.columns:
-        return pd.DataFrame()
-
-    # Only last 14 days (daily rows) — weekly/monthly rows have NULL UserId
-    # because the location table doesn't carry UserId
-    cutoff = pd.Timestamp.now().normalize() - pd.Timedelta(days=14)
-    recent = df[df["weekstart"] >= cutoff].copy()
-    if recent.empty:
-        return pd.DataFrame()
-
-    agg = recent.groupby(["weekstart", "SiteName", "regionname", "UserId"], as_index=False).agg(
-        product_cube_stored =("product_cube",     "sum"),
-        outside_map_cube    =("outside_map_cube", "sum"),
-        dist_SKUs           =("dist_SKUs",        "sum"),
-        units_stored        =("units_stored",      "sum"),
-    )
-    agg["weekstart"] = agg["weekstart"].dt.strftime("%Y-%m-%d")
-    return agg
 
 
 # ─────────────────────────────────────────────────────────────────────────────

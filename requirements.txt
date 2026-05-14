@@ -7,3 +7,7 @@ pydantic==2.7.1
 pydantic-settings==2.2.1
 python-docx==1.1.2
 openpyxl==3.1.5
+anthropic>=0.40.0
+python-dateutil>=2.8.0
+reportlab>=4.0.0  # used by backend/build_flowchart.py to regenerate data/Capacity_Dashboard_Flowchart.pdf
+matplotlib>=3.8   # used by backend/build_mdw11_chart.py and other site briefs

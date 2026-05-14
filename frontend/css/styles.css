@@ -41,8 +41,7 @@ body { background: var(--bg); color: var(--text); font-family: 'IBM Plex Sans', 
   z-index: 200;
   background: var(--panel);
   box-shadow: 0 2px 12px rgba(0,0,0,0.5);
-  overflow: hidden;
-  isolation: isolate;
+  /* overflow:visible so the Tools dropdown can escape the shell */
 }
 
 header {
@@ -58,7 +57,8 @@ header h1 { font-size: 17px; font-weight: 700; letter-spacing: 0.3px; }
 header h1 span { color: #6ee7b7; }
 .header-meta { font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #9ca3af; margin-top: 3px; }
 .refreshed-at { font-family: 'IBM Plex Mono', monospace; font-size: 11px; color: #9ca3af; }
-.badge { background: #6ee7b7; color: #1a1a18; font-size: 10px; font-weight: 700; padding: 3px 9px; border-radius: 2px; font-family: 'IBM Plex Mono', monospace; }
+.badge { background: #6ee7b7; color: #1a1a18; font-size: 10px; font-weight: 700; padding: 3px 9px; border-radius: 2px; font-family: 'IBM Plex Mono', monospace; cursor: default; letter-spacing: 0.3px; transition: background 0.3s; }
+@keyframes _badge-pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.5; } }
 
 /* Refresh button */
 #btnRefresh {
@@ -75,7 +75,10 @@ header h1 span { color: #6ee7b7; }
   font-size: 11px; color: #6b7280; font-family: 'IBM Plex Mono', monospace;
   display: flex; gap: 0; flex-wrap: wrap; border-bottom: 1px solid #2a2a27;
   max-height: 60px; overflow: hidden;
-  transition: max-height .25s ease, padding .25s ease, opacity .2s ease;
+  transition: max-height .3s cubic-bezier(.4,0,.2,1),
+              padding   .3s cubic-bezier(.4,0,.2,1),
+              opacity   .25s ease,
+              border    .3s ease;
   opacity: 1;
 }
 #stickyShell.scrolled .method-strip {
@@ -95,7 +98,9 @@ header h1 span { color: #6ee7b7; }
   border-bottom: 1px solid var(--border);
   background: var(--panel);
   max-height: 120px; overflow: hidden;
-  transition: max-height .3s ease, opacity .25s ease;
+  transition: max-height .3s cubic-bezier(.4,0,.2,1),
+              opacity   .25s ease,
+              border    .3s ease;
   opacity: 1;
 }
 #stickyShell.scrolled .kpi-row {
@@ -144,12 +149,32 @@ header h1 span { color: #6ee7b7; }
 }
 .fg { display: flex; align-items: center; gap: 7px; }
 .fg label { font-size: 10px; color: var(--muted); font-family: 'IBM Plex Mono', monospace; text-transform: uppercase; letter-spacing: 0.8px; white-space: nowrap; }
+/* ── FORM CONTROLS (inputs + selects — dark theme) ───────────── */
+input[type=text], input[type=number], input[type=date], input[type=email], input[type=search] {
+  background: var(--panel2); color: var(--text);
+  border: 1px solid var(--border); border-radius: 4px;
+  padding: 6px 8px; font-family: 'IBM Plex Mono', monospace; font-size: 11px;
+  outline: none; width: 100%; box-sizing: border-box;
+  color-scheme: dark;          /* makes native date-picker calendar render dark */
+  transition: border-color .15s, box-shadow .15s;
+}
+input[type=text]:focus, input[type=number]:focus,
+input[type=date]:focus, input[type=email]:focus {
+  border-color: #22c55e;
+  box-shadow: 0 0 0 2px rgba(34,197,94,0.15);
+}
+input::placeholder { color: #3d3d39; }
+input[type=checkbox] { accent-color: #22c55e; width: auto; }
+input:disabled { opacity: 0.45; cursor: not-allowed; }
+
 select {
   background: var(--panel); border: 1px solid var(--border); color: var(--text);
   padding: 5px 10px; border-radius: 3px; font-size: 12px;
   font-family: 'IBM Plex Sans', sans-serif; cursor: pointer; outline: none;
+  color-scheme: dark;
+  transition: border-color .15s;
 }
-select:focus { border-color: #22c55e; }
+select:focus { border-color: #22c55e; box-shadow: 0 0 0 2px rgba(34,197,94,0.15); }
 select option { background: #161614; color: #e8e6e1; }
 .fdiv { width: 1px; height: 20px; background: var(--border); }
 
@@ -205,6 +230,75 @@ tbody tr:hover td { background: #1e1e1c; }
 
 /* ── OUTSIDE MAP DOT ─────────────────────────────────────────── */
 .om-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--purple); margin-left: 4px; vertical-align: middle; }
+
+/* ── TAB NAVIGATION ──────────────────────────────────────────── */
+#tabNav {
+  display: flex;
+  gap: 0;
+  background: var(--panel2);
+  border-bottom: 2px solid var(--border);
+  padding: 0 28px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+#tabNav::-webkit-scrollbar { display: none; }
+
+.tnav-btn {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 11px 20px;
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  color: var(--muted);
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -2px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color .15s, border-color .15s;
+}
+.tnav-btn:hover { color: var(--text); }
+.tnav-btn.tnav-active {
+  color: #6ee7b7;
+  border-bottom-color: #6ee7b7;
+}
+.tnav-icon { font-size: 13px; opacity: 0.7; }
+.tnav-badge {
+  background: var(--red);
+  color: #fff;
+  font-size: 9px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 10px;
+  min-width: 16px;
+  text-align: center;
+}
+
+/* ── CONSOLIDATION PANEL ─────────────────────────────────────── */
+.conso-loading, .conso-empty, .conso-error {
+  padding: 32px 16px; text-align: center;
+  font-family: 'IBM Plex Mono', monospace; font-size: 12px;
+  color: var(--muted); line-height: 1.8;
+}
+.conso-error { color: var(--red); }
+.conso-meta-chip {
+  background: #1e1e1c; border: 1px solid #2a2a27; border-radius: 4px;
+  padding: 3px 9px; font-family: 'IBM Plex Mono', monospace; font-size: 10px;
+  color: var(--muted);
+}
+.conso-meta-chip strong { color: var(--text); }
+.conso-chip-green { border-color: rgba(34,197,94,0.3); }
+.conso-chip-green strong { color: #22c55e; }
+.conso-chip-blue  { border-color: rgba(59,130,246,0.3); }
+.conso-chip-blue  strong { color: #3b82f6; }
+.conso-chip-amber { border-color: rgba(245,158,11,0.3); }
+.conso-chip-amber strong { color: #f59e0b; }
+.conso-chip-red   { border-color: rgba(239,68,68,0.3); }
+.conso-chip-red   strong { color: #ef4444; }
 
 /* ── FOOTER ──────────────────────────────────────────────────── */
 footer {
@@ -443,6 +537,10 @@ footer {
   cursor: pointer; margin-left: auto; white-space: nowrap;
 }
 .fc-export-btn:hover { background: #22c55e33; }
+/* Stepped forecast time-series view toggle */
+.fts-view-btn { transition: background .15s, color .15s; }
+.fts-view-btn:hover { color: #e8e6e1 !important; }
+.fts-view-btn.fts-active { background: #2a2a27 !important; color: #e8e6e1 !important; }
 /* Column headers */
 .fc-col-headers {
   display: grid;
@@ -611,6 +709,65 @@ footer {
 .fc-code-block pre {
   font-size: 10px; font-family: 'IBM Plex Mono', monospace;
   color: #8a8880; margin: 0; white-space: pre-wrap; line-height: 1.6;
+}
+
+/* ── SLOTTING FORM ───────────────────────────────────────────── */
+/* Overrides the many inline styles in slottingPage to avoid repetition */
+.slot-input-card {
+  background: #141412; border: 1px solid #2a2a27; border-radius: 6px; padding: 16px;
+}
+.slot-card-label {
+  font-family: 'IBM Plex Mono', monospace; font-size: 10px; font-weight: 700;
+  color: #555; letter-spacing: 0.8px; margin-bottom: 12px;
+}
+.slot-field-label {
+  display: block; font-family: 'IBM Plex Mono', monospace;
+  font-size: 10px; color: #8a8880; margin-bottom: 4px;
+}
+/* 3-col form grid — collapses to 1 col below 820px */
+.slot-form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 16px;
+  margin-bottom: 20px;
+}
+/* Slotting info strip — same collapse */
+.slot-info-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 16px;
+}
+
+/* ── RESPONSIVE ──────────────────────────────────────────────── */
+@media (max-width: 1100px) {
+  .kpi-row { grid-template-columns: repeat(3, 1fr); }
+  .grid { grid-template-columns: 1fr; }
+  .grid .panel { border-right: none; }
+  .fc-col-headers, .fc-row {
+    grid-template-columns: 2fr 80px 90px 110px 60px 60px 60px;
+  }
+}
+@media (max-width: 820px) {
+  header { padding: 12px 16px; flex-wrap: wrap; gap: 8px; }
+  header h1 { font-size: 14px; }
+  .filters { padding: 8px 16px; }
+  .kpi-row { grid-template-columns: repeat(2, 1fr); max-height: none; }
+  .kpi { padding: 12px 14px; }
+  .kpi-value { font-size: 22px; }
+  .method-strip { display: none; }
+  .slot-form-grid { grid-template-columns: 1fr; }
+  .slot-info-grid { grid-template-columns: 1fr; }
+  #tabNav { padding: 0 16px; }
+  .tnav-btn { padding: 10px 14px; font-size: 10px; }
+  .panel { padding: 16px 14px; }
+  .alert-row { grid-template-columns: 1fr 60px 1fr; }
+}
+@media (max-width: 520px) {
+  .kpi-row { grid-template-columns: repeat(2, 1fr); }
+  .kpi-value { font-size: 18px; }
+  header h1 { font-size: 12px; }
+  .chart-wrap { height: 200px; }
+  .chart-wrap.tall { height: 260px; }
 }
 
 /* Badge on the panel title */

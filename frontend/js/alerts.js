@@ -24,6 +24,15 @@
   };
   
   // ─── Helpers ───────────────────────────────────────────────────
+  // Returns days until close (negative = already past), or null if no close date
+  function _daysToClose(s) {
+    const v = s.CloseOrContractEndDate;
+    if (!v || String(v) === 'None' || String(v) === 'null' || String(v) === '') return null;
+    const d = new Date(String(v).split('T')[0]);
+    if (isNaN(d.getTime())) return null;
+    return Math.round((d - new Date()) / 86400000);
+  }
+
   function linSlope(arr) {
     if (!arr || arr.length < 3) return 0;
     const n = arr.length;
@@ -46,6 +55,11 @@
   // ─── Space Alerts ──────────────────────────────────────────────
   function computeSpaceAlerts(sites) {
     return sites.flatMap(s => {
+      const dtc = _daysToClose(s);
+      // Skip space alerts for sites winding down in < 90 days — they are intentionally
+      // releasing inventory and space pressure is expected, not actionable.
+      if (dtc !== null && dtc < 90) return [];
+
       const util   = s.loc_fill_pct || 0;
       const hist6  = getSiteHistory(s.SiteName, CFG.space.velocityWeeks);
       const slope  = linSlope(hist6);                                    // %/week
@@ -65,7 +79,8 @@
       const maxSev = Math.max(...reasons.map(r => r.severity));
       return [{ kind: 'space', site: s.SiteName, region: s.regionname, util,
                  slope, daysTo, reasons, severity: maxSev,
-                 sqft: s.Total_Sq_ft, outside: s.has_outside_map }];
+                 sqft: s.Total_Sq_ft, outside: s.has_outside_map,
+                 daysToClose: dtc }];
     }).sort((a, b) => b.severity - a.severity || b.util - a.util);
   }
   
@@ -117,19 +132,24 @@
   
       // Rebalance opportunity
       if (util < CFG.consol.rebalUtil) {
-        const hotPeers = sites.filter(p =>
-          p.SiteName !== s.SiteName &&
-          p.regionname === s.regionname &&
-          (p.loc_fill_pct || 0) >= CFG.consol.hotUtil
-        );
+        const hotPeers = sites.filter(p => {
+          const dtcP = _daysToClose(p);
+          return p.SiteName !== s.SiteName &&
+            p.regionname === s.regionname &&
+            (p.loc_fill_pct || 0) >= CFG.consol.hotUtil &&
+            // Don't suggest rebalancing TO a site that is closing within 12 months
+            !(dtcP !== null && dtcP < 365);
+        });
         if (hotPeers.length)
           reasons.push({ type: 'rebalance', label: `${hotPeers.length} site(s) ≥80% in ${s.regionname} — rebalance opportunity`, severity: 1, hotPeers: hotPeers.map(p => p.SiteName) });
       }
   
       if (!reasons.length) return [];
       const maxSev = Math.max(...reasons.map(r => r.severity));
+      const dtcConsol = _daysToClose(s);
       return [{ kind: 'consol', site: s.SiteName, region: s.regionname, util,
-                 slope, reasons, severity: maxSev, sqft: s.Total_Sq_ft }];
+                 slope, reasons, severity: maxSev, sqft: s.Total_Sq_ft,
+                 daysToClose: dtcConsol }];
     }).sort((a, b) => b.severity - a.severity || a.util - b.util);
   }
   

@@ -7,7 +7,7 @@ CREATE TABLE #Total_locations_created WITH (HEAP, DISTRIBUTION=HASH(fulfillmentc
 WITH dates AS (
     SELECT CalendarDate
     FROM dim_date
-    WHERE CalendarDate >= '2022-01-01'
+    WHERE CalendarDate >= '{start_date}'
       AND CalendarDate <= GETDATE()-1
       AND (
           -- Pre-2026: month start only
@@ -96,7 +96,7 @@ CREATE TABLE #Total_locations_occupied WITH (HEAP, DISTRIBUTION=HASH(fulfillment
 WITH dates AS (
     SELECT CalendarDate
     FROM dim_date
-    WHERE CalendarDate >= '2022-01-01'
+    WHERE CalendarDate >= '{start_date}'
       AND CalendarDate <= GETDATE()-1
       AND (
           (YEAR(CalendarDate) < 2026 AND DAY(CalendarDate) = 1)
@@ -186,7 +186,7 @@ GROUP BY
 WITH dates AS (
     SELECT CalendarDate [Weekstart]
     FROM dim_date
-    WHERE CalendarDate >= '2022-01-01'
+    WHERE CalendarDate >= '{start_date}'
       AND CalendarDate <= GETDATE()-1
       AND (
           (YEAR(CalendarDate) < 2026 AND DAY(CalendarDate) = 1)
@@ -249,7 +249,10 @@ SUM(basedata.Total_reachable_created_locations ) [Total_reachable_locs],
 SUM(basedata.Occupied_reachable_locations  ) [Occupied_reachable_locs],
 -- Reachable cube/units: IsReachable=1 regardless of TypeId
 SUM(basedata.Reachable_cube_stored)           [Reachable_cube_stored],
-SUM(basedata.Reachable_units_stored)          [Reachable_units_stored]
+SUM(basedata.Reachable_units_stored)          [Reachable_units_stored],
+-- PE capacity: sum of (location count × PEConversionFactor from DIM_PackageType)
+-- Replaces the hardcoded /60 approximation used previously.
+SUM(basedata.Total_created_locations * basedata.PEConversionFactor) [Total_PE_capacity]
 
 FROM basedata
 

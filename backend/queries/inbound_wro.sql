@@ -172,3 +172,7 @@ SELECT
 FROM final f
     LEFT JOIN dbo.DIM_FulfillmentCenter fc ON fc.FulfillmentCenterId = f.FC
 GROUP BY f.Date, CONCAT(fc.NearestAirport_Code_SequenceNumber, ' ', fc.CenterName), f.FC, f.UserId;
+
+-- Return the temp table so run_query can fetch the result set.
+-- Without this, CTAS above writes to #table but returns no rows to the client.
+SELECT * FROM #awaiting_arrival_WROs;

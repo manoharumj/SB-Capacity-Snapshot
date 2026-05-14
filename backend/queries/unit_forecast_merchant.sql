@@ -1,6 +1,10 @@
 -- Unit Forecast: B2B + D2C at Merchant × FC × Date level
--- Filtered to 2026-01-01 onward to keep dataset manageable.
--- Used for per-merchant forward-looking demand signals.
+-- Window: last 14 days + next 26 weeks (~200 days). Past data beyond 14d is
+-- already in SITE_HISTORY at site grain; merchant-grain past is only useful
+-- for the most recent reconciliation. Anything older bloats the dataset
+-- past Excel's 1,048,576 row sheet limit.
+-- Used for: per-merchant outbound attribution, churn-aware planning,
+--           merchant-level trajectory inputs to slotting.
 -- Source: shipbobanalytics.database.windows.net
 SELECT
     CAST(COALESCE(u.Date, b.date) AS Date)                 AS [Date],
@@ -19,7 +23,8 @@ FULL OUTER JOIN dbo.Upo_Forecast_table u
     ON  u.FulfillmentCenterId = b.FulfillmentCenterId
     AND u.Date                = b.Date
     AND u.UserId              = b.UserId
-WHERE CAST(COALESCE(u.Date, b.date) AS Date) >= '2026-01-01'
+WHERE CAST(COALESCE(u.Date, b.date) AS Date) >= CAST(DATEADD(DAY, -14,  GETDATE()) AS DATE)
+  AND CAST(COALESCE(u.Date, b.date) AS Date) <  CAST(DATEADD(DAY, 14*13, GETDATE()) AS DATE)
 GROUP BY
     CAST(COALESCE(u.Date, b.date) AS Date),
     COALESCE(u.FulfillmentCenterId, b.FulfillmentCenterId),

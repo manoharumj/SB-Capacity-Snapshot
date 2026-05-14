@@ -15,6 +15,67 @@ EXCEL_FILE  = Path(__file__).resolve().parent.parent / "data" / "fallback.xlsx"
 # inbound_wro, merchant_dim) MUST hold this lock during copy→write→move.
 _excel_write_lock = threading.Lock()
 
+# ── Workbook-level cache ─────────────────────────────────────────────
+# fallback.xlsx is ~22 MB and openpyxl re-parses the whole zip on every
+# read_excel call. The cold startup path opens it 5–6 times (universe,
+# historical, user_breakdown, merchant_dim, unit_forecast, plus a second
+# universe read in main.build_payload_from_source). Cache the parsed
+# pd.ExcelFile per (path, mtime); read_sheet_cached parses each sheet
+# lazily off that single open. Invalidates automatically when the file
+# changes on disk (after an upsert).
+_workbook_cache: dict[Path, tuple[float, "pd.ExcelFile"]] = {}
+_workbook_cache_lock = threading.Lock()
+
+
+def _open_workbook_cached(path: Path) -> "pd.ExcelFile":
+    """Return a pd.ExcelFile for `path`, reusing one parse across mtime."""
+    p = Path(path)
+    mtime = p.stat().st_mtime
+    with _workbook_cache_lock:
+        cached = _workbook_cache.get(p)
+        if cached and cached[0] == mtime:
+            return cached[1]
+        # File changed (or first access) — reopen. Use a copied byte buffer
+        # so OneDrive / Excel-open file locking doesn't fail the read.
+        import io, shutil
+        try:
+            xl = pd.ExcelFile(p, engine="openpyxl")
+        except PermissionError:
+            buf = io.BytesIO()
+            with open(p, "rb") as fh:
+                shutil.copyfileobj(fh, buf)
+            buf.seek(0)
+            xl = pd.ExcelFile(buf, engine="openpyxl")
+        # Close the previous one if present so its file handle is freed.
+        if cached:
+            try: cached[1].close()
+            except Exception: pass
+        _workbook_cache[p] = (mtime, xl)
+        return xl
+
+
+def read_sheet_cached(path: Path, sheet_name: str, **kwargs) -> "pd.DataFrame":
+    """Read one sheet from a cached workbook open. ~10-20× faster than
+    read_excel on warm hits because openpyxl doesn't re-parse the zip."""
+    xl = _open_workbook_cached(path)
+    return xl.parse(sheet_name=sheet_name, **kwargs)
+
+
+def invalidate_workbook_cache(path: Path | None = None) -> None:
+    """Drop the cached open for `path` (or all paths). Call after upserts so
+    the next read sees fresh data without waiting for natural mtime drift."""
+    with _workbook_cache_lock:
+        if path is None:
+            for _mt, xl in _workbook_cache.values():
+                try: xl.close()
+                except Exception: pass
+            _workbook_cache.clear()
+        else:
+            cached = _workbook_cache.pop(Path(path), None)
+            if cached:
+                try: cached[1].close()
+                except Exception: pass
+
 
 def _build_synapse_odbc() -> str:
     """Build the Synapse ODBC connection string, forcing TCP to avoid Named Pipes fallback."""
@@ -166,24 +227,12 @@ def load_excel_fallback() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.
             "sheets named 'universe' and 'historical'."
         )
     logger.info("Loading fallback data from %s", EXCEL_FILE)
-    # Open via a copied byte buffer so the file is never exclusively locked
-    # (handles Windows OneDrive / Excel open-file locking gracefully)
-    import io, shutil
-    def _read_excel_safe(path, sheet_name):
-        try:
-            # First attempt: read directly
-            return pd.read_excel(path, sheet_name=sheet_name, engine="openpyxl")
-        except PermissionError:
-            # File is locked (open in Excel) — copy bytes into memory and read from there
-            logger.warning("Excel file locked — reading via in-memory copy")
-            buf = io.BytesIO()
-            with open(path, "rb") as fh:
-                shutil.copyfileobj(fh, buf)
-            buf.seek(0)
-            return pd.read_excel(buf, sheet_name=sheet_name, engine="openpyxl")
-
-    df_universe   = _read_excel_safe(EXCEL_FILE, "universe")
-    df_historical = _read_excel_safe(EXCEL_FILE, "historical")
+    # Single workbook open — all 4 sheets parse off the same in-memory openpyxl
+    # workbook (was 4 separate read_excel calls = 4× full xlsx zip+xml parses).
+    df_universe   = read_sheet_cached(EXCEL_FILE, "universe")
+    if "FulfillmentCenterTypeDesc" in df_universe.columns:
+        df_universe = df_universe[~df_universe["FulfillmentCenterTypeDesc"].isin({"Hub", "Long Term Storage"})].copy()
+    df_historical = read_sheet_cached(EXCEL_FILE, "historical")
 
     # Purge hollow rows: rows where Product_cube_stored is null/zero but
     # Total_cube_capacity is populated (capacity-only rows from #created temp table
@@ -201,11 +250,11 @@ def load_excel_fallback() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.
 
     # Optional sheets — only exist after first successful live load
     try:
-        df_user = _read_excel_safe(EXCEL_FILE, "user_breakdown")
+        df_user = read_sheet_cached(EXCEL_FILE, "user_breakdown")
     except Exception:
         df_user = pd.DataFrame()
     try:
-        df_merch = _read_excel_safe(EXCEL_FILE, "merchant_dim")
+        df_merch = read_sheet_cached(EXCEL_FILE, "merchant_dim")
     except Exception:
         df_merch = pd.DataFrame()
     return df_universe, df_historical, df_user, df_merch
@@ -309,6 +358,67 @@ def upsert_unit_forecast_to_excel(df_live: pd.DataFrame) -> None:
 
     except Exception as e:
         logger.error("unit_forecast Excel upsert failed (non-fatal): %s", e)
+
+
+def upsert_unit_forecast_merchant_to_excel(df_live: pd.DataFrame) -> None:
+    """
+    Upsert per-merchant unit_forecast data into Excel fallback.
+    Merge key: (Date, FC_Id, UserID) — replaces any existing rows with same key.
+    Sheet: unit_forecast_merchant.
+    """
+    import shutil, tempfile
+
+    if not EXCEL_FILE.exists():
+        logger.warning("Excel fallback not found — skipping unit_forecast_merchant upsert")
+        return
+    if df_live is None or df_live.empty:
+        return
+
+    try:
+        try:
+            df_existing = pd.read_excel(EXCEL_FILE, sheet_name="unit_forecast_merchant")
+        except Exception:
+            df_existing = pd.DataFrame()
+
+        key_cols = [c for c in ["Date", "FC_Id", "UserID"] if c in df_live.columns]
+        if not key_cols:
+            key_cols = ["Date"]
+
+        if not df_existing.empty and "Date" in df_existing.columns:
+            df_existing = df_existing.copy()
+            df_existing["Date"] = pd.to_datetime(df_existing["Date"], errors="coerce").dt.strftime("%Y-%m-%d")
+        if "Date" in df_live.columns:
+            df_live = df_live.copy()
+            df_live["Date"] = pd.to_datetime(df_live["Date"], errors="coerce").dt.strftime("%Y-%m-%d")
+
+        if not df_existing.empty:
+            for c in key_cols:
+                if c not in df_existing.columns:
+                    df_existing[c] = None
+            live_keys = df_live[key_cols].drop_duplicates()
+            df_existing = df_existing.merge(
+                live_keys.assign(_drop=True), on=key_cols, how="left"
+            )
+            df_existing = df_existing[df_existing["_drop"].isna()].drop(columns=["_drop"])
+
+        df_merged = (
+            pd.concat([df_existing, df_live], ignore_index=True)
+            if not df_existing.empty else df_live.copy()
+        )
+        sort_cols = [c for c in ["Date", "FC_Id", "UserID"] if c in df_merged.columns]
+        df_merged = df_merged.sort_values(sort_cols).reset_index(drop=True)
+
+        with _excel_write_lock:
+            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx", dir=EXCEL_FILE.parent)
+            tmp.close()
+            shutil.copy2(EXCEL_FILE, tmp.name)
+            with pd.ExcelWriter(tmp.name, engine="openpyxl", mode="a", if_sheet_exists="replace") as writer:
+                df_merged.to_excel(writer, sheet_name="unit_forecast_merchant", index=False)
+            shutil.move(tmp.name, EXCEL_FILE)
+        logger.info("Excel unit_forecast_merchant sheet updated: %d rows total", len(df_merged))
+
+    except Exception as e:
+        logger.error("unit_forecast_merchant Excel upsert failed (non-fatal): %s", e)
 
 
 def upsert_user_breakdown_to_excel(df_live: pd.DataFrame) -> None:
@@ -517,11 +627,94 @@ def upsert_inbound_wro_to_excel(df_live: pd.DataFrame) -> None:
         logger.error("inbound_wro Excel upsert failed (non-fatal): %s", e)
 
 
+_WRO_MAX_UNITS_PER_ROW = 100_000_000   # 100M
+_WRO_MAX_CUBE_PER_ROW  = 1_000_000     # 1M cu ft
+
 def load_inbound_wro_from_excel() -> pd.DataFrame:
-    """Load inbound WRO fallback from Excel. Returns empty DataFrame if not present."""
+    """Load inbound WRO fallback from Excel. Returns empty DataFrame if not present.
+
+    Drops rows whose Inbound_Units or Inbound_Cube exceed sanity thresholds — these
+    are upstream data-entry errors (e.g. a billion-unit single-WRO row) that would
+    otherwise dominate site/region projections. Source data in the sheet is left
+    untouched so the audit trail survives.
+    """
     try:
         df = pd.read_excel(EXCEL_FILE, sheet_name="inbound_wro")
         df["Date"] = pd.to_datetime(df["Date"], errors="coerce").dt.strftime("%Y-%m-%d")
+        units = pd.to_numeric(df.get("Inbound_Units", 0), errors="coerce").fillna(0)
+        cube  = pd.to_numeric(df.get("Inbound_Cube",  0), errors="coerce").fillna(0)
+        bogus = (units > _WRO_MAX_UNITS_PER_ROW) | (cube > _WRO_MAX_CUBE_PER_ROW)
+        if bogus.any():
+            logger.warning(
+                "WRO sanity filter dropped %d row(s): max units=%.0f, max cube=%.0f",
+                int(bogus.sum()), units[bogus].max(), cube[bogus].max(),
+            )
+            df = df[~bogus].reset_index(drop=True)
+        return df
+    except Exception:
+        return pd.DataFrame()
+
+
+# ── Historical seasonality (12-month inbound + outbound by month) ─────────────
+# Used by the capacity gas-tank to derive per-FC seasonal multipliers from
+# prior-year actuals (BF/CM outbound peak; Sep-Nov inbound ramp). Data is
+# monthly-aggregated and active-merchant-cohort-filtered in SQL — small result
+# set, refreshed daily.
+
+def _upsert_seasonality_sheet(df_live: pd.DataFrame, sheet_name: str) -> None:
+    """Replace the named sheet wholesale (monthly aggregates — small enough that
+    full replacement is simpler than key-merge upserts). Atomic write."""
+    import shutil, tempfile
+
+    if not EXCEL_FILE.exists():
+        logger.warning("Excel fallback not found — skipping %s upsert", sheet_name)
+        return
+    if df_live is None or df_live.empty:
+        logger.info("%s: live query returned 0 rows — skipping write", sheet_name)
+        return
+    try:
+        df_live = df_live.copy()
+        if "MonthStart" in df_live.columns:
+            df_live["MonthStart"] = pd.to_datetime(df_live["MonthStart"], errors="coerce").dt.strftime("%Y-%m-%d")
+        sort_cols = [c for c in ["MonthStart", "FulfillmentCenterId", "UserId"] if c in df_live.columns]
+        if sort_cols:
+            df_live = df_live.sort_values(sort_cols).reset_index(drop=True)
+
+        with _excel_write_lock:
+            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx", dir=EXCEL_FILE.parent)
+            tmp.close()
+            shutil.copy2(EXCEL_FILE, tmp.name)
+            with pd.ExcelWriter(tmp.name, engine="openpyxl", mode="a", if_sheet_exists="replace") as writer:
+                df_live.to_excel(writer, sheet_name=sheet_name, index=False)
+            shutil.move(tmp.name, EXCEL_FILE)
+        logger.info("Excel %s sheet updated: %d rows", sheet_name, len(df_live))
+    except Exception as e:
+        logger.error("%s Excel upsert failed (non-fatal): %s", sheet_name, e)
+
+
+def upsert_hist_outbound_to_excel(df_live: pd.DataFrame) -> None:
+    _upsert_seasonality_sheet(df_live, "hist_outbound")
+
+
+def upsert_hist_inbound_to_excel(df_live: pd.DataFrame) -> None:
+    _upsert_seasonality_sheet(df_live, "hist_inbound")
+
+
+def load_hist_outbound_from_excel() -> pd.DataFrame:
+    try:
+        df = pd.read_excel(EXCEL_FILE, sheet_name="hist_outbound")
+        if "MonthStart" in df.columns:
+            df["MonthStart"] = pd.to_datetime(df["MonthStart"], errors="coerce").dt.strftime("%Y-%m-%d")
+        return df
+    except Exception:
+        return pd.DataFrame()
+
+
+def load_hist_inbound_from_excel() -> pd.DataFrame:
+    try:
+        df = pd.read_excel(EXCEL_FILE, sheet_name="hist_inbound")
+        if "MonthStart" in df.columns:
+            df["MonthStart"] = pd.to_datetime(df["MonthStart"], errors="coerce").dt.strftime("%Y-%m-%d")
         return df
     except Exception:
         return pd.DataFrame()
@@ -549,34 +742,48 @@ def load_data() -> tuple[pd.DataFrame, pd.DataFrame, str]:
         return df_universe, df_historical, "excel"
 
 
+_diag_cache: tuple | None = None  # (mtime_ns, result)
+
+
 def get_excel_diagnostics() -> dict:
     """
     Scan every sheet in fallback.xlsx and return freshness diagnostics:
     per-sheet latest date, row count, and the file's last-modified timestamp.
+    Cached by file mtime — returns immediately if the file hasn't changed.
     Used by the frontend to show whether Excel upserts are actually working.
     """
+    global _diag_cache
     from datetime import datetime, timezone
     import io, shutil
 
+    try:
+        stat = EXCEL_FILE.stat()
+        mtime_ns = stat.st_mtime_ns
+        if _diag_cache is not None and _diag_cache[0] == mtime_ns:
+            return _diag_cache[1]
+    except FileNotFoundError:
+        return {"file_exists": False, "file_path": str(EXCEL_FILE),
+                "file_modified_utc": None, "file_size_mb": None, "sheets": {}}
+    except Exception:
+        stat = None
+        mtime_ns = None
+
     result = {
-        "file_exists": EXCEL_FILE.exists(),
+        "file_exists": True,
         "file_path": str(EXCEL_FILE),
         "file_modified_utc": None,
         "file_size_mb": None,
         "sheets": {},
     }
 
-    if not EXCEL_FILE.exists():
-        return result
-
-    try:
-        stat = EXCEL_FILE.stat()
-        result["file_modified_utc"] = datetime.fromtimestamp(
-            stat.st_mtime, tz=timezone.utc
-        ).strftime("%Y-%m-%d %H:%M UTC")
-        result["file_size_mb"] = round(stat.st_size / (1024 * 1024), 2)
-    except Exception:
-        pass
+    if stat is not None:
+        try:
+            result["file_modified_utc"] = datetime.fromtimestamp(
+                stat.st_mtime, tz=timezone.utc
+            ).strftime("%Y-%m-%d %H:%M UTC")
+            result["file_size_mb"] = round(stat.st_size / (1024 * 1024), 2)
+        except Exception:
+            pass
 
     # Sheet-level diagnostics — date column varies by sheet
     sheet_date_col = {
@@ -607,6 +814,8 @@ def get_excel_diagnostics() -> dict:
                 info["status"] = "empty"
             elif date_col and date_col in df.columns:
                 dates = pd.to_datetime(df[date_col], errors="coerce").dropna()
+                # Strip sentinel/placeholder dates (year ≥ 2100) before freshness calc
+                dates = dates[dates.dt.year < 2100]
                 if not dates.empty:
                     info["latest_date"] = dates.max().strftime("%Y-%m-%d")
                     info["earliest_date"] = dates.min().strftime("%Y-%m-%d")
@@ -628,19 +837,170 @@ def get_excel_diagnostics() -> dict:
             info["error"] = str(e)
         result["sheets"][sheet] = info
 
+    if mtime_ns is not None:
+        _diag_cache = (mtime_ns, result)
     return result
 
 # ── Site Forecast / Ramp view loader ─────────────────────────────────────────
 
 SITE_FORECAST_EXCEL = Path(__file__).resolve().parent.parent / "data" / "Site_Forecast_Ramp_view.xlsx"
 
+
+SITE_PLAN_EXCEL = Path(__file__).resolve().parent.parent / "data" / "Site Plan.xlsx"
+
+# Dom Region → dashboard region name
+_REGION_MAP = {
+    "SoCal":       "West Coast",
+    "West":        "West Coast",
+    "Midwest":     "Midwest",
+    "Northeast":   "Northeast",
+    "Southwest":   "Southwest",
+    "Southeast":   "Southeast",
+    "Canada":      "Canada",
+    "Mexico":      "Mexico",
+    "Australia":   "Australia",
+    "UK":          "UK",
+    "Netherlands": "Europe",
+    "Spain":       "Europe",
+    "Germany":     "Europe",
+    "Poland":      "Europe",
+    "Ireland":     "Europe",
+}
+
+# Location type column values → canonical type name
+_LOCTYPE_NORM = {
+    "Hub": "Hub", "SIC": "SIC", "SFN": "SFN", "Sort Center": "Sort Center",
+    "LTS": "LTS", "CANADA": "SFN", "MEXICO": "SFN",
+    "AUSTRALIA": "SFN", "UK": "SFN", "EU": "SFN",
+}
+
+
+def _parse_site_plan() -> list[dict]:
+    """
+    Read Site Plan.xlsx (Sheet1) and return one dict per real site row.
+    Font colour FFFF0000 (red) marks already-closed sites.
+    Derives status from colour + dates: Closed / To be Closed / New Launch / Existing.
+    """
+    import math, openpyxl
+    from datetime import datetime, date
+
+    wb = openpyxl.load_workbook(SITE_PLAN_EXCEL, data_only=True)
+    ws = wb["Sheet1"]
+    all_rows = list(ws.iter_rows(values_only=False))
+
+    # Row 2 (index 1) is the header row
+    headers = [c.value for c in all_rows[1]]
+    H = {h: i for i, h in enumerate(headers) if h}
+
+    today = date.today()
+    records: list[dict] = []
+
+    def _dt(v) -> "date | None":
+        if v is None:
+            return None
+        if isinstance(v, (datetime, date)):
+            return v.date() if isinstance(v, datetime) else v
+        try:
+            return datetime.strptime(str(v)[:10], "%Y-%m-%d").date()
+        except Exception:
+            return None
+
+    def _clean(v):
+        if v is None:
+            return None
+        if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
+            return None
+        return v
+
+    for row in all_rows[2:]:
+        loc_type_raw = row[H["Location"]].value if "Location" in H else None
+        site_name    = row[H["Location: Name"]].value if "Location: Name" in H else None
+
+        # Skip blank rows, legend/lookup rows (numeric Location), header rows
+        if not site_name or not isinstance(site_name, str):
+            continue
+        if not loc_type_raw or isinstance(loc_type_raw, (int, float)):
+            continue
+        site_name = site_name.strip()
+        if not site_name:
+            continue
+
+        # Red font colour → already closed
+        name_cell = row[H["Location: Name"]]
+        font_rgb  = ""
+        try:
+            if name_cell.font and name_cell.font.color and name_cell.font.color.type == "rgb":
+                font_rgb = (name_cell.font.color.rgb or "").upper()
+        except Exception:
+            pass
+        is_red = font_rgb == "FFFF0000"
+
+        dom_region  = row[H["Dom Region"]].value if "Dom Region" in H else None
+        sqft        = row[H["Sq Footage (SB Utilized)"]].value if "Sq Footage (SB Utilized)" in H else None
+        cuft        = row[H["Est. CuFt SB Storage Avail."]].value if "Est. CuFt SB Storage Avail." in H else None
+        airport     = row[H["Airport Code"]].value if "Airport Code" in H else None
+        fc_id       = row[H["FC ID"]].value if "FC ID" in H else None
+        open_d      = _dt(row[H["Site Open Date *Inventory Arriving"]].value) if "Site Open Date *Inventory Arriving" in H else None
+        close_d     = _dt(row[H["Site Close Date"]].value) if "Site Close Date" in H else None
+        contract_d  = _dt(row[H["Contractual End Date"]].value) if "Contractual End Date" in H else None
+        launch_d    = _dt(row[H["New Launch Contract Need By Date"]].value) if "New Launch Contract Need By Date" in H else None
+        is_virtual  = bool(row[H["Virtual Site?"]].value) if "Virtual Site?" in H else False
+        is_ftz      = bool(row[H["FTZ Site?"]].value) if "FTZ Site?" in H else False
+        merch_spec  = bool(row[H["Merchant Specific?"]].value) if "Merchant Specific?" in H else False
+        notes       = str(row[H["Notes"]].value or "").strip() if "Notes" in H else ""
+
+        loc_type = _LOCTYPE_NORM.get(str(loc_type_raw).strip(), str(loc_type_raw).strip())
+        region   = _REGION_MAP.get(str(dom_region or "").strip(), str(dom_region or "").strip())
+
+        # Derive status
+        if is_red or (close_d and close_d < today):
+            status = "Closed"
+        elif close_d and close_d >= today:
+            status = "To be Closed"
+        elif not open_d or open_d > today:
+            status = "New Launch"
+        else:
+            status = "Existing"
+
+        records.append({
+            "site_name":            site_name,
+            "region":               _clean(region),
+            "site_type":            loc_type,
+            "status":               status,
+            "sqft":                 int(sqft) if sqft and not isinstance(sqft, float) or (isinstance(sqft, float) and not math.isnan(sqft)) else 0,
+            "open_date":            open_d.isoformat() if open_d else None,
+            "close_date":           close_d.isoformat() if close_d else None,
+            "contractual_end_date": contract_d.isoformat() if contract_d else None,
+            "launch_contract_date": launch_d.isoformat() if launch_d else None,
+            "cuft":                 int(cuft) if cuft and not (isinstance(cuft, float) and math.isnan(cuft)) else 0,
+            "airport_code":         str(airport).strip() if airport else None,
+            "fc_id":                (int(fc_id) if isinstance(fc_id, (int, float)) and not (isinstance(fc_id, float) and math.isnan(fc_id)) else int(str(fc_id).split()[0]) if fc_id and str(fc_id).split()[0].isdigit() else None),
+            "is_virtual":           is_virtual,
+            "is_ftz":               is_ftz,
+            "is_merchant_specific": merch_spec,
+            "notes":                notes,
+        })
+
+    return records
+
+
 def load_site_directory() -> list[dict]:
     """
-    Load the Site Directory sheet from Site_Forecast_Ramp_view.xlsx.
+    Load site directory from Site Plan.xlsx (primary) with fallback to
+    Site_Forecast_Ramp_view.xlsx.
     Returns a list of dicts with keys:
       site_name, region, site_type, status, sqft, open_date, close_date, notes
-    Status values: 'Existing', 'New Launch', 'To be Closed', 'Debate'
+    Status values: 'Existing', 'New Launch', 'To be Closed', 'Closed'
     """
+    if SITE_PLAN_EXCEL.exists():
+        try:
+            records = _parse_site_plan()
+            logger.info("Site directory loaded: %d sites from Site Plan.xlsx", len(records))
+            return records
+        except Exception as e:
+            logger.error("Failed to load Site Plan.xlsx — falling back: %s", e)
+
+    # Fallback: old Site_Forecast_Ramp_view.xlsx
     if not SITE_FORECAST_EXCEL.exists():
         logger.warning("Site_Forecast_Ramp_view.xlsx not found — site directory unavailable")
         return []
@@ -648,8 +1008,6 @@ def load_site_directory() -> list[dict]:
         df = pd.read_excel(SITE_FORECAST_EXCEL, sheet_name="Site Directory", header=2)
         df.columns = [str(c).strip() for c in df.columns]
         df = df.dropna(subset=[df.columns[0]]).copy()
-
-        # Normalise column names to what we expect
         col_map = {
             df.columns[0]: "site_name",
             df.columns[1]: "region",
@@ -664,31 +1022,244 @@ def load_site_directory() -> list[dict]:
             "site_name", "region", "site_type", "status",
             "sqft", "open_date", "close_date", "notes"
         ]]
-
-        # Clean up dates
         for col in ["open_date", "close_date"]:
             df[col] = pd.to_datetime(df[col], errors="coerce").dt.strftime("%Y-%m-%d")
             df[col] = df[col].where(df[col].notna(), None)
-
         df["sqft"]      = pd.to_numeric(df["sqft"], errors="coerce").fillna(0).astype(int)
         df["site_name"] = df["site_name"].astype(str).str.strip()
         df["status"]    = df["status"].astype(str).str.strip()
         df["notes"]     = df["notes"].fillna("").astype(str).str.strip()
-
         import math
         def _clean(v):
-            if v is None:
-                return None
-            if isinstance(v, float) and (math.isnan(v) or math.isinf(v)):
-                return None
+            if v is None: return None
+            if isinstance(v, float) and (math.isnan(v) or math.isinf(v)): return None
             return v
-
-        records = [
-            {k: _clean(v) for k, v in row.items()}
-            for row in df.to_dict("records")
-        ]
+        records = [{k: _clean(v) for k, v in row.items()} for row in df.to_dict("records")]
         logger.info("Site directory loaded: %d sites from Site_Forecast_Ramp_view.xlsx", len(records))
         return records
     except Exception as e:
         logger.error("Failed to load site directory: %s", e)
         return []
+
+
+def build_site_forecast_from_plan() -> dict:
+    """
+    Generate site_forecast.json from Site Plan.xlsx.
+    Writes the result to data/site_forecast.json and returns it.
+    """
+    import json, math
+    from datetime import date
+    from dateutil.relativedelta import relativedelta
+
+    sites = _parse_site_plan()
+    today = date.today()
+
+    # ── Launches: New Launch sites (future open date) ─────────────────────
+    launches = []
+    for s in sites:
+        if s["status"] != "New Launch":
+            continue
+        launches.append({
+            "name":          s["site_name"],
+            "region":        s["region"],
+            "location_type": s["site_type"],
+            "open_date":     s["open_date"],
+            "contract_date": s["launch_contract_date"],
+            "sqft":          s["sqft"],
+            "cuft":          s["cuft"],
+            "airport":       s["airport_code"],
+            "notes":         s["notes"],
+        })
+    launches.sort(key=lambda x: (x["open_date"] or "9999"))
+
+    # ── Closing lists ────────────────────────────────────────────────────
+    def _closing_year(sites, year):
+        out = []
+        for s in sites:
+            if not s["close_date"]:
+                continue
+            try:
+                if date.fromisoformat(s["close_date"]).year == year:
+                    out.append({
+                        "name":       s["site_name"],
+                        "region":     s["region"],
+                        "close_date": s["close_date"],
+                        "sqft":       s["sqft"],
+                        "airport":    s["airport_code"],
+                        "notes":      s["notes"],
+                    })
+            except Exception:
+                pass
+        return sorted(out, key=lambda x: x["close_date"])
+
+    # ── Monthly sq ft timeline (Jan 2024 → Dec 2028) ──────────────────────
+    start = date(2024, 1, 1)
+    end   = date(2028, 12, 1)
+    timeline = []
+    cur = start
+    while cur <= end:
+        month_str = cur.strftime("%Y-%m")
+        month_end = (cur + relativedelta(months=1)) - relativedelta(days=1)
+
+        existing = new_launch = to_close = 0
+        by_type: dict[str, int] = {}
+
+        for s in sites:
+            sq = s["sqft"] or 0
+            if sq == 0:
+                continue
+            open_d  = date.fromisoformat(s["open_date"])  if s["open_date"]  else None
+            close_d = date.fromisoformat(s["close_date"]) if s["close_date"] else None
+            st = s["status"]
+
+            # Skip already-closed sites entirely
+            if st == "Closed":
+                continue
+
+            # Not yet open this month → counts as new_launch (planned future sq ft)
+            if open_d and open_d > month_end:
+                new_launch += sq
+                continue
+
+            # Currently open this month
+            if open_d is None or open_d <= month_end:
+                # Has already closed by this month's end → skip
+                if close_d and close_d <= cur:
+                    continue
+                if close_d:
+                    to_close += sq
+                else:
+                    existing += sq
+                by_type[s["site_type"]] = by_type.get(s["site_type"], 0) + sq
+
+        timeline.append({
+            "month":       month_str,
+            "existing":    existing,
+            "new_launch":  new_launch,
+            "to_close":    to_close,
+            "hub":         by_type.get("Hub", 0),
+            "sort_center": by_type.get("Sort Center", 0),
+            "sfn":         by_type.get("SFN", 0),
+            "sic":         by_type.get("SIC", 0),
+            "lts":         by_type.get("LTS", 0),
+        })
+        cur += relativedelta(months=1)
+
+    result = {
+        "sqft_timeline": timeline,
+        "launches":      launches,
+        "closing_2026":  _closing_year(sites, 2026),
+        "closing_2027":  _closing_year(sites, 2027),
+    }
+
+    out_path = SITE_PLAN_EXCEL.parent / "site_forecast.json"
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(result, f, indent=2)
+    logger.info("site_forecast.json rebuilt: %d months, %d launches, %d+%d closings",
+                len(timeline), len(launches),
+                len(result["closing_2026"]), len(result["closing_2027"]))
+    return result
+
+
+def update_site_plan_row(site_name: str, fields: dict) -> bool:
+    """
+    Update specific fields for a named site row in Site Plan.xlsx.
+    Supported field keys:
+      sqft, cuft, open_date, close_date, contractual_end_date,
+      launch_contract_date, notes, location_type, region, airport_code,
+      fc_id, is_virtual, is_ftz, is_merchant_specific,
+      is_closed  (True → set red font on name cell; False → clear to black)
+    Date values should be "YYYY-MM-DD" strings or None to clear.
+    Returns True if the row was found and saved.
+    """
+    import math as _math, os as _os
+    import openpyxl
+    from openpyxl.styles import Font
+    from datetime import date as _date, datetime as _dt
+
+    FIELD_COL = {
+        "sqft":                  "Sq Footage (SB Utilized)",
+        "cuft":                  "Est. CuFt SB Storage Avail.",
+        "open_date":             "Site Open Date *Inventory Arriving",
+        "close_date":            "Site Close Date",
+        "contractual_end_date":  "Contractual End Date",
+        "launch_contract_date":  "New Launch Contract Need By Date",
+        "notes":                 "Notes",
+        "location_type":         "Location",
+        "region":                "Dom Region",
+        "airport_code":          "Airport Code",
+        "fc_id":                 "FC ID",
+        "is_virtual":            "Virtual Site?",
+        "is_ftz":                "FTZ Site?",
+        "is_merchant_specific":  "Merchant Specific?",
+    }
+    DATE_FIELDS = {"open_date", "close_date", "contractual_end_date", "launch_contract_date"}
+
+    wb = openpyxl.load_workbook(str(SITE_PLAN_EXCEL), data_only=False)
+    ws = wb["Sheet1"]
+    raw_rows = list(ws.iter_rows(values_only=False))
+
+    headers = [c.value for c in raw_rows[1]]
+    H      = {h: i   for i, h in enumerate(headers) if h}      # 0-indexed
+    col_1i = {h: i+1 for i, h in enumerate(headers) if h}      # 1-indexed
+
+    # Locate target row (1-indexed, data starts at Excel row 3)
+    target = None
+    for row_idx, row in enumerate(raw_rows[2:], start=3):
+        if "Location: Name" not in H:
+            continue
+        val = row[H["Location: Name"]].value
+        if val and str(val).strip() == site_name.strip():
+            target = row_idx
+            break
+
+    if target is None:
+        logger.warning("update_site_plan_row: '%s' not found", site_name)
+        return False
+
+    for field, value in fields.items():
+        # ── Red-font toggle for "Closed" status ──────────────────────
+        if field == "is_closed":
+            if "Location: Name" not in H:
+                continue
+            cell = ws.cell(row=target, column=col_1i["Location: Name"])
+            old  = cell.font or Font()
+            color = "FFFF0000" if value else "FF000000"
+            cell.font = Font(
+                name=old.name, size=old.size, bold=old.bold,
+                italic=old.italic, underline=old.underline,
+                strike=old.strike, color=color,
+            )
+            continue
+
+        # ── Regular cell update ───────────────────────────────────────
+        col_name = FIELD_COL.get(field)
+        if not col_name or col_name not in col_1i:
+            continue
+
+        # Convert date strings → Python date objects; "" or None → clear the cell
+        if field in DATE_FIELDS:
+            if value and str(value).strip():
+                try:
+                    value = _date.fromisoformat(str(value).strip()[:10])
+                except Exception:
+                    value = None
+            else:
+                value = None   # clears the cell in Excel
+
+        ws.cell(row=target, column=col_1i[col_name]).value = value
+
+    # Atomic save: tempfile → rename
+    tmp = SITE_PLAN_EXCEL.with_name(SITE_PLAN_EXCEL.stem + "_edit_tmp.xlsx")
+    try:
+        wb.save(str(tmp))
+        _os.replace(str(tmp), str(SITE_PLAN_EXCEL))
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+
+    logger.info("Site Plan updated: '%s' fields=%s", site_name, list(fields.keys()))
+    return True

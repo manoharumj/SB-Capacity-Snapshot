@@ -78,12 +78,17 @@ The frontend (`api.js`) polls `/api/health` every 15 seconds and automatically r
 | `backend/slotting.py` | Merchant slotting decision engine: scores/ranks sites for a new merchant based on cube headroom, reachable fill, and trajectory; called by `POST /api/slot-merchant` |
 | `backend/planning.py` | Capacity planning engine: converts 26-week forecast-ts deltas into short-term (0–13 wk) and mid-term (13–26 wk) projections; status classification (At Risk/Watch/On Track/Needs Fill); per-site/region rollups and alert lists; called by `GET /api/planning` |
 | `backend/planning_v2.py` | Planning sandbox overlay: takes the standard planning payload and adds (1) per-site overdue pipeline reconciliation (LIVE / WAS LIVE, ZEROED / PENDING / STUCK / NO USER ID) by joining `merchant_pipeline` against `user_site_history`, (2) per-site top-2 concentration share, and (3) "clean" projections that subtract phantom (stuck+pending) cube from worst-case. Splits headline lists into `genuine_at_risk` (real ops problem) vs `phantom_only_at_risk` (pipeline-hygiene fix). Called by `GET /api/planning-sandbox` |
+| `backend/site_occupancy.py` | Site Occupancy view payload: per-site weekly history (from `merchant_fc_week.pkl`) + per-site current snapshot + per-merchant 8-month projection (from `gastank_v2.xlsx` `merchant_mom` sheet) + type tabs (`Bin` / `Pallette` / `Shelf` / `HalfPallet` / `DoublePallet`). Layered caches: `_history_cache` (per-site groupby, keyed on pickle mtime), `_response_cache` (full payload, 5-min TTL keyed on (gastank mtime, mfw mtime, planning fingerprint)). Reuses `build_planning_data()` for capacity ceilings and status thresholds (sourced from `status.py`). Called by `GET /api/site-occupancy` |
+| `backend/capacity_outlook.py` | Pure orchestrator behind `GET /api/capacity-outlook`. Composes `build_planning_data` + `build_planning_sandbox` + `build_site_occupancy` into a single payload (`network`, `regions`, `sites[name].{plan,sandbox,occupancy}`, `action_queue`, `type_tabs`). **Does not introduce new projection math** — `forecast_ts` (planning) is the canonical site-level projection; site_occupancy contributes per-merchant detail only. `?detail=true` includes the per-merchant payload (large); default suppresses it. Backed by a 5-min TTL cache in `main.py` keyed on (gastank mtime, mfw mtime, planning fingerprint) — same key as site_occupancy |
+| `backend/status.py` | Single source of truth for capacity-status thresholds (`AT_RISK_PCT=85`, `WATCH_PCT=75`, `ON_TRACK_PCT=60`). Imported by `planning.py`, `planning_v2.py`, `site_occupancy.py`, and `capacity_outlook.py`. Also exports `THRESHOLDS` dict that is mirrored back in API responses so the frontend doesn't hard-code the numbers. Update here, not in the consumers |
 | `backend/admin_notes.py` | Persistent site/region/network annotations stored in `data/admin_notes.json`; thread-safe CRUD with atomic writes; `notes_for_context()` formats notes as plain-text block injected into the chat system prompt; supports four note types: `action`, `info`, `warning`, `exit` |
 | `backend/config.py` | Pydantic settings loaded from `.env` |
 | `frontend/js/charts.js` | All Chart.js visualizations (~8 chart types) |
 | `frontend/js/slotting.js` | Slotting UI (Tools → Slot Merchant): prefills merchant data, calls backend, renders ranked site table |
 | `frontend/js/planning.js` | Planning UI: lazy-fetches `/api/planning`, renders network/region summary cards and site-level table with expand-to-merchant-arrivals; toggles between short-term and mid-term views |
 | `frontend/js/planning_v2.js` | Planning Sandbox UI: lazy-fetches `/api/planning-sandbox`, renders parallel "Sales Track" (overdue reconciliation → "is it coming or kill it?") and "Ops Track" (clean vs worst-case projection → "what to actually plan for") views into `#planSbxPanel`. Toggles between st (wk13) / mt (wk26) horizons |
+| `frontend/js/site_occupancy.js` | Site Occupancy UI: lazy-fetches `/api/site-occupancy`, renders site list with status badges + sparklines, expandable per-site type tabs (All / Bin / Pallette / Shelf / HalfPallet / DoublePallet), and per-merchant drill-down to monthly In/Out/Vol/loc-by-type |
+| `frontend/js/capacity_panel.js` | Phase-2 unified panel that replaces Capacity Plan + Plan Sandbox + Site Occupancy in the top nav. One fetch (`/api/capacity-outlook`) feeds three sub-tabs: **Network**, **Sites** (sortable, w13/w26 columns, status badges), **Actions** (action queue). Heavy drill-downs (per-merchant trend, full reconciliation grid) link out to the legacy panels (`planning_v2.js`, `site_occupancy.js`), which remain in the DOM but unrouted from the top nav |
 | `frontend/js/mbr.js` | MBR Scorecard: computes monthly history from `SITE_HISTORY`, renders per-region summary for monthly business review. Hazmat inventory and OtPP are **lazy-fetched** (not in `/api/all`) when the MBR panel opens. |
 | `frontend/js/table.js` | Site-level data table with sorting/filtering |
 | `frontend/js/fts_table.js` | Stepped forecast table: 26-week hierarchical capacity projection (Network → Region → Site → Merchants); lazy-fetches `/api/forecast-ts`; renders expandable rows with per-week util% heat bands |
@@ -109,6 +114,8 @@ The frontend (`api.js`) polls `/api/health` every 15 seconds and automatically r
 | `backend/queries/dim_packagetype.sql` | Authoritative `TypeId → TypeName + PEConversionFactor` from `dbo.DIM_PackageType`. Names preserved as-stored (e.g. "Pallette" not "Pallet") because gas-tank columns key off the raw value |
 | `backend/queries/hist_inbound.sql` / `hist_inbound_units.sql` | Last 12 months of received WRO units per (UserId, FC, MonthStart), scoped to the **active-merchant cohort** (non-zero inventory yesterday) so churn doesn't inflate seasonality. Drives per-FC inbound-ramp multipliers in the gas-tank |
 | `backend/queries/hist_outbound.sql` / `hist_outbound_units.sql` | Last 12 months of shipped units per (UserId, FC, MonthStart) — same active-merchant cohort. Drives per-FC outbound seasonality multipliers (captures BF/CM peak from prior-year actuals) |
+| `backend/queries/merchant_fc_week.sql` | Weekly inbound + outbound + on-hand at (UserId × FC × WeekStart × IsPackagingMat) grain — last 12 months, active-merchant cohort. Tighter rollup that replaces a SKU-level Power BI query (drops `tbl_variants`/COO Mongo joins entirely). Materializes `cube_per_unit` once into `#sku_vol`; HASH(UserId)-distributes each temp; conditional-SUM in lieu of PIVOT for B2B/B2C/Kitting; all quantity SUMs CAST to `BIGINT` to avoid Synapse 8115/22003. Cached as pickle at `data/.gastank_v2_cache/merchant_fc_week.pkl`; consumed by `build_gastank_v2.py` and `site_occupancy.py` |
+| `backend/queries/dim_user_names.sql` | Broad UserId → CompanyName lookup from `DIM_User`. Wider than `merchant_dim.sql` (which restricts to UserIds with active inventory at SFN/IC FCs); catches pipeline-only / hub-only / churned merchants whose names would otherwise show blank in joins. Used by gastank V2 to enrich the export sheet |
 
 **`/api/all` constituent endpoints** — `api.js` calls `/api/all` on load, which internally aggregates these lower-level routes (each also callable directly):
 - `GET /api/sites` — per-site current metrics (loc cube util, fill rate, product cube %)
@@ -121,6 +128,8 @@ The frontend (`api.js`) polls `/api/health` every 15 seconds and automatically r
 Other notable API endpoints (not reflected by a dedicated file):
 - `GET /api/planning` — short-term (wk 4/8/13) and mid-term (wk 26) capacity projections; per-site and per-region status, alert lists, and incoming merchant timelines; lazy-fetched when Planning tab opens
 - `GET /api/planning-sandbox` — same shape as `/api/planning` plus `sites[name].reconciliation`, `sites[name].concentration`, `sites[name].clean`, and a top-level `sandbox` block (`sales_track`, `ops_track`, `thresholds`). Joins `merchant_pipeline` × `user_site_history` to classify overdue rows, computes top-2 pipeline share per site, and produces "clean" (worst minus phantom) projections; powers the Planning Sandbox panel
+- `GET /api/site-occupancy` — payload for the Site Occupancy view: per-site current snapshot + 8-month projection trajectory + per-merchant drill-down (sourced from `gastank_v2.xlsx` and the cached `merchant_fc_week.pkl`); reuses planning-data capacity ceilings. Heavy build is cached for 5 minutes keyed on (gastank mtime, mfw mtime, planning fingerprint) — concurrent requests share one build pass
+- `GET /api/capacity-outlook` — **unified** Plan + Sandbox + Site Occupancy payload powering `capacity_panel.js`. Returns `{network, regions, sites: {<name>: {plan, sandbox, occupancy}}, short_term, mid_term, action_queue, type_tabs, thresholds, data_status}`. Default response suppresses per-merchant detail; pass `?detail=true` to include it (large). 5-min TTL cache keyed on (gastank mtime, mfw mtime, planning fingerprint); detail responses bypass the cache
 - `GET /api/forecast-ts` — raw 26-week forecast time-series used by planning and timeline charts; calls `get_forecast_ts()` which uses the in-memory cache
 - `GET /api/site-forecast` — sq ft timeline + launch list from `Site_Forecast_Ramp_view.xlsx`
 - `GET /api/site-directory` — full site list with status, open/close dates, and notes (also from that xlsx)
@@ -135,6 +144,7 @@ Other notable API endpoints (not reflected by a dedicated file):
 - `GET /api/health` — liveness check; returns `{status: "ok"}`
 - `GET /api/user-history` — per-merchant inventory grain (UserId × Site × Date × TypeId, last 14 days); split out of `/api/all` and lazy-fetched by the frontend after main paint to keep initial render fast. Pre-compresses the response body and caches the gzipped bytes (so warm hits don't re-gzip ~200 MB on every request); falls back to raw bytes if `Accept-Encoding` doesn't include gzip.
 - `GET /api/unit-forecast-merchant` — per-merchant unit forecast (Date × FC × UserID grain) from Analytics DB; lazy-fetched, Excel-first cache, 12h staleness window. Used for per-merchant outbound attribution and churn-aware planning. Returns `source: "excel_cache"` / `"analytics_db_seed"` / `"unavailable"`.
+- `GET /api/hist-seasonality` — combined per-(UserId, FC, MonthStart) inbound + outbound history (last 12 months) used to derive gas-tank seasonality multipliers. Excel-first with background DB refresh; returns `source: "excel_cache"` / `"live_db_seed"` / `"excel_fallback"` / `"no_data"`. Backed by `hist_inbound.sql` + `hist_outbound.sql`.
 - `GET /api/chat/refresh-context` — force-rebuilds the chat system prompt context (clears cached payload snapshot used by `/api/chat`)
 - `GET /api/admin/site-plan` — loads all `Site Plan.xlsx` rows as JSON for the Site Plan editor UI
 - `POST /api/admin/site-plan/update` — patches a single site's fields in `Site Plan.xlsx` and triggers `site_forecast.json` rebuild (this and the GET above are the only endpoints that mutate `Site Plan.xlsx`)
@@ -217,8 +227,9 @@ One-off scripts in `backend/` (run directly with `python -m backend.<script>`):
 - `check_columns.py` — prints column names from all fallback.xlsx sheets (useful for debugging schema drift)
 - `build_flowchart.py` — regenerates `data/Capacity_Dashboard_Flowchart.pdf` (8-page architecture/algorithm map). Requires `reportlab` (in requirements.txt).
 - `build_mdw11_chart.py` — regenerates `data/MDW11_capacity_brief.pdf` (6-page MDW-11 capacity brief: KPIs, time-series with pipeline+WRO+outbound, merchant attribution, overdue reconciliation). Requires `matplotlib` (in requirements.txt). Pulls live data from a running uvicorn (must be on :8000). Per-merchant outbound from Analytics DB if reachable, mix-constant approximation otherwise.
-- `build_uk_eu_gastank.py` — builds `data/gastank.xlsx` (or region-scoped `data/<slug>_gastank.xlsx` if `TARGET_REGIONS` is set at the top of the file): per-site, per-week capacity projection over a 35-week horizon (extends past forecast_ts' 26 wk to cover BF/CM). Formula: `end_cube = start_cube + inbound_total + pipeline − outbound_total`. Inbound multiplier = `SEASONALITY_WEIGHT × seasonal_idx + RECENCY_WEIGHT × recency_idx`; outbound applies a peak-uplift on top of `unit_forecast × cube_per_unit`. **Floor `organic` inbound fallback at 0** — outbound already captures decay; negative organic double-counts.
+- `build_uk_eu_gastank.py` — builds `data/gastank.xlsx` (or region-scoped `data/<slug>_gastank.xlsx` if `TARGET_REGIONS` is set at the top of the file): per-site, per-week capacity projection over a 52-week horizon (covers BF/CM ~wk 30 AND Q1 occupancy peak ~wk 44–48). Formula: `end_cube = start_cube + inbound_total + pipeline − outbound_total`. Inbound multiplier = `SEASONALITY_WEIGHT × seasonal_idx + RECENCY_WEIGHT × recency_idx`; outbound applies a peak-uplift on top of `unit_forecast × cube_per_unit`. **Floor `organic` inbound fallback at 0** — outbound already captures decay; negative organic double-counts. See "Gas-Tank Seasonality" below for the multiplier math.
 - `build_gastank_v2.py` — builds `data/gastank_v2.xlsx`: per-**(Site, UserId)** 8-month forward projection. Routes each merchant into one of four buckets — `Established` (≥6mo tenure: 6mo linear slope × prior-year-same-month seasonality), `New_lite` (thin history: weighted blend of own × parent × planning-category × network averages), `Pipeline_only` (in `merchant_pipeline.xlsx` with `EstimatedCube > 0` but no current storage; lump-sum at expected_arrival, ramp outbound 0/30/60/100% over 4mo), `Deadwood` (>6mo tenure + zero outbound 90d → flat). Inbound layering per month: `committed_in = max(pipeline, wro_scheduled)`; falls back to organic baseline if zero. Per-type loc growth allocates excess cube to `Pallette` (using `dim_packagetype.PEConversionFactor`). Caches SQL results to `data/.gastank_v2_cache/` (12h TTL); pass `--refresh-queries` to bypass.
+- `build_absolute_layered.py` — builds `data/absolute_layered_<today>.xlsx`: a deliberately naive projection that bypasses all forecasting math. Formula is `current_cube + cumsum(WRO_in_month) + cumsum(pipeline_in_month)` (then `/60` for pallets). No seasonality, no regression trend, no inbound/outbound ratio — only observable, committed inflows. Sheets: `merchant_layered`, `site_layered`, `region_layered`, `comparison` (this view vs gastank_v2 model). Use this as a sanity floor when the v2 gas-tank looks off — if absolute-layered is higher than gas-tank, gas-tank is suppressing committed cube; if lower, gas-tank is inferring inbound from seasonality.
 
 ## Planning Engine
 
@@ -283,6 +294,32 @@ One-off scripts in `backend/` (run directly with `python -m backend.<script>`):
   "golive_date": "YYYY-MM-DD"
 }
 ```
+
+## Gas-Tank Seasonality
+
+`build_uk_eu_gastank.py` and `build_gastank_v2.py` both derive their multipliers from `hist_inbound.sql` + `hist_outbound.sql` (last 12 months, **active-merchant cohort only** — non-zero inventory yesterday — so churn doesn't inflate seasonality).
+
+**Per-(FC, calendar_month) indices** (computed for inbound and outbound independently):
+- `seasonal_idx = same-calendar-month avg / 12-mo avg` — prior-year same-month signal ("Nov was historically 1.2× the avg")
+- `recency_idx = trailing-RECENCY_MONTHS avg / 12-mo avg` — current-trend signal ("last 3 mo are 0.85× — peak isn't materializing")
+- `blended_mult = SEASONALITY_WEIGHT × seasonal_idx + RECENCY_WEIGHT × recency_idx` (defaults: 0.70 / 0.30, must sum to 1.0; `RECENCY_MONTHS=3`)
+
+**Inbound application** (per (site, week)):
+1. `wro_scheduled` from open WROs (`inbound_wro.sql`, cube-native)
+2. `inbound_baseline` = per-site avg weekly WRO across first 13 wk where wro > 0
+3. `seasonal_inbound = inbound_baseline × in_blended_mult`
+4. `wro_seasonal_imputed = max(0, seasonal_inbound − wro_scheduled)` (don't double-count what's already on the books)
+5. Falls back to `organic_baseline` (floored at 0) only when both 1 and 4 are zero
+6. `inbound_used = wro_scheduled + wro_seasonal_imputed` (or organic fallback)
+
+**Outbound application** — peak-uplift only, never deducts in slow months because `forecast_ts`'s `unit_forecast` already encodes the baseline trajectory:
+- `outbound_base = unit_forecast × cube_per_unit` (past unit-forecast horizon → trailing-4-wk mean)
+- `outbound_peak_uplift = outbound_base × max(out_blended_mult − 1, 0)`
+- `outbound_total = outbound_base + outbound_peak_uplift`
+
+**Why floor `organic` at 0** (also called out as a feedback memory): outbound already captures organic decay; a negative organic inbound double-counts it and produces unphysical cube drops in slow months.
+
+`build_gastank_v2.py` reuses the same active-cohort SQL but applies the seasonality at the **per-merchant** grain (own × parent × planning-category × network blend for `New_lite`, prior-year-same-month for `Established`); see the script docstring for bucket routing.
 
 ## Pipeline SQL Data Sources
 

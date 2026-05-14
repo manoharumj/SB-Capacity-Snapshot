@@ -51,12 +51,19 @@ function buildAlertPanel() {
         ${sevIcon(r.severity)} ${r.label}
       </div>`).join('');
 
+    const closingBadge = (a.daysToClose != null && a.daysToClose < 365)
+      ? `<span style="background:#7f1d1d;color:#fca5a5;border-radius:2px;padding:1px 6px;font-size:9px;
+          font-weight:700;margin-left:4px;font-family:'IBM Plex Mono',monospace;white-space:nowrap;">
+          CLOSING ${a.daysToClose < 0 ? 'PAST DATE' : a.daysToClose+'d'}</span>` : '';
+
     return `
     <div class="alert-row ${sc}" onclick="openSiteModal('${a.site.replace(/'/g,"\\'")}')">
       <div class="alert-site">
-        <span class="alert-site-name">${a.site}</span>
+        <span class="alert-site-name">${a.site}</span>${closingBadge}
         <span class="pill pb" style="font-size:9px;">${a.region}</span>
-        <div style="font-size:10px;font-style:italic;color:#6b7280;margin-top:3px;font-family:IBM Plex Mono,monospace;">${recommendAction(a)}</div>
+        <div style="font-size:10px;font-style:italic;color:#6b7280;margin-top:3px;font-family:IBM Plex Mono,monospace;">
+          ${a.daysToClose != null && a.daysToClose < 365 ? '→ Consolidate inventory out — site is closing' : recommendAction(a)}
+        </div>
       </div>
       <div class="alert-util">
         <div style="font-size:18px;font-weight:700;font-family:'IBM Plex Mono',monospace;color:${a.util>=90?'#dc2626':a.util>=80?'#b45309':'#0891b2'}">

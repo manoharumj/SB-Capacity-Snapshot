@@ -30,7 +30,7 @@
           <div style="font-size:11px;color:#8a8880;margin-bottom:6px;letter-spacing:0.3px;">DATE</div>
           <div style="font-size:12px;color:#e8e6e1;margin-bottom:20px;" id="briefDateLabel">—</div>
           <button id="briefGenerateBtn" onclick="generateBrief()" style="width:100%;background:#6366f1;color:#fff;border:none;border-radius:4px;padding:10px;font-family:'IBM Plex Mono',monospace;font-size:12px;font-weight:600;cursor:pointer;letter-spacing:0.5px;">
-            Generate .docx
+            Generate Brief .docx
           </button>
           <div id="briefStatus" style="margin-top:12px;font-size:11px;color:#8a8880;text-align:center;min-height:16px;"></div>
         </div>
@@ -135,7 +135,7 @@
       status.textContent = 'Error: ' + err.message;
     } finally {
       btn.disabled    = false;
-      btn.textContent = 'Generate .docx';
+      btn.textContent = 'Generate Brief .docx';
     }
   };
 

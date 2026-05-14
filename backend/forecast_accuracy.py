@@ -98,22 +98,24 @@ def _weighted_lin_reg(xs, ys, ws):
     return {"slope": slope, "intercept": intercept, "r2": round(r2, 4)}
 
 
-def _regression_for_site(site_rows: pd.DataFrame, metric: str):
+def _regression_for_site(site_rows: pd.DataFrame, metric: str, as_of: pd.Timestamp = None):
     """
     Run 90-day exponentially-weighted regression on site history for one metric.
+    as_of: if given, pretend today is this date (used for backfill — no lookahead).
     Returns dict with slope, intercept, r2, current_value, current_day_offset.
     """
-    # Use last 90 CALENDAR DAYS, not last 90 rows.
-    # site_history has mixed granularity: monthly pre-2026, weekly, then daily.
-    # .tail(90) would pull years of old monthly data → near-zero slope → skipped.
-    from datetime import date as _date, timedelta as _td
-    cutoff = pd.Timestamp(_date.today() - _td(days=90))
+    if as_of is None:
+        from datetime import date as _date, timedelta as _td
+        as_of = pd.Timestamp(_date.today() - _td(days=0))
+
+    cutoff = as_of - pd.Timedelta(days=90)
     rows = (
         site_rows[["weekstart", metric]]
         .dropna(subset=[metric])
         .sort_values("weekstart")
     )
-    rows = rows[rows["weekstart"] >= cutoff]
+    # No lookahead: only data up to as_of
+    rows = rows[(rows["weekstart"] >= cutoff) & (rows["weekstart"] <= as_of)]
     if len(rows) < 5:
         return None
 
@@ -337,6 +339,205 @@ def reconcile_actuals(payload: dict) -> int:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# BACKFILL — retroactively compute accuracy from existing SITE_HISTORY
+# ─────────────────────────────────────────────────────────────────────────────
+
+def backfill_accuracy(payload: dict, weeks_back: int = 16) -> dict:
+    """
+    Retroactively compute forecast accuracy using historical data only available
+    up to each past snapshot date (no lookahead).
+
+    For each Sunday in the last `weeks_back` weeks:
+      - Run regression using only data ≤ that date (90-day window)
+      - Project D+7, D+14, D+30
+      - Look up actual values from site_history at target dates
+      - Write snapshot + actuals rows (idempotent — skips already-reconciled keys)
+
+    Returns {"snapshots_written": N, "actuals_written": M, "sites": K}
+    """
+    site_history = payload.get("site_history", [])
+    all_sites    = payload.get("sites", [])
+    if not site_history:
+        logger.warning("backfill_accuracy: no site_history in payload")
+        return {"snapshots_written": 0, "actuals_written": 0, "sites": 0}
+
+    df_hist = pd.DataFrame(site_history)
+    df_hist["weekstart"] = pd.to_datetime(df_hist["weekstart"])
+
+    region_map = {s.get("SiteName", ""): s.get("regionname", "") for s in all_sites}
+    today = date.today()
+
+    # Generate candidate snapshot dates: every Sunday going back weeks_back weeks
+    # Use the actual dates present in site_history for alignment (no gaps on non-snapshot days)
+    all_dates_in_hist = sorted(df_hist["weekstart"].dropna().unique())
+    cutoff_date = pd.Timestamp(today - timedelta(days=weeks_back * 7))
+    # Restrict to dates that are at least min(horizon) days before today so actuals exist
+    max_snap_date = pd.Timestamp(today - timedelta(days=min(HORIZONS)))
+    candidate_dates = [
+        d for d in all_dates_in_hist
+        if cutoff_date <= d <= max_snap_date
+    ]
+    # Sample at most weekly (keep every 7th day approx) to avoid thousands of rows
+    sampled: list[pd.Timestamp] = []
+    last_kept = None
+    for d in candidate_dates:
+        if last_kept is None or (d - last_kept).days >= 6:
+            sampled.append(d)
+            last_kept = d
+
+    if not sampled:
+        logger.info("backfill_accuracy: no candidate snapshot dates found")
+        return {"snapshots_written": 0, "actuals_written": 0, "sites": 0}
+
+    # Load existing reconciled keys to skip duplicates
+    existing_keys: set = set()
+    if ACCURACY_FILE.exists():
+        try:
+            df_ex = pd.read_excel(ACCURACY_FILE, sheet_name="actuals", dtype=str)
+            existing_keys = set(
+                zip(df_ex.get("snapshot_date", pd.Series([])),
+                    df_ex.get("site",          pd.Series([])),
+                    df_ex.get("metric",        pd.Series([])),
+                    df_ex.get("horizon_days",  pd.Series([])))
+            )
+        except Exception:
+            pass
+
+    # Build actual lookup: (site, weekstart_str) → {metric: value}
+    act_lookup: dict[tuple, dict] = {}
+    for _, row in df_hist.iterrows():
+        k = (row["SiteName"], row["weekstart"].strftime("%Y-%m-%d"))
+        act_lookup[k] = {m: row.get(m) for m in METRICS}
+
+    def _lookup_actual(site: str, target_ts: pd.Timestamp):
+        """Nearest actual within ±6 days."""
+        best, best_diff = None, timedelta(days=7)
+        for offset in range(-6, 7):
+            candidate = (target_ts + timedelta(days=offset)).strftime("%Y-%m-%d")
+            row = act_lookup.get((site, candidate))
+            if row:
+                diff = timedelta(days=abs(offset))
+                if diff < best_diff:
+                    best, best_diff = row, diff
+                if best_diff == timedelta(0):
+                    break  # exact match — can't do better
+        return best
+
+    # Pre-group by site once to avoid O(sites × snap_dates) DataFrame scans
+    site_groups   = {site: grp for site, grp in df_hist.groupby("SiteName")}
+    site_min_date = df_hist.groupby("SiteName")["weekstart"].min()
+
+    new_snaps: list[dict]   = []
+    new_actuals: list[dict] = []
+    sites_processed: set    = set()
+
+    for snap_ts in sampled:
+        snap_date_str = snap_ts.strftime("%Y-%m-%d")
+        sites = [s for s, min_d in site_min_date.items() if min_d <= snap_ts]
+
+        for site in sites:
+            site_rows = site_groups[site]
+            region    = region_map.get(site, "")
+
+            for metric in METRICS:
+                if metric not in site_rows.columns:
+                    continue
+                reg = _regression_for_site(site_rows, metric, as_of=snap_ts)
+                if not reg:
+                    continue
+
+                sites_processed.add(site)
+
+                for horizon in HORIZONS:
+                    key = (snap_date_str, site, metric, str(horizon))
+                    projected    = reg["current_value"] + reg["slope"] * horizon
+                    projected    = round(min(100.0, max(0.0, projected)), 3)
+                    target_ts    = snap_ts + timedelta(days=horizon)
+                    target_str   = target_ts.strftime("%Y-%m-%d")
+
+                    new_snaps.append({
+                        "snapshot_date":     snap_date_str,
+                        "site":              site,
+                        "region":            region,
+                        "horizon_days":      horizon,
+                        "target_date":       target_str,
+                        "metric":            metric,
+                        "current_value":     round(reg["current_value"], 3),
+                        "projected_value":   projected,
+                        "slope_pct_per_day": round(reg["slope"], 5),
+                        "r2":                reg["r2"],
+                        "data_source":       "backfill",
+                    })
+
+                    if key in existing_keys:
+                        continue
+
+                    actual_row = _lookup_actual(site, target_ts)
+                    if actual_row is None:
+                        continue
+                    actual_val = actual_row.get(metric)
+                    if actual_val is None or pd.isna(actual_val):
+                        continue
+                    actual_val = float(actual_val)
+
+                    error     = round(actual_val - projected, 3)
+                    abs_error = round(abs(error), 3)
+                    pct_error = round(error / projected * 100, 2) if abs(projected) >= 0.5 else None
+
+                    new_actuals.append({
+                        "snapshot_date":     snap_date_str,
+                        "site":              site,
+                        "region":            region,
+                        "horizon_days":      horizon,
+                        "target_date":       target_str,
+                        "metric":            metric,
+                        "current_value":     round(reg["current_value"], 3),
+                        "projected_value":   projected,
+                        "actual_value":      round(actual_val, 3),
+                        "error":             error,
+                        "abs_error":         abs_error,
+                        "pct_error":         pct_error,
+                        "slope_pct_per_day": round(reg["slope"], 5),
+                        "r2":                reg["r2"],
+                        "reconciled_date":   today.isoformat(),
+                        "data_source":       "backfill",
+                    })
+
+    if new_snaps:
+        df_snaps = pd.DataFrame(new_snaps, columns=SNAPSHOT_COLS)
+        _upsert_sheet(ACCURACY_FILE, "snapshots", df_snaps,
+                      key_cols=["snapshot_date", "site", "metric", "horizon_days"])
+
+    if new_actuals:
+        # Load existing actuals, merge, rebuild summary
+        try:
+            df_existing_actuals = pd.read_excel(ACCURACY_FILE, sheet_name="actuals", dtype=str)
+        except Exception:
+            df_existing_actuals = pd.DataFrame(columns=ACTUAL_COLS)
+
+        df_new_actuals  = pd.DataFrame(new_actuals, columns=ACTUAL_COLS)
+        df_all_actuals  = pd.concat([df_existing_actuals, df_new_actuals], ignore_index=True)
+        # De-duplicate by key (keep last = newer backfill run wins)
+        df_all_actuals  = df_all_actuals.drop_duplicates(
+            subset=["snapshot_date", "site", "metric", "horizon_days"], keep="last"
+        )
+        _upsert_sheet(ACCURACY_FILE, "actuals", df_all_actuals, key_cols=None, replace=True)
+        _rebuild_summary(df_all_actuals)
+
+    logger.info(
+        "backfill_accuracy: %d snapshot rows, %d actuals written across %d sites (%d weeks back)",
+        len(new_snaps), len(new_actuals), len(sites_processed), weeks_back,
+    )
+    return {
+        "snapshots_written": len(new_snaps),
+        "actuals_written":   len(new_actuals),
+        "sites":             len(sites_processed),
+        "weeks_back":        weeks_back,
+        "snapshot_dates":    len(sampled),
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # SUMMARY SHEET
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -420,11 +621,8 @@ def _upsert_sheet(
                 if c not in df_existing.columns:
                     df_existing[c] = None
             new_keys = set(zip(*[df_new[c].astype(str) for c in key_cols]))
-            mask = pd.Series(
-                [tuple(str(r[c]) for c in key_cols) not in new_keys
-                 for _, r in df_existing.iterrows()]
-            )
-            df_existing = df_existing[mask.values]
+            existing_key_series = df_existing[key_cols].astype(str).apply(tuple, axis=1)
+            df_existing = df_existing[~existing_key_series.isin(new_keys)]
 
         df_final = pd.concat([df_existing, df_new], ignore_index=True)
     else:

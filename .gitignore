@@ -11,7 +11,23 @@ venv/
 *.xlsx
 *.zip
 *.xls
-data/.cache.json
-data/site_forecast.json
+*.pkl
+*.pdf
+*.docx
+*.png
+
+# Local-only artifacts (everything in data/ is generated or downloaded; never
+# commit. Site Plan.xlsx and fallback.xlsx live here but are large/sensitive)
+data/
+
+# Restore-point snapshots created by ad-hoc backups
+backups/
+
+# Cache and runtime state
 backend/.cache.json
+backend/.cache_*.pkl
+backend/tmp*.json
 .claude/
+
+# Scratch/debug scripts
+backend/cjeck.py

@@ -5,7 +5,7 @@
   <link rel="icon" type="image/x-icon" href="/favicon.ico">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Capacity Intelligence Dashboard</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<script src="/static/js/chart.umd.min.js"></script>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/static/css/styles.css"></head>
 <body>
@@ -32,7 +32,7 @@
   </div>
   <div style="display:flex;gap:12px;align-items:center;">
     <span id="refreshedAt" class="refreshed-at">—</span>
-    <button id="btnRefresh" onclick="refreshData().then(payload => { setData(payload); initFilters(); applyFilters(); buildTrendChart(); buildRegionChart(); buildHistChart(); buildContractChart(); buildMerchantLeaderboard(); buildForecastPanel(); buildPipelinePanel(); buildOccupancyStory(); buildGrowthPanel(); buildAlertPanel(); })">
+    <button id="btnRefresh" onclick="refreshData().then(payload => { setData(payload); initFilters(); applyFilters(); buildTrendChart(); buildRegionChart(); buildHistChart(); buildContractChart(); buildMerchantLeaderboard(); buildForecastPanel(); buildPipelinePanel(); _ftsData=null; buildForecastTimeSeries(); buildOccupancyStory(); buildGrowthPanel(); buildAlertPanel(); loadUserHistory(); _planData=null; if(_activeTab==='network') buildPlanningPanel(); })">
       ↻ Refresh
     </button>
     <!-- Tools pill dropdown -->
@@ -40,15 +40,27 @@
       <button id="btnTools" onclick="toggleToolsMenu()" style="background:#2a2a27;color:#e8e6e1;border:1px solid #444;border-radius:20px;padding:7px 14px 7px 12px;font-family:'IBM Plex Mono',monospace;font-size:11px;font-weight:600;cursor:pointer;letter-spacing:0.3px;display:flex;align-items:center;gap:6px;">
         <span>⚙</span> Tools <span id="toolsChevron" style="font-size:9px;transition:transform 0.15s;">▼</span>
       </button>
-      <div id="toolsMenu" style="display:none;position:absolute;right:0;top:calc(100% + 6px);background:#1e1e1c;border:1px solid #333;border-radius:6px;min-width:180px;overflow:hidden;z-index:1000;box-shadow:0 4px 16px rgba(0,0,0,0.4);">
+      <div id="toolsMenu" style="display:none;position:absolute;right:0;top:calc(100% + 6px);background:#1e1e1c;border:1px solid #333;border-radius:6px;min-width:180px;overflow:hidden;z-index:2000;box-shadow:0 4px 20px rgba(0,0,0,0.6);">
         <button onclick="toggleExcelDiag();closeToolsMenu();" style="width:100%;background:none;border:none;border-bottom:1px solid #2a2a27;color:#e8e6e1;font-family:'IBM Plex Mono',monospace;font-size:11px;font-weight:500;cursor:pointer;padding:10px 16px;text-align:left;display:flex;align-items:center;gap:8px;" onmouseover="this.style.background='#2a2a27'" onmouseout="this.style.background='none'">
           <span style="font-size:13px;">🗄</span> Data Freshness
         </button>
         <button onclick="toggleMbrPage();closeToolsMenu();" style="width:100%;background:none;border:none;border-bottom:1px solid #2a2a27;color:#e8e6e1;font-family:'IBM Plex Mono',monospace;font-size:11px;font-weight:500;cursor:pointer;padding:10px 16px;text-align:left;display:flex;align-items:center;gap:8px;" onmouseover="this.style.background='#2a2a27'" onmouseout="this.style.background='none'">
           <span style="font-size:13px;">📋</span> MBR Scorecard
         </button>
-        <button onclick="openBriefModal();closeToolsMenu();" style="width:100%;background:none;border:none;color:#e8e6e1;font-family:'IBM Plex Mono',monospace;font-size:11px;font-weight:500;cursor:pointer;padding:10px 16px;text-align:left;display:flex;align-items:center;gap:8px;" onmouseover="this.style.background='#2a2a27'" onmouseout="this.style.background='none'">
+        <button onclick="openBriefModal();closeToolsMenu();" style="width:100%;background:none;border:none;border-bottom:1px solid #2a2a27;color:#e8e6e1;font-family:'IBM Plex Mono',monospace;font-size:11px;font-weight:500;cursor:pointer;padding:10px 16px;text-align:left;display:flex;align-items:center;gap:8px;" onmouseover="this.style.background='#2a2a27'" onmouseout="this.style.background='none'">
           <span style="font-size:13px;">📄</span> Capacity Brief
+        </button>
+        <button onclick="openSlottingPage();closeToolsMenu();" style="width:100%;background:none;border:none;border-bottom:1px solid #2a2a27;color:#e8e6e1;font-family:'IBM Plex Mono',monospace;font-size:11px;font-weight:500;cursor:pointer;padding:10px 16px;text-align:left;display:flex;align-items:center;gap:8px;" onmouseover="this.style.background='#2a2a27'" onmouseout="this.style.background='none'">
+          <span style="font-size:13px;">🏭</span> Slot Merchant
+        </button>
+        <button onclick="toggleChat();closeToolsMenu();" style="width:100%;background:none;border:none;border-bottom:1px solid #2a2a27;color:#e8e6e1;font-family:'IBM Plex Mono',monospace;font-size:11px;font-weight:500;cursor:pointer;padding:10px 16px;text-align:left;display:flex;align-items:center;gap:8px;" onmouseover="this.style.background='#2a2a27'" onmouseout="this.style.background='none'">
+          <span style="font-size:13px;">💬</span> AI Assistant
+        </button>
+        <button onclick="openAdminNotes();closeToolsMenu();" style="width:100%;background:none;border:none;border-bottom:1px solid #2a2a27;color:#e8e6e1;font-family:'IBM Plex Mono',monospace;font-size:11px;font-weight:500;cursor:pointer;padding:10px 16px;text-align:left;display:flex;align-items:center;gap:8px;" onmouseover="this.style.background='#2a2a27'" onmouseout="this.style.background='none'">
+          <span style="font-size:13px;">📋</span> Admin Notes
+        </button>
+        <button onclick="openSitePlanAdmin();closeToolsMenu();" style="width:100%;background:none;border:none;color:#c8a84b;font-family:'IBM Plex Mono',monospace;font-size:11px;font-weight:500;cursor:pointer;padding:10px 16px;text-align:left;display:flex;align-items:center;gap:8px;" onmouseover="this.style.background='#2a2a27'" onmouseout="this.style.background='none'">
+          <span style="font-size:13px;">📐</span> Edit Site Plan
         </button>
       </div>
     </div>
@@ -61,11 +73,11 @@
 
 <!-- Methodology strip -->
 <div class="method-strip">
-  <div class="method-item"><strong>Loc Cube Util</strong> = Total_cube_capacity_occupied ÷ Total_cube_capacity</div>
-  <div class="method-item"><strong>Product Cube %</strong> = Product_cube_stored ÷ Total_cube_capacity</div>
-  <div class="method-item"><strong>Loc Fill Rate</strong> = Occupied_reachable_locs ÷ Total_reachable_locs</div>
-  <div class="method-item"><strong>Outside Map</strong> = Product stored outside WMS mapped locations</div>
-  <div class="method-item"><strong>Sellable Cube</strong> = Product_cube_stored − Packaging_mat_cube</div>
+  <div class="method-item" title="Primary space metric. ≥85% = critical, no more inbound. Cube = locations × their type constant (bin 0.91 cu ft, shelf 6.71, pallet 60)."><strong>Loc Cube Util</strong> = occupied cube ÷ total cube · <span style="color:#ef4444;">≥85% = critical</span></div>
+  <div class="method-item" title="Product only (excludes packaging material). Higher than Loc Cube Util means oversized product is partly stored outside its designated location type."><strong>Product Cube %</strong> = product cube ÷ total cube · <span style="color:#8b5cf6;">excl. packaging</span></div>
+  <div class="method-item" title="Slot-level headcount. Can diverge from Cube Util if SKU mix skews heavy (e.g. all pallets filled but bins empty). ≥85% = action required."><strong>Loc Fill Rate</strong> = occupied reachable locs ÷ total reachable · <span style="color:#3b82f6;">slot count</span></div>
+  <div class="method-item" title="Product placed beyond WMS-mapped locations — usually staging areas or ad-hoc floor spots. Indicates overflow; must be resolved before more inbound."><strong>Outside Map</strong> = product stored outside WMS · <span style="color:#f59e0b;">overflow indicator</span></div>
+  <div class="method-item" title="Cube available for customer product. Total cube minus packaging/void-fill cube. Use this to gauge actual merchant storage capacity."><strong>Sellable Cube</strong> = product cube − packaging cube · <span style="color:#22c55e;">merchant storage</span></div>
 </div>
 
 <!-- KPIs -->
@@ -126,10 +138,44 @@
   </div>
 </div>
 
+<!-- TAB NAVIGATION — inside stickyShell so it scrolls/sticks with the header -->
+<nav id="tabNav">
+  <button class="tnav-btn tnav-active" data-tab="overview"  onclick="switchTab('overview',this)">
+    <span class="tnav-icon">▦</span> Overview
+  </button>
+  <button class="tnav-btn" data-tab="activity"  onclick="switchTab('activity',this)">
+    <span class="tnav-icon">↔</span> Activity
+    <span class="tnav-badge" id="tnav-badge-activity" style="display:none;"></span>
+  </button>
+  <button class="tnav-btn" data-tab="forecast"  onclick="switchTab('forecast',this)">
+    <span class="tnav-icon">◈</span> Forecast &amp; Pipeline
+  </button>
+  <button class="tnav-btn" data-tab="network"   onclick="switchTab('network',this)">
+    <span class="tnav-icon">◎</span> Capacity Plan
+  </button>
+  <button class="tnav-btn" data-tab="plansbx"   onclick="switchTab('plansbx',this)">
+    <span class="tnav-icon">◐</span> Plan Sandbox
+  </button>
+</nav>
+
 </div><!-- /stickyShell -->
 
+<!-- ═══════════════════════════════════════════════════════════════════════
+     CAPACITY — unified panel (Phase 2 of merger plan).
+     Replaces the old Capacity Plan + Plan Sandbox + Site Occupancy tabs.
+     Three sub-tabs internally: Network / Sites / Actions. One backend
+     fetch from /api/capacity-outlook (forecast_ts canonical).
+     ═══════════════════════════════════════════════════════════════════════ -->
+<div id="sectionCapacity" style="padding:0 16px 16px;display:none;">
+  <div id="capacityRoot">
+    <div style="text-align:center;padding:60px 0;color:#9ca3af;font-size:14px;">
+      Loading capacity outlook…
+    </div>
+  </div>
+</div>
+
 <!-- Charts grid -->
-<div class="grid">
+<div class="grid" id="sectionOverview">
 
   <div class="panel full">
     <div class="panel-title" id="barTitle">Location Cube Utilization % by Site — Latest Snapshot</div>
@@ -217,19 +263,13 @@
 </div>
 
 <!-- NETWORK ACTIVITY PANEL: WoW Story + Merchant Detail -->
-<div class="panel-row" style="padding:0 16px 16px;">
+<div class="panel-row" id="sectionActivity" style="display:none;padding:0 16px 16px;">
   <div class="panel full" id="networkActivityPanel">
 
-    <!-- Shared header + region filter -->
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">
-      <div>
-        <div class="panel-title">Network Activity · WoW Occupancy Story &amp; Merchant Detail</div>
-        <div class="panel-sub" id="networkActivitySub">Region WoW movement · who added or released locations · which merchants are filling the network</div>
-      </div>
-      <select id="osRegion" onchange="buildOccupancyStory();buildMerchantLeaderboard();"
-        style="font-family:'IBM Plex Mono',monospace;font-size:11px;padding:4px 8px;border:1px solid #2a2a27;border-radius:3px;background:#161614;">
-        <option value="">All Regions</option>
-      </select>
+    <!-- Panel header -->
+    <div style="margin-bottom:12px;">
+      <div class="panel-title">Network Activity · WoW Occupancy Story &amp; Merchant Detail</div>
+      <div class="panel-sub" id="networkActivitySub"><strong>WoW Story</strong> = who moved cube this week · <strong>Merchant Detail</strong> = cross-site leaderboard</div>
     </div>
 
     <!-- Tab bar -->
@@ -246,7 +286,17 @@
 
     <!-- TAB 1: WoW Story -->
     <div id="naStoryPanel">
-      <div style="margin-bottom:10px;">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
+        <select id="osRegion" onchange="document.getElementById('osSite').value='';buildOccupancyStory();buildMerchantLeaderboard();"
+          style="font-family:'IBM Plex Mono',monospace;font-size:11px;padding:4px 8px;border:1px solid #2a2a27;border-radius:3px;background:#161614;">
+          <option value="">All Regions</option>
+        </select>
+        <select id="osSite" onchange="buildOccupancyStory();buildMerchantLeaderboard();"
+          style="font-family:'IBM Plex Mono',monospace;font-size:11px;padding:4px 8px;border:1px solid #2a2a27;border-radius:3px;background:#161614;display:none;"
+          title="Drill down to a specific FC within the selected region">
+          <option value="">All FCs</option>
+        </select>
+        <div style="width:1px;height:16px;background:#2a2a27;margin:0 2px;"></div>
         <select id="osView" onchange="buildOccupancyStory()"
           style="font-family:'IBM Plex Mono',monospace;font-size:11px;padding:4px 8px;border:1px solid #2a2a27;border-radius:3px;background:#161614;">
           <option value="auto">↕ Auto (by region)</option>
@@ -262,6 +312,11 @@
     <!-- TAB 2: Merchant Detail -->
     <div id="naMerchantsPanel" style="display:none;">
       <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px;">
+
+        <!-- Region filter -->
+        <select id="mlRegionFilter" onchange="buildMerchantLeaderboard()" style="font-family:'IBM Plex Mono',monospace;font-size:11px;padding:4px 8px;border:1px solid #2a2a27;border-radius:3px;background:#161614;color:#e8e6e1;">
+          <option value="">All Regions</option>
+        </select>
 
         <!-- FC multi-select -->
         <div class="ml-multisel" id="mlFcWrap">
@@ -310,14 +365,14 @@
 
 
 <!-- CAPACITY FORECAST PANEL — dark theme -->
-<div class="panel-row" style="padding:0 16px 16px;">
+<div class="panel-row" id="sectionForecast" style="display:none;padding:0 16px 16px;">
   <div class="panel full" id="forecastPanel">
     <!-- Header -->
     <div class="fc-header">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;padding-bottom:14px;">
         <div>
           <h2>Capacity Forecast · Which Sites Need Attention and When</h2>
-          <div class="fc-sub" id="forecastSub">Loc Fill Rate % · 90-day weighted regression · adjusted for inbound WROs + outbound depletion</div>
+          <div class="fc-sub" id="forecastSub">Days until each site hits 85%/90% fill · uses 90-day weighted trend + inbound WRO pressure + outbound depletion · blue pills = top merchants by cube · amber = growing merchants this week · click any row for detail</div>
         </div>
         <div style="display:flex;gap:8px;">
         </div>
@@ -370,30 +425,105 @@
 </div>
 
 <!-- MERCHANT PIPELINE PANEL -->
-<div class="panel-row" style="padding:0 16px 16px;">
+<div class="panel-row" id="sectionPipeline" style="display:none;padding:0 16px 16px;">
   <div class="panel full" id="pipelinePanel">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px;">
-      <div>
-        <div class="panel-title">Merchant Pipeline · Incoming Demand by FC</div>
-        <div class="panel-sub" id="pipelineSub">JIRA tickets + Salesforce opportunities → FC impact</div>
+      <div style="display:flex;align-items:center;gap:16px;">
+        <div>
+          <div class="panel-title">Merchant Pipeline · Incoming Demand by FC</div>
+          <div class="panel-sub" id="pipelineSub">JIRA tickets + Salesforce opportunities → FC impact</div>
+        </div>
+        <div style="display:flex;gap:4px;">
+          <button id="pipelineTabPipeline" onclick="switchPipelineTab('pipeline')"
+            style="background:#22c55e22;color:#22c55e;border:1px solid #22c55e55;border-radius:4px;padding:4px 12px;font-size:10px;font-family:'IBM Plex Mono',monospace;cursor:pointer;">
+            Pipeline
+          </button>
+          <button id="pipelineTabConversion" onclick="switchPipelineTab('conversion')"
+            style="background:var(--panel2);color:var(--muted);border:1px solid var(--border);border-radius:4px;padding:4px 12px;font-size:10px;font-family:'IBM Plex Mono',monospace;cursor:pointer;">
+            Deal Conversion
+          </button>
+        </div>
       </div>
-      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+      <div id="pipelineFilters" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+        <input id="pipelineSearchFilter" type="text" placeholder="Search merchant…" oninput="buildPipelinePanel()"
+          style="background:var(--panel2);color:var(--fg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;font-size:10px;font-family:'IBM Plex Mono',monospace;width:160px;outline:none;" />
         <select id="pipelineStageFilter" onchange="buildPipelinePanel()" style="background:var(--panel2);color:var(--fg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;font-size:10px;font-family:'IBM Plex Mono',monospace;">
           <option value="">All Stages</option>
         </select>
         <select id="pipelineFcFilter" onchange="buildPipelinePanel()" style="background:var(--panel2);color:var(--fg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;font-size:10px;font-family:'IBM Plex Mono',monospace;">
           <option value="">All FCs / Regions</option>
         </select>
+        <button id="pipelineEligibleFilter" data-active="0"
+          onclick="var a=this.dataset.active==='1'?'0':'1';this.dataset.active=a;this.style.borderColor=a==='1'?'#22c55e':'var(--border)';this.style.color=a==='1'?'#22c55e':'var(--muted)';this.style.background=a==='1'?'rgba(34,197,94,0.1)':'var(--panel2)';buildPipelinePanel();"
+          style="background:var(--panel2);color:var(--muted);border:1px solid var(--border);border-radius:4px;padding:4px 10px;font-size:10px;font-family:'IBM Plex Mono',monospace;cursor:pointer;white-space:nowrap;"
+          title="Show only merchants where access date ≤ 120d ago AND expected arrival is within next 120 days">
+          ⏳ Eligible Window
+        </button>
         <button onclick="_pipelineData=null;buildPipelinePanel()" style="background:var(--panel2);color:var(--muted);border:1px solid var(--border);border-radius:4px;padding:4px 10px;font-size:10px;font-family:'IBM Plex Mono',monospace;cursor:pointer;">Refresh</button>
       </div>
     </div>
     <div id="pipelineKpis" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px;"></div>
     <div id="pipelineBody" style="max-height:500px;overflow-y:auto;"></div>
+    <div id="conversionSearchBar" style="display:none;margin-bottom:10px;gap:6px;align-items:center;flex-wrap:wrap;">
+      <input id="conversionSearchInput" type="text" placeholder="Search merchant…" oninput="filterConversionTable()"
+        style="background:var(--panel2);color:var(--fg);border:1px solid var(--border);border-radius:4px;padding:5px 10px;font-size:10px;font-family:'IBM Plex Mono',monospace;width:220px;outline:none;" />
+      <select id="conversionFcFilter" onchange="buildConversionTab()"
+        style="background:var(--panel2);color:var(--fg);border:1px solid var(--border);border-radius:4px;padding:4px 8px;font-size:10px;font-family:'IBM Plex Mono',monospace;">
+        <option value="">All FCs / Regions</option>
+      </select>
+    </div>
+    <div id="conversionBody" style="display:none;max-height:600px;overflow-y:auto;"></div>
+  </div>
+</div>
+
+<!-- PIPELINE CAPACITY SUMMARY — Forecast & Pipeline tab -->
+<div class="panel-row" id="sectionPlanPipeline" style="display:none;padding:0 16px 16px;">
+  <div class="panel full">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">
+      <div>
+        <div class="panel-title">Incoming Pipeline · Capacity Impact by Region &amp; Week</div>
+        <div class="panel-sub">JIRA + SF arrivals mapped to sites · cube by region and arrival week · click any row to expand merchants</div>
+      </div>
+    </div>
+    <div id="planPipelineSummaryContainer"></div>
+  </div>
+</div>
+
+<!-- PLANNING PANEL -->
+<div class="panel-row" id="sectionPlanSbx" style="display:none;padding:0 16px 16px;">
+  <div id="planSbxPanel"></div>
+</div>
+
+<!-- SITE OCCUPANCY PANEL -->
+<div class="panel-row" id="sectionSiteOcc" style="display:none;padding:0 16px 16px;">
+  <div id="siteOccPanel"></div>
+</div>
+
+<div class="panel-row" id="sectionPlanning" style="display:none;padding:0 16px 16px;">
+  <div id="planningPanel"></div>
+</div>
+
+<!-- CAPACITY PROJECTION TABLE -->
+<div class="panel-row" id="sectionProjection" style="display:none;padding:0 16px 16px;">
+  <div class="panel full">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px;">
+      <div>
+        <div class="panel-title">Capacity Projection · 26-Week Stepped Forecast</div>
+        <div class="panel-sub">Occupied + pipeline + WRO · click a region or site row to expand · merchants show arriving cube (cu ft)</div>
+      </div>
+      <button onclick="_ftsData=null;buildForecastTimeSeries()" style="background:var(--panel2);color:var(--muted);border:1px solid var(--border);border-radius:4px;padding:4px 10px;font-size:10px;font-family:'IBM Plex Mono',monospace;cursor:pointer;">↺ Refresh</button>
+    </div>
+    <div id="ftsTableContainer"></div>
+    <div style="margin-top:8px;font-family:'IBM Plex Mono',monospace;font-size:9px;color:#444;line-height:1.6;">
+      Baseline = latest occupied cube. Each week adds committed pipeline + open WRO inbound.
+      Exit-aware: closed sites drop from numerator and denominator at their close date.
+      Color: <span style="color:#ef4444;">≥85% At Risk</span> · <span style="color:#f59e0b;">≥75% Watch</span> · <span style="color:#10b981;">≥60% On Track</span> · <span style="color:#3b82f6;">&lt;60% Needs Fill</span>
+    </div>
   </div>
 </div>
 
 <!-- NETWORK GROWTH PLAN PANEL -->
-<div class="panel-row" style="padding:0 16px 16px;">
+<div class="panel-row" id="sectionNetwork" style="display:none;padding:0 16px 16px;">
   <div class="panel full" id="networkGrowthPanel">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;flex-wrap:wrap;gap:8px;">
       <div>
@@ -401,7 +531,7 @@
         <div class="panel-sub" id="growthPlanSub">2024–2028 · Existing + New Launches + Closures</div>
       </div>
       <div style="display:flex;gap:6px;align-items:center;">
-<div id="gpLocType" style="display:flex;gap:4px;align-items:center;">
+        <div id="gpLocType" style="display:flex;gap:4px;align-items:center;">
           <span style="font-size:9px;color:#9ca3af;font-family:'IBM Plex Mono',monospace;text-transform:uppercase;margin-right:2px;">Type</span>
           <button class="loc-pill" data-val="SFN"         onclick="toggleLocPill(this)" style="background:#2a2a27;border:1px solid #d1d5db;color:#8a8880;padding:3px 8px;border-radius:2px;font-family:'IBM Plex Mono',monospace;font-size:10px;cursor:pointer;white-space:nowrap;">SFN</button>
           <button class="loc-pill" data-val="Hub"         onclick="toggleLocPill(this)" style="background:#2a2a27;border:1px solid #d1d5db;color:#8a8880;padding:3px 8px;border-radius:2px;font-family:'IBM Plex Mono',monospace;font-size:10px;cursor:pointer;white-space:nowrap;">Hub</button>
@@ -434,14 +564,13 @@
   </div>
 </div>
 
-
 <!-- ALERT PANEL -->
-<div class="panel-row" style="padding:0 16px 16px;">
+<div class="panel-row" id="sectionAlerts" style="display:none;padding:0 16px 16px;">
   <div class="panel full">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
       <div>
         <div class="panel-title">Capacity Alerts <span id="alertBadge">0</span></div>
-        <div class="panel-sub">What needs action now · space pressure · consolidation · rebalance · click any row to drill in</div>
+        <div class="panel-sub">🔴 Space = sites ≥85% fill or trending to hit 90% in 30d — stop new inbound · 🔵 Consol = underutilised or dominated by one merchant — consolidate or rebalance · 🟡 CLOSING badge = site has a close date, ignore space pressure · click any row to open site modal</div>
       </div>
       <button onclick="buildAlertPanel()" style="background:var(--panel2);color:var(--text);border:1px solid var(--border);padding:5px 12px;border-radius:3px;font-family:'IBM Plex Mono',monospace;font-size:11px;cursor:pointer;">↻ Recompute</button>
     </div>
@@ -452,7 +581,7 @@
 </div>
 
 <!-- CONTRACT EXIT RISK PANEL -->
-<div class="panel-row" style="padding:0 16px 16px;">
+<div class="panel-row" id="sectionContract" style="display:none;padding:0 16px 16px;">
   <div class="panel full">
     <div class="panel-title">Contract / Exit Risk Radar</div>
     <div class="panel-sub">Sites with known contract end dates · bubble size = Sq Ft · Y = Loc Cube Util · colour = urgency · sites expiring within 90 days highlighted</div>
@@ -461,7 +590,132 @@
 </div>
 
 <!-- MBR Scorecard Page -->
-<div id="mbrPage" style="display:none;background:#1e1e1c;min-height:80vh;border-top:3px solid #6366f1;"></div>
+<div id="mbrPage" style="display:none;background:#1e1e1c;min-height:100vh;border-top:3px solid #6366f1;"></div>
+
+<!-- Merchant Slotting Page -->
+<div id="slottingPage" style="display:none;background:#1e1e1c;min-height:100vh;border-top:3px solid #4ade80;padding:24px 28px;">
+  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;">
+    <div>
+      <h2 style="font-family:'IBM Plex Mono',monospace;font-size:14px;font-weight:700;color:#e8e6e1;margin:0 0 4px;">MERCHANT SLOTTING ENGINE</h2>
+      <div style="font-family:'IBM Plex Mono',monospace;font-size:11px;color:#555;">Score and rank all sites for a new merchant based on cube demand, SKU count, and capability requirements.</div>
+    </div>
+    <button onclick="closeSlottingPage()" style="background:#2a2a27;color:#8a8880;border:1px solid #333;border-radius:4px;padding:6px 14px;font-family:'IBM Plex Mono',monospace;font-size:11px;cursor:pointer;">✕ Close</button>
+  </div>
+
+  <!-- How it works -->
+  <div style="background:#141412;border:1px solid #2a2a27;border-radius:6px;padding:14px 18px;margin-bottom:20px;">
+    <div style="font-family:'IBM Plex Mono',monospace;font-size:10px;font-weight:700;color:#555;letter-spacing:0.8px;margin-bottom:10px;">HOW SITES ARE SELECTED &amp; SCORED</div>
+    <div class="slot-info-grid">
+
+      <div>
+        <div style="font-family:'IBM Plex Mono',monospace;font-size:10px;font-weight:700;color:#f59e0b;margin-bottom:6px;">① HARD FILTERS (knock-outs)</div>
+        <div style="font-family:'IBM Plex Mono',monospace;font-size:10px;color:#8a8880;line-height:1.7;">
+          Sites are <strong style="color:#f87171;">immediately disqualified</strong> if they are missing a required capability (Hazmat, Temp Control, GMP/GFSI, DG, B2B) or if the site is scheduled to close within 12 months of the go-live date. These sites appear in the collapsed section below results.
+        </div>
+      </div>
+
+      <div>
+        <div style="font-family:'IBM Plex Mono',monospace;font-size:10px;font-weight:700;color:#f59e0b;margin-bottom:6px;">② DUAL CONSTRAINTS (must pass both)</div>
+        <div style="font-family:'IBM Plex Mono',monospace;font-size:10px;color:#8a8880;line-height:1.7;">
+          <strong style="color:#e8e6e1;">Cube headroom</strong> — available cube after current occupancy + committed pipeline + inbound WRO + merchant ask must be &gt; 0.<br>
+          <strong style="color:#e8e6e1;">Reachable fill headroom</strong> — available bin/shelf locations after pipeline SKU pressure + merchant SKU demand (using site's observed SKU density) must be &gt; 0.<br>
+          A site with cube space but choked bin/shelf locations still fails.
+        </div>
+      </div>
+
+      <div>
+        <div style="font-family:'IBM Plex Mono',monospace;font-size:10px;font-weight:700;color:#f59e0b;margin-bottom:6px;">③ SCORING (qualified sites only)</div>
+        <div style="font-family:'IBM Plex Mono',monospace;font-size:10px;color:#8a8880;line-height:1.7;">
+          Sites that pass both constraints are scored 0–100 on three dimensions:<br>
+          <span style="color:#4ade80;">Cube score</span> — cube headroom as % of total capacity <strong style="color:#e8e6e1;">(40%)</strong><br>
+          <span style="color:#4ade80;">Fill score</span> — reachable location headroom as % of total reachable <strong style="color:#e8e6e1;">(40%)</strong><br>
+          <span style="color:#4ade80;">Trajectory</span> — 100 minus projected util % at go-live (regression on last 90 days of history) <strong style="color:#e8e6e1;">(20%)</strong><br>
+          Higher = more available capacity &amp; slower growth.
+        </div>
+      </div>
+
+    </div>
+    <div style="margin-top:10px;padding-top:10px;border-top:1px solid #2a2a27;font-family:'IBM Plex Mono',monospace;font-size:10px;color:#555;line-height:1.6;">
+      <strong style="color:#8a8880;">Score bars:</strong> green ≥ 60 · amber ≥ 30 · red &lt; 30 &nbsp;|&nbsp;
+      <strong style="color:#8a8880;">Warnings</strong> flag sites that qualify but have elevated risk (proj util &gt; 85%, fill rate &gt; 85%, heavy pipeline, or pending WRO). &nbsp;|&nbsp;
+      <strong style="color:#8a8880;">Pipeline pressure</strong> includes all committed merchant_pipeline records (Jira SCOPs + Salesforce) by FC. &nbsp;|&nbsp;
+      <strong style="color:#8a8880;">WRO pressure</strong> includes all future-dated inbound cube by site.
+    </div>
+  </div>
+
+  <!-- Input form -->
+  <div class="slot-form-grid">
+
+    <!-- Column 1: Merchant lookup + size -->
+    <div class="slot-input-card">
+      <div class="slot-card-label">MERCHANT</div>
+      <div style="margin-bottom:10px;">
+        <label class="slot-field-label">Company Name</label>
+        <input id="slotCompanyName" list="slotCompanyList" type="text" placeholder="Search merchant…"
+          oninput="slottingLookupMerchant()">
+        <datalist id="slotCompanyList"></datalist>
+      </div>
+      <div id="slotLookupStatus" style="font-family:'IBM Plex Mono',monospace;font-size:10px;color:#555;min-height:14px;margin-bottom:10px;"></div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div>
+          <label class="slot-field-label">Cube Demand (cu ft)</label>
+          <input id="slotCube" type="number" min="0" placeholder="0">
+        </div>
+        <div>
+          <label class="slot-field-label">— or PEs</label>
+          <input id="slotPEs" type="number" min="0" placeholder="0">
+        </div>
+      </div>
+      <div style="margin-top:8px;">
+        <label class="slot-field-label">SKU Count</label>
+        <input id="slotSKUs" type="number" min="0" placeholder="0">
+      </div>
+    </div>
+
+    <!-- Column 2: Capabilities -->
+    <div class="slot-input-card">
+      <div class="slot-card-label">CAPABILITIES REQUIRED</div>
+      <label style="display:flex;align-items:center;gap:8px;font-family:'IBM Plex Mono',monospace;font-size:11px;color:#e8e6e1;margin-bottom:10px;cursor:pointer;">
+        <input type="checkbox" id="slotHazmat"> Hazmat
+      </label>
+      <label style="display:flex;align-items:center;gap:8px;font-family:'IBM Plex Mono',monospace;font-size:11px;color:#e8e6e1;margin-bottom:10px;cursor:pointer;">
+        <input type="checkbox" id="slotTempControl"> Temp Control
+      </label>
+      <label style="display:flex;align-items:center;gap:8px;font-family:'IBM Plex Mono',monospace;font-size:11px;color:#e8e6e1;margin-bottom:10px;cursor:pointer;">
+        <input type="checkbox" id="slotGFSI"> GMP / GFSI
+      </label>
+      <label style="display:flex;align-items:center;gap:8px;font-family:'IBM Plex Mono',monospace;font-size:11px;color:#e8e6e1;margin-bottom:10px;cursor:pointer;">
+        <input type="checkbox" id="slotDG"> Dangerous Goods
+      </label>
+      <label style="display:flex;align-items:center;gap:8px;font-family:'IBM Plex Mono',monospace;font-size:11px;color:#e8e6e1;cursor:pointer;">
+        <input type="checkbox" id="slotB2B"> B2B
+      </label>
+    </div>
+
+    <!-- Column 3: Go-live + region preference + run -->
+    <div class="slot-input-card" style="display:flex;flex-direction:column;justify-content:space-between;">
+      <div>
+        <div class="slot-card-label">TIMELINE &amp; PREFERENCES</div>
+        <label class="slot-field-label">Expected Go-Live Date</label>
+        <input id="slotGoLive" type="date">
+        <div style="font-family:'IBM Plex Mono',monospace;font-size:10px;color:#555;margin-top:4px;margin-bottom:12px;">Used to project utilisation at go-live and flag closures within 12 months.</div>
+        <label class="slot-field-label">Preferred Region <span style="color:#555;">(optional)</span></label>
+        <select id="slotRegion" style="width:100%;box-sizing:border-box;">
+          <option value="">Any region</option>
+        </select>
+        <div style="font-family:'IBM Plex Mono',monospace;font-size:10px;color:#555;margin-top:4px;">Preferred region sites appear first within each score tier. Sites in other regions still qualify and are shown below.</div>
+      </div>
+      <button id="slotRunBtn" onclick="runSlotting()"
+        style="width:100%;background:#4ade80;color:#000;border:none;border-radius:4px;padding:10px;font-family:'IBM Plex Mono',monospace;font-size:12px;font-weight:700;cursor:pointer;margin-top:16px;letter-spacing:0.3px;">
+        Find Best Sites
+      </button>
+    </div>
+
+  </div>
+
+  <!-- Results -->
+  <div id="slotResults"></div>
+</div>
 
 <footer>
   ① Loc Cube Util = Total_cube_capacity_occupied ÷ Total_cube_capacity — WMS location occupancy (bounded ≤100%). &nbsp;|&nbsp;
@@ -471,15 +725,272 @@
   SKUs summed across storage zones — may include cross-zone duplicates.
 </footer>
 
+<!-- ── ADMIN NOTES MODAL ──────────────────────────────────────────────────── -->
+<style>
+#adminNotesModal {
+  position: fixed; inset: 0; z-index: 4000;
+  background: rgba(0,0,0,0.72); display: none;
+  align-items: center; justify-content: center;
+  font-family: 'IBM Plex Mono', monospace;
+}
+.an-panel {
+  background: #1a1a18; border: 1px solid #333; border-radius: 10px;
+  width: 680px; max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 48px); display: flex; flex-direction: column;
+  box-shadow: 0 8px 48px rgba(0,0,0,0.8);
+}
+.an-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 14px 18px; border-bottom: 1px solid #2a2a27; background: #1e1e1c;
+  border-radius: 10px 10px 0 0;
+}
+.an-header h2 { color: #fbbf24; font-size: 12px; font-weight: 700; letter-spacing: 0.5px; margin: 0; }
+.an-header p  { color: #555; font-size: 9px; margin: 2px 0 0; }
+.an-header button { background: none; border: none; color: #555; cursor: pointer; font-size: 14px; padding: 2px 6px; border-radius: 3px; }
+.an-header button:hover { color: #e8e6e1; background: #2a2a27; }
+.an-body { display: flex; flex: 1; overflow: hidden; min-height: 0; }
+
+/* Left: note list */
+.an-list-col { flex: 1; overflow-y: auto; padding: 14px; border-right: 1px solid #222; scrollbar-width: thin; scrollbar-color: #333 transparent; }
+.an-empty    { color: #3a3a38; font-size: 10px; text-align: center; padding: 24px 0; }
+.an-group         { margin-bottom: 16px; }
+.an-group-label   { color: #555; font-size: 9px; font-weight: 700; letter-spacing: 0.8px; text-transform: uppercase; margin-bottom: 6px; }
+.an-note          { border-radius: 5px; padding: 8px 10px; margin-bottom: 6px; }
+.an-note-head     { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+.an-badge         { font-size: 9px; font-weight: 700; letter-spacing: 0.5px; }
+.an-meta          { font-size: 9px; color: #444; flex: 1; }
+.an-actions       { display: flex; gap: 4px; }
+.an-btn-icon      { background: none; border: none; cursor: pointer; font-size: 11px; padding: 1px 4px; border-radius: 3px; opacity: 0.5; }
+.an-btn-icon:hover{ opacity: 1; background: #2a2a27; }
+.an-text          { font-size: 11px; color: #c8c6c1; line-height: 1.55; }
+
+/* Right: add/edit form */
+.an-form-col { width: 260px; flex-shrink: 0; padding: 14px; overflow-y: auto; }
+.an-form-col h3   { color: #e8e6e1; font-size: 10px; font-weight: 700; margin: 0 0 12px; letter-spacing: 0.5px; }
+.an-field         { margin-bottom: 10px; }
+.an-label         { display: block; color: #666; font-size: 9px; font-weight: 600; margin-bottom: 4px; letter-spacing: 0.4px; }
+.an-input, .an-select, .an-textarea {
+  width: 100%; box-sizing: border-box;
+  background: #252523; border: 1px solid #333; color: #e8e6e1;
+  font-family: 'IBM Plex Mono', monospace; font-size: 11px;
+  border-radius: 4px; padding: 6px 8px; outline: none;
+}
+.an-input:focus, .an-select:focus, .an-textarea:focus { border-color: #fbbf24; }
+.an-textarea { resize: vertical; min-height: 80px; }
+.an-btn-submit {
+  width: 100%; background: #4ade80; color: #0d0d0b; border: none;
+  font-family: 'IBM Plex Mono', monospace; font-size: 11px; font-weight: 700;
+  padding: 8px; border-radius: 5px; cursor: pointer; margin-top: 4px;
+  transition: background 0.1s;
+}
+.an-btn-submit:hover { filter: brightness(1.1); }
+.an-btn-cancel {
+  width: 100%; background: none; border: 1px solid #333; color: #666;
+  font-family: 'IBM Plex Mono', monospace; font-size: 10px;
+  padding: 6px; border-radius: 5px; cursor: pointer; margin-top: 6px;
+  display: none;
+}
+.an-btn-cancel:hover { border-color: #555; color: #999; }
+
+/* Inline badge (for site table use) */
+.an-inline-badge {
+  display: inline-block; font-size: 9px; font-weight: 700;
+  border: 1px solid; border-radius: 3px; padding: 1px 5px;
+  cursor: pointer; margin-left: 6px; vertical-align: middle;
+  font-family: 'IBM Plex Mono', monospace;
+}
+</style>
+
+<div id="adminNotesModal" onclick="adminNotesBackdropClick(event)">
+  <div class="an-panel">
+    <div class="an-header">
+      <div>
+        <h2>📋 ADMIN NOTES</h2>
+        <p>Capacity planning team annotations — visible in dashboard and AI assistant</p>
+      </div>
+      <button onclick="closeAdminNotes()">✕</button>
+    </div>
+    <div class="an-body">
+      <!-- Note list -->
+      <div class="an-list-col">
+        <div id="anNoteList"><div class="an-empty">Loading…</div></div>
+      </div>
+      <!-- Add / edit form -->
+      <div class="an-form-col">
+        <h3 id="anFormTitle">ADD NOTE</h3>
+        <div class="an-field">
+          <label class="an-label">SCOPE</label>
+          <select id="anScope" class="an-select" onchange="anUpdateScopeUI()">
+            <option value="site">Site</option>
+            <option value="region">Region</option>
+            <option value="network">Network (all)</option>
+          </select>
+        </div>
+        <div class="an-field" id="anTargetWrap">
+          <label class="an-label" id="anTargetLabel">Site Name</label>
+          <input id="anTarget" class="an-input" placeholder="e.g. ABE-1 or Northeast" list="anSiteList" />
+          <datalist id="anSiteList"></datalist>
+        </div>
+        <div class="an-field">
+          <label class="an-label">TYPE</label>
+          <select id="anType" class="an-select">
+            <option value="action">ACTION — required next step</option>
+            <option value="warning">WARNING — heads up / watch</option>
+            <option value="exit">EXIT — decommission / exiting</option>
+            <option value="info">INFO — general context</option>
+          </select>
+        </div>
+        <div class="an-field">
+          <label class="an-label">YOUR NAME</label>
+          <input id="anAuthor" class="an-input" placeholder="e.g. Manohar" />
+        </div>
+        <div class="an-field">
+          <label class="an-label">NOTE</label>
+          <textarea id="anText" class="an-textarea" placeholder="Describe the action, context, or status…"></textarea>
+        </div>
+        <button id="anSubmitBtn" class="an-btn-submit" onclick="anSubmit()">+ Add Note</button>
+        <button id="anCancelEdit" class="an-btn-cancel" onclick="anCancelEdit()">↩ Cancel Edit</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ── CHAT PANEL ─────────────────────────────────────────────────────────── -->
+<style>
+#chatFab {
+  position: fixed; bottom: 24px; right: 24px; z-index: 3000;
+  width: 48px; height: 48px; border-radius: 50%;
+  background: #4ade80; color: #0d0d0b; border: none; cursor: pointer;
+  font-size: 22px; display: flex; align-items: center; justify-content: center;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.5);
+  transition: transform 0.15s, background 0.15s;
+}
+#chatFab:hover { background: #86efac; transform: scale(1.08); }
+
+#chatPanel {
+  position: fixed; bottom: 24px; right: 24px; z-index: 3000;
+  width: 400px; max-width: calc(100vw - 32px);
+  height: 560px; max-height: calc(100vh - 48px);
+  background: #1a1a18; border: 1px solid #333; border-radius: 10px;
+  box-shadow: 0 8px 40px rgba(0,0,0,0.7);
+  display: none; flex-direction: column; overflow: hidden;
+  font-family: 'IBM Plex Mono', monospace;
+}
+#chatHeader {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 14px; border-bottom: 1px solid #2a2a27;
+  background: #1e1e1c;
+}
+#chatHeader .chat-title { color: #4ade80; font-size: 11px; font-weight: 700; letter-spacing: 0.5px; }
+#chatHeader .chat-sub   { color: #555; font-size: 9px; margin-top: 1px; }
+#chatHeader .chat-hbtns { display: flex; gap: 6px; }
+#chatHeader .chat-hbtns button {
+  background: none; border: none; color: #555; cursor: pointer; font-size: 11px;
+  font-family: 'IBM Plex Mono', monospace; padding: 2px 6px; border-radius: 3px;
+  transition: color 0.1s, background 0.1s;
+}
+#chatHeader .chat-hbtns button:hover { color: #e8e6e1; background: #2a2a27; }
+
+#chatSuggestions {
+  display: flex; gap: 6px; flex-wrap: wrap; padding: 8px 12px;
+  border-bottom: 1px solid #222;
+}
+#chatSuggestions button {
+  background: #252523; border: 1px solid #333; color: #8a8880;
+  font-family: 'IBM Plex Mono', monospace; font-size: 9px; border-radius: 10px;
+  padding: 3px 9px; cursor: pointer; transition: background 0.1s, color 0.1s;
+  white-space: nowrap;
+}
+#chatSuggestions button:hover { background: #2f2f2c; color: #e8e6e1; }
+
+#chatBody {
+  flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 10px;
+  scrollbar-width: thin; scrollbar-color: #333 transparent;
+}
+.chat-msg-user, .chat-msg-ai {
+  max-width: 90%; padding: 8px 10px; border-radius: 6px;
+  font-size: 11px; line-height: 1.55; word-break: break-word;
+}
+.chat-msg-user { align-self: flex-end; background: #252540; color: #b0b0d0; }
+.chat-msg-ai   { align-self: flex-start; background: #1e2a1e; color: #c8e6c9; }
+.chat-label    { display: block; font-size: 9px; font-weight: 700; margin-bottom: 3px; color: #555; letter-spacing: 0.5px; }
+.chat-msg-user .chat-label { color: #4444aa; }
+.chat-msg-ai   .chat-label { color: #2a6b2a; }
+.chat-spinner  { display: inline-block; width: 12px; height: 12px; border: 2px solid #333; border-top-color: #4ade80; border-radius: 50%; animation: chatSpin 0.7s linear infinite; vertical-align: middle; margin-right: 6px; }
+.chat-bullet   { color: #4ade80; font-weight: 700; }
+.chat-msg-ai strong { color: #86efac; font-weight: 600; }
+@keyframes chatSpin { to { transform: rotate(360deg); } }
+#chatEmpty { color: #3a3a38; font-size: 10px; text-align: center; margin: auto; line-height: 1.6; }
+
+#chatFooter {
+  display: flex; align-items: flex-end; gap: 6px;
+  padding: 8px 10px; border-top: 1px solid #222; background: #1a1a18;
+}
+#chatInput {
+  flex: 1; background: #252523; border: 1px solid #333; color: #e8e6e1;
+  font-family: 'IBM Plex Mono', monospace; font-size: 11px;
+  border-radius: 5px; padding: 7px 9px; resize: none; outline: none;
+  min-height: 34px; max-height: 120px; overflow-y: auto; line-height: 1.45;
+}
+#chatInput::placeholder { color: #444; }
+#chatInput:focus { border-color: #4ade80; }
+#chatSendBtn {
+  background: #4ade80; color: #0d0d0b; border: none; border-radius: 5px;
+  padding: 7px 11px; font-size: 14px; cursor: pointer; flex-shrink: 0;
+  transition: background 0.1s, opacity 0.1s;
+}
+#chatSendBtn:hover:not(:disabled) { background: #86efac; }
+</style>
+
+<!-- Floating action button -->
+<button id="chatFab" onclick="toggleChat()" title="AI Capacity Assistant">💬</button>
+
+<!-- Chat panel -->
+<div id="chatPanel">
+  <div id="chatHeader">
+    <div>
+      <div class="chat-title">⚡ CAPACITY AI</div>
+      <div class="chat-sub">Answers grounded in live dashboard data</div>
+    </div>
+    <div class="chat-hbtns">
+      <button onclick="chatClear()">↺ Clear</button>
+      <button onclick="closeChat()">✕</button>
+    </div>
+  </div>
+  <div id="chatSuggestions">
+    <button onclick="chatPrompt('Which sites are at risk right now?')">At-risk sites</button>
+    <button onclick="chatPrompt('What is the network utilisation?')">Network util</button>
+    <button onclick="chatPrompt('Which sites need more merchants?')">Needs fill</button>
+    <button onclick="chatPrompt('What are the largest pipeline merchants?')">Pipeline</button>
+    <button onclick="chatPrompt('Which region has the most capacity pressure?')">By region</button>
+  </div>
+  <div id="chatBody">
+    <div id="chatEmpty">Ask me anything about<br>network capacity, pipeline,<br>alerts, or planning projections.</div>
+  </div>
+  <div id="chatFooter">
+    <textarea id="chatInput" rows="1" placeholder="Ask about any site, region, or merchant…" onkeydown="chatKeydown(event)"></textarea>
+    <button id="chatSendBtn" onclick="chatSend()" title="Send">➤</button>
+  </div>
+</div>
+
 <!-- JS: load order matters — api → filters → charts → table → init -->
 <script src="/static/js/api.js"></script>
 <script src="/static/js/alerts.js"></script>
 <script src="/static/js/alert_panel.js"></script>
 <script src="/static/js/filters.js"></script>
 <script src="/static/js/charts.js"></script>
+<script src="/static/js/fts_table.js"></script>
 <script src="/static/js/table.js"></script>
 <script src="/static/js/mbr.js"></script>
 <script src="/static/js/brief.js"></script>
+<script src="/static/js/slotting.js"></script>
+<script src="/static/js/planning.js"></script>
+<script src="/static/js/planning_v2.js"></script>
+<script src="/static/js/site_occupancy.js"></script>
+<script src="/static/js/capacity_panel.js"></script>
+<script src="/static/js/admin_notes.js"></script>
+<script src="/static/js/site_plan_admin.js"></script>
+<script src="/static/js/chat.js"></script>
 <script>
   // ── Forecast panel helpers ──────────────────────────────────────
   function setFcSort(el) {
@@ -632,8 +1143,15 @@
       buildOccupancyStory();
       buildGrowthPanel();
       buildAlertPanel();
-      // If loaded from Excel, start polling for live data
+      // user_site_history is lazy-fetched after the main paint completes —
+      // it's the heaviest part of the payload and not needed for first paint.
+      loadUserHistory();
+      // If loaded from Excel, probe health immediately then start polling
       if (payload.data_source !== "live") {
+        // Immediate probe so badge shows LOADING… right away if BG thread is running
+        fetch('/api/health').then(r => r.json()).then(h => {
+          updateDataSource(h.data_source, h.bg_loading);
+        }).catch(() => {});
         startLivePoller();
       }
     } catch (err) {
@@ -644,19 +1162,29 @@
   })();
 
 function toggleMbrPage() {
-  const mbr  = document.getElementById('mbrPage');
-  const btn  = document.getElementById('btnMbr');
-  const grid = document.querySelector('.grid');
-  const stickyShell = document.getElementById('stickyShell');
+  const mbr     = document.getElementById('mbrPage');
   const showing = mbr.style.display !== 'none';
-  mbr.style.display   = showing ? 'none' : 'block';
-  if (grid) grid.style.display = showing ? '' : 'none';
-  // hide other sections too
-  document.querySelectorAll('.panel, #forecastSection, #alertSection, #growthSection, footer')
-    .forEach(el => { if(el) el.style.display = showing ? '' : 'none'; });
-  btn.style.background = showing ? '#6366f1' : '#1a1a18';
-  btn.textContent = showing ? '📋 MBR' : '✕ Close MBR';
-  if (!showing) buildMbrPage();
+
+  if (!showing) {
+    // Opening: scroll to top first so sticky shell doesn't jump
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    document.getElementById('stickyShell')?.classList.remove('scrolled');
+  }
+
+  mbr.style.display = showing ? 'none' : 'block';
+  _MAIN_SECTIONS.forEach(sel => {
+    document.querySelectorAll(sel).forEach(el => { el.style.display = showing ? '' : 'none'; });
+  });
+
+  if (!showing) {
+    buildMbrPage();
+  } else {
+    // Closing: re-apply active tab so only the right sections are visible
+    if (typeof switchTab === 'function' && typeof _activeTab !== 'undefined') {
+      const activeBtn = document.querySelector(`.tnav-btn[data-tab="${_activeTab}"]`);
+      switchTab(_activeTab, activeBtn);
+    }
+  }
 }
 </script>
 <!-- Site Drill-Down Modal -->
@@ -671,14 +1199,53 @@ function toggleMbrPage() {
     <div id="modalCaps" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:20px;"></div>
     <!-- Chart tabs -->
     <div style="display:flex;gap:8px;margin-bottom:12px;">
-      <button class="tab-btn active-btn" onclick="setModalMetric('loc_cube_util_pct',this)" id="mTab1">Loc Cube Util</button>
+      <button class="tab-btn" onclick="setModalMetric('loc_cube_util_pct',this)" id="mTab1">Loc Cube Util</button>
       <button class="tab-btn" onclick="setModalMetric('loc_fill_pct',this)" id="mTab2">Loc Fill Rate</button>
       <button class="tab-btn" onclick="setModalMetric('product_cube_pct',this)" id="mTab3">Product Cube %</button>
       <button class="tab-btn" onclick="setModalMetric('dist_SKUs_sum',this)" id="mTab4">SKUs</button>
       <button class="tab-btn" onclick="setModalTab('merchants',this)" id="mTab5" style="margin-left:8px;border-left:1px solid #e5e7eb;padding-left:16px;">🏪 Merchants</button>
+      <button class="tab-btn" onclick="setModalTab('pipelines',this)" id="mTab7">📥 Pipelines</button>
+      <button class="tab-btn" onclick="setModalTab('accuracy',this)" id="mTab6">📐 Accuracy</button>
     </div>
     <div id="modalTrendPanel" style="height:260px;"><canvas id="cModalTrend"></canvas></div>
     <div id="modalMerchantsPanel" style="display:none;"></div>
+    <div id="modalPipelinesPanel" style="display:none;"></div>
+    <div id="modalAccuracyPanel" style="display:none;"></div>
+  </div>
+</div>
+
+<!-- ── Site Plan Admin Overlay ─────────────────────────────────────────────── -->
+<div id="sitePlanAdminOverlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.85);z-index:5000;align-items:flex-start;justify-content:center;overflow-y:auto;padding:24px 16px;">
+  <div style="background:#111110;border:1px solid #2a2a27;border-radius:6px;width:100%;max-width:1400px;overflow:hidden;box-shadow:0 8px 40px rgba(0,0,0,.7);">
+
+    <!-- Header -->
+    <div style="display:flex;align-items:center;justify-content:space-between;padding:14px 20px;border-bottom:1px solid #2a2a27;background:#0c0c0b;">
+      <div>
+        <div style="font-family:'IBM Plex Mono',monospace;font-size:12px;font-weight:600;color:#c8a84b;letter-spacing:.4px;">SITE PLAN EDITOR</div>
+        <div style="font-family:'IBM Plex Mono',monospace;font-size:9px;color:#5a5030;margin-top:2px;">Edits write directly to data/Site Plan.xlsx and rebuild site_forecast.json</div>
+      </div>
+      <button onclick="closeSitePlanAdmin()" style="background:none;border:none;color:#5a5953;font-size:20px;cursor:pointer;padding:4px 8px;line-height:1;" title="Close">✕</button>
+    </div>
+
+    <!-- Filter bar -->
+    <div style="display:flex;gap:10px;align-items:center;padding:10px 20px;border-bottom:1px solid #1e1e1c;flex-wrap:wrap;background:#0e0e0c;">
+      <input type="text" placeholder="Search site name or airport code…"
+        oninput="_spOnSearch(this.value)"
+        style="flex:1;min-width:200px;background:#0c0c0b;border:1px solid #333;border-radius:3px;padding:6px 10px;font-family:'IBM Plex Mono',monospace;font-size:9px;color:#e8e6e1;">
+      <select id="spFilterStatus" onchange="_spOnStatus(this.value)"
+        style="background:#0c0c0b;border:1px solid #333;border-radius:3px;padding:6px 10px;font-family:'IBM Plex Mono',monospace;font-size:9px;color:#e8e6e1;">
+        <option value="">All Statuses</option>
+      </select>
+      <select id="spFilterRegion" onchange="_spOnRegion(this.value)"
+        style="background:#0c0c0b;border:1px solid #333;border-radius:3px;padding:6px 10px;font-family:'IBM Plex Mono',monospace;font-size:9px;color:#e8e6e1;">
+        <option value="">All Regions</option>
+      </select>
+      <button onclick="_spLoad()" style="font-family:'IBM Plex Mono',monospace;font-size:9px;padding:6px 12px;border:1px solid #333;border-radius:3px;background:var(--panel2);color:var(--muted);cursor:pointer;">↻ Reload</button>
+    </div>
+
+    <!-- Table container -->
+    <div id="spTableContainer" style="padding:12px 20px;"></div>
+
   </div>
 </div>
 
@@ -690,17 +1257,37 @@ function toggleMbrPage() {
   const shell     = document.getElementById('stickyShell');
   const backToTop = document.getElementById('backToTop');
   let   ticking   = false;
+  let   isScrolled = false;
+  let   locked     = false;  // ignore scroll events during CSS transition
+
+  // Collapsing the shell removes ~180px of layout height (method strip + KPI row).
+  // That shrinks scrollY mid-transition, which without a lock would immediately
+  // re-trigger an expand → expand grows the page → scrollY rises → collapse fires
+  // again → loop. The lock holds state fixed for the transition duration.
+  const COLLAPSE_AT  = 80;
+  const EXPAND_AT    = 20;
+  const LOCK_MS      = 350;  // slightly longer than the 0.3s CSS transition
 
   window.addEventListener('scroll', () => {
-    if (!ticking) {
-      requestAnimationFrame(() => {
-        const scrolled = window.scrollY > 80;
-        shell.classList.toggle('scrolled', scrolled);
-        backToTop.classList.toggle('visible', window.scrollY > 400);
-        ticking = false;
-      });
-      ticking = true;
-    }
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(() => {
+      ticking = false;
+      if (locked) return;
+      const y = window.scrollY;
+      if (!isScrolled && y > COLLAPSE_AT) {
+        isScrolled = true;
+        locked     = true;
+        shell.classList.add('scrolled');
+        setTimeout(() => { locked = false; }, LOCK_MS);
+      } else if (isScrolled && y < EXPAND_AT) {
+        isScrolled = false;
+        locked     = true;
+        shell.classList.remove('scrolled');
+        setTimeout(() => { locked = false; }, LOCK_MS);
+      }
+      backToTop.classList.toggle('visible', y > 400);
+    });
   }, { passive: true });
 })();
 </script>
@@ -829,6 +1416,91 @@ function _renderDiagHTML(panel, d) {
       <strong style="color:#f87171;">MISSING</strong> = sheet doesn't exist in Excel
     </div>`;
 }
+
+// ── Tab navigation ────────────────────────────────────────────────
+const _TAB_SECTIONS = {
+  capacity:      ['sectionCapacity'],
+  overview:      ['sectionOverview'],
+  activity:      ['sectionActivity', 'sectionAlerts'],
+  forecast:      ['sectionForecast', 'sectionPipeline', 'sectionPlanPipeline'],
+  // Legacy panels — accessible via deep-links from inside the Capacity tab,
+  // not surfaced in the top nav (Phase 3 of merger plan).
+  network:       ['sectionPlanning', 'sectionProjection', 'sectionNetwork', 'sectionContract'],
+  plansbx:       ['sectionPlanSbx'],
+  siteocc:       ['sectionSiteOcc'],
+};
+let _activeTab = 'overview';
+
+function switchTab(name, btn) {
+  if (name === _activeTab) return;
+  _activeTab = name;
+
+  // Show/hide sections
+  Object.entries(_TAB_SECTIONS).forEach(([tab, ids]) => {
+    const visible = tab === name;
+    ids.forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.style.display = visible ? '' : 'none';
+    });
+  });
+
+  // Update tab button states
+  document.querySelectorAll('.tnav-btn').forEach(b => b.classList.remove('tnav-active'));
+  if (btn) btn.classList.add('tnav-active');
+
+  // Chart.js canvases need a resize signal when their container is revealed
+  if (typeof Chart !== 'undefined') {
+    Object.values(Chart.instances).forEach(c => {
+      try { c.resize(); } catch(e) {}
+    });
+  }
+
+  // Lazy-build panels on first reveal so they don't run on page load
+  if (name === 'capacity') {
+    if (typeof buildCapacityPanel === 'function') buildCapacityPanel();
+  } else if (name === 'activity') {
+    if (typeof buildOccupancyStory === 'function') buildOccupancyStory();
+    if (typeof buildMerchantLeaderboard === 'function') buildMerchantLeaderboard();
+    if (typeof buildAlertPanel === 'function') buildAlertPanel();
+  } else if (name === 'forecast') {
+    if (typeof buildForecastPanel === 'function') buildForecastPanel();
+    if (typeof buildPipelinePanel === 'function') buildPipelinePanel();
+    if (typeof buildPipelineSummaryPanel === 'function') buildPipelineSummaryPanel();
+  } else if (name === 'network') {
+    if (typeof buildPlanningPanel === 'function') buildPlanningPanel();
+    if (typeof buildForecastTimeSeries === 'function') buildForecastTimeSeries();
+    if (typeof buildGrowthPanel === 'function') buildGrowthPanel();
+    if (typeof buildContractChart === 'function') buildContractChart();
+  } else if (name === 'plansbx') {
+    if (typeof buildPlanningSandboxPanel === 'function') buildPlanningSandboxPanel();
+  } else if (name === 'siteocc') {
+    if (typeof buildSiteOccupancyPanel === 'function') buildSiteOccupancyPanel();
+  }
+}
+
+// Sync alert badge count onto the Activity tab
+function _syncAlertBadge(count) {
+  const badge = document.getElementById('tnav-badge-activity');
+  if (!badge) return;
+  if (count > 0) {
+    badge.textContent = count;
+    badge.style.display = 'inline-block';
+  } else {
+    badge.style.display = 'none';
+  }
+}
+// Patch buildAlertPanel to sync badge after render
+(function() {
+  const _orig = typeof buildAlertPanel !== 'undefined' ? buildAlertPanel : null;
+  if (!_orig) return;
+  window.buildAlertPanel = function() {
+    _orig();
+    setTimeout(() => {
+      const badge = document.getElementById('alertBadge');
+      if (badge) _syncAlertBadge(parseInt(badge.textContent, 10) || 0);
+    }, 100);
+  };
+})();
 </script>
 
 </body>
