@@ -31,6 +31,23 @@ No test suite or linter is configured.
 
 **Note**: `data/` is gitignored. The app will start without it but will return errors until `data/fallback.xlsx` exists. Run `python -m backend.build_fallback` (requires DB access) to populate it, or copy from a colleague's machine.
 
+**First-time setup on a new machine**:
+- `git config --local user.name "<your name>"; git config --local user.email "<your shipbob email>"` — the repo's `.git/config` is intentionally empty so each contributor sets their own identity. Use `--local` (not `--global`) to avoid leaking the identity to non-work repos.
+- `python -m backend.build_fallback` requires Synapse access (or copy `data/fallback.xlsx` from a colleague's machine).
+- CRLF warnings on commit (`LF will be replaced by CRLF...`) are git's autocrlf doing its job on Windows; safe to ignore.
+
+## Common Pitfalls
+
+**Don't run the server from `.claude/worktrees/<name>/`** — git worktrees branch off older commits and won't have any of the recent frontend modules (planning.js, slotting.js, chat.js, etc.) if the worktree predates the snapshot. The dashboard will load with most tabs missing. Always `cd` into the main repo path before `uvicorn backend.main:app`.
+
+**Close `Site Plan.xlsx` in Excel before restarting** — the startup hook `build_site_forecast_from_plan()` opens the file for read; Excel holds an exclusive lock and the rebuild silently fails with `PermissionError`. Symptom: dashboard's chart numbers look stale despite a server restart, and the startup log shows the file-not-rebuilt warning.
+
+**If `bg_loading: true` stays stuck** — Synapse firewall is blocking your IP (errors 40615 / 10054 in the log). Check `/api/health` for `bg_load_age_min`; if it climbs past a few minutes without flipping `data_source` to `"live"`, your IP isn't on the allowlist. Open Azure Portal → Synapse → Networking → add IP.
+
+**Stale tmp files accumulate in `backend/`** — `cache.py` writes via `tempfile.mkstemp(... dir=backend/)`. The lifespan sweep only scans `data/`. On a crashed write, `backend/tmp*.json` linger forever. `rm backend/tmp*.json` manually after a hard kill.
+
+**OneDrive is the project root** — files live in `OneDrive - ShipBob Inc/Desktop/Capacity`. Heavy IO during OneDrive sync can briefly lock files (especially `*.xlsx`). If you hit a transient `PermissionError`, pause OneDrive or wait for sync to settle.
+
 ## Architecture
 
 **Stack**: FastAPI + pandas (backend) | Vanilla JS + Chart.js (frontend) | Azure Synapse SQL + Excel (data)
@@ -46,10 +63,11 @@ No test suite or linter is configured.
 
 **`data_source` states**: The payload and `/api/health` carry a `data_source` field that drives the frontend status badge and auto-reload poller:
 - `"live"` — full DB load succeeded (universe + historical both from Synapse)
-- `"partial_live"` — universe loaded from DB, historical still loading in a background thread
-- `"excel"` — both came from `fallback.xlsx` (DB unavailable or load not complete)
+- `"excel"` — payload came from `fallback.xlsx` (DB unavailable, or the background live-load hasn't finished yet)
 
-The frontend (`api.js`) polls `/api/health` every 15 seconds and automatically reloads the full dashboard when `data_source` transitions to `"live"`.
+When `data_source == "excel"` and no live load is in flight, `get_payload()` kicks off a background thread that attempts the live DB load; the frontend polls `/api/health` every 15 seconds and automatically reloads when `data_source` transitions to `"live"`.
+
+(An older draft of this doc also listed a `"partial_live"` state for the universe-only-loaded case. That state isn't currently emitted by `main.py` — only `live` and `excel` are. If you reintroduce a partial state, update the frontend badge mapping in `api.js` to match.)
 
 **Frontend global state**: `setData(payload)` in `filters.js` populates module-level vars (`ALL_SITES`, `ALL_REGIONS`, `SITE_HISTORY`, etc.) and also mirrors them onto `window.*` so that `alerts.js`, `charts.js`, and other modules can access the same data without imports. Pre-seeded lazy caches (`window._unitForecastData`, `window._lastExcelDiag`) prevent redundant fetches on first panel open.
 
@@ -116,6 +134,29 @@ The frontend (`api.js`) polls `/api/health` every 15 seconds and automatically r
 | `backend/queries/hist_outbound.sql` / `hist_outbound_units.sql` | Last 12 months of shipped units per (UserId, FC, MonthStart) — same active-merchant cohort. Drives per-FC outbound seasonality multipliers (captures BF/CM peak from prior-year actuals) |
 | `backend/queries/merchant_fc_week.sql` | Weekly inbound + outbound + on-hand at (UserId × FC × WeekStart × IsPackagingMat) grain — last 12 months, active-merchant cohort. Tighter rollup that replaces a SKU-level Power BI query (drops `tbl_variants`/COO Mongo joins entirely). Materializes `cube_per_unit` once into `#sku_vol`; HASH(UserId)-distributes each temp; conditional-SUM in lieu of PIVOT for B2B/B2C/Kitting; all quantity SUMs CAST to `BIGINT` to avoid Synapse 8115/22003. Cached as pickle at `data/.gastank_v2_cache/merchant_fc_week.pkl`; consumed by `build_gastank_v2.py` and `site_occupancy.py` |
 | `backend/queries/dim_user_names.sql` | Broad UserId → CompanyName lookup from `DIM_User`. Wider than `merchant_dim.sql` (which restricts to UserIds with active inventory at SFN/IC FCs); catches pipeline-only / hub-only / churned merchants whose names would otherwise show blank in joins. Used by gastank V2 to enrich the export sheet |
+
+### `Site Plan.xlsx` column layout (important — easy to misread)
+
+Row 1 is a **group-header band** (cells like `"New 2026"`, `"Planned Exit"`, `"RISK / Debate"` that span multiple columns). The **actual column headers are on row 2**. Anyone parsing this xlsx should key off row 2, not row 1.
+
+| Col | Row-2 header | Notes |
+|-----|---|---|
+| A | Location | `SFN` / `Hub` / `SIC` / `Sort Center` |
+| B | Dom Region | `Midwest`, `SoCal`, `Netherlands`, etc. — maps to JSON region via `_REGION_MAP` |
+| C | Location: Name | Display name |
+| D | Sq Footage (SB Utilized) | ShipBob's portion only, **not** total building |
+| E | Est. CuFt SB Storage Avail. | |
+| F | Est. Pallet Eqvl. Storage | |
+| G | Airport Code | Primary key for site-plan operations |
+| H | FC ID | |
+| I | New Launch Contract Need By Date | `contract_date` in JSON |
+| **J** | **Site Open Date *Inventory Arriving** | **The launch date — even though row 1 may say "Planned Exit" above it** |
+| K | Site Close Date | |
+| L–O | Virtual / FTZ / Merchant-Specific / Site Minimums flags | |
+| P | Contractual End Date | distinct from K — operational close may run past contract end |
+| Q | Notes | |
+
+Common foot-gun: reading row 1's `"Planned Exit"` and assuming column J holds the close date. It does not — J is the open date for new launches.
 
 **`/api/all` constituent endpoints** — `api.js` calls `/api/all` on load, which internally aggregates these lower-level routes (each also callable directly):
 - `GET /api/sites` — per-site current metrics (loc cube util, fill rate, product cube %)
@@ -279,6 +320,12 @@ One-off scripts in `backend/` (run directly with `python -m backend.<script>`):
 - Low-SKU merchants (<5 loc ask) pass through reachable-bin saturation as a warning, not a hard knock-out
 - `preferred_region` is a **client-side** sort in `slotting.js` — it reorders qualified results but is not sent to the backend
 - PE input in the UI converts to cube: `1 PE = 60 cu ft` (matches Pallet type above)
+
+**UI: autocomplete unions `merchant_dim` + `merchant_pipeline`** (in `slotting.js`). Pure-`merchant_dim` would miss SF-Unassigned prospects (no UserId minted yet) — exactly the merchants slotting is most useful for. On panel open, the dropdown is repopulated once `/api/merchant-pipeline` resolves. The lookup function also falls back to `CompanyName` match when no UserId is available.
+
+**UI: density-profile badge** surfaces `cu ft/SKU` on lookup and on the results header. Bands: bin-dense (<1), typical (1–5), shelf/half-pallet (5–20, amber), pallet-dominant (20–50, amber), bulk pallet (≥50, red). High-ratio merchants are flagged because the SKU-density math (using site-average `dist_SKUs_sum / Occupied_reachable_locs`) tends to under-state location demand by 3-5× for pallet-heavy profiles — see e.g. Ultrahuman at 60 cu ft/SKU (51 SKUs / 3,060 cu ft).
+
+**Known limitation — site-average density is a proxy.** The merchant inherits the *site's* observed SKU/loc ratio, which is wrong when the new merchant's product profile differs from the incumbent mix (apparel-heavy site getting a bulk-pallet supplements tenant, or vice versa). Better approaches in priority order: (1) use merchant's own past `user_breakdown` if onboarded before; (2) use a SF `Industry`-segmented median computed from `user_breakdown × merchant_dim`; (3) fall back to site average. Tier 2 is the meaningful unlock and is not yet implemented.
 
 `POST /api/slot-merchant` request body (`requested_pes` is an alternative input — converted to cube as `PEs × 60`):
 ```json
