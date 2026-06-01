@@ -2086,6 +2086,51 @@ def get_site_occupancy():
     return build_site_occupancy(planning_provider=_planning_provider)
 
 
+@app.get("/api/gastank-pivot", tags=["planning"])
+def get_gastank_pivot():
+    """
+    Hierarchical Region → Site → Top-15-Merchants occupancy pivot.
+
+    Sourced from data/gastank_v2.xlsx. Occupancy % is computed consistently
+    with the dashboard's Loc Cube Util %:
+        pct = Total_cube_capacity_occupied / Total_cube_capacity
+    'Now' is anchored to the live universe value (matches the headline tile);
+    future months layer gastank's per-site cube growth on top.
+
+    Shape:
+      {
+        horizon: [str, ...],
+        thresholds: {at_risk, watch, on_track},
+        network: {capacity_cuft, occ_now_cuft, util_now_pct, months: [...]},
+        regions: [{
+            name, site_count, capacity_cuft, occ_now_cuft, util_now_pct,
+            months: [{month, vol_cuft, occupancy_pct, in_units, out_units, delta_pallette, band}],
+            sites: [SiteName, ...]   # ordered by current util desc
+        }],
+        sites: { <SiteName>: {
+            name, code, region, capacity_cuft, occ_now_cuft, util_now_pct,
+            months: [...same shape as region months...],
+            top_merchants: { <month>: [
+                {userid, company, bucket, vol_cuft, share_pct, delta_pallette, ...}
+            ] }
+        }}
+      }
+    """
+    try:
+        from backend.gastank_pivot import build_gastank_pivot
+        # Pull sites from the in-memory dashboard payload — that's the same
+        # source the headline tiles read from, so the "Now" cell of the pivot
+        # will exactly equal Loc Cube Util % on the homepage.
+        payload = cache.get_mem_only(CACHE_KEY) or {}
+        sites   = payload.get("sites") or []
+        return build_gastank_pivot(sites_payload=sites)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    except Exception as e:
+        logger.exception("gastank-pivot error: %s", e)
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 # ── Unified projection endpoint (Phase 1 of the merger plan) ─────────────
 # Bundles /api/planning + /api/planning-sandbox + /api/site-occupancy
 # under one fetch with a SINGLE projection model (forecast_ts is canonical).

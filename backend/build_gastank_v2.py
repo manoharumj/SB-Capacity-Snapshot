@@ -306,6 +306,72 @@ def load_dim_user_names() -> pd.DataFrame:
     return df
 
 
+def load_unit_forecast_merchant() -> dict[tuple, dict[pd.Period, float]]:
+    """Per-(UserId, FC_Id, Month) outbound forecast lookup.
+
+    Reads the `unit_forecast_merchant` sheet from fallback.xlsx — populated
+    by `/api/unit-forecast-merchant` from the Analytics DB (Date × FC ×
+    UserID grain, 26-week horizon). Aggregates daily → monthly using the
+    Total_Forecasted_Units column (= sum of B2B + D2C forecast).
+
+    Returns:
+        dict[(uid, fc_id, pd.Period('M'))] -> forecasted outbound units
+
+    Falls back to an empty dict if the sheet is missing or empty — the
+    projection loop then uses pure organic + seasonality (the prior behavior).
+    """
+    from backend.db import EXCEL_FILE
+    try:
+        df = pd.read_excel(EXCEL_FILE, sheet_name="unit_forecast_merchant")
+    except Exception as e:
+        logger.warning("unit_forecast_merchant sheet missing/unreadable (%s) "
+                       "— outbound will use organic only", e)
+        return {}
+    if df.empty:
+        logger.warning("unit_forecast_merchant sheet is empty — outbound will use organic only")
+        return {}
+
+    df = df.copy()
+    df["UserID"] = pd.to_numeric(df["UserID"], errors="coerce")
+    df["FC_Id"]  = pd.to_numeric(df["FC_Id"],  errors="coerce")
+    # IMPORTANT: the upstream SQL leaves Total_Forecasted_Units at NULL/0 for
+    # future months because the D2C side (u.B_units_est + u.NB_units_est) is
+    # NULL there, and `positive_B2B + NULL = NULL` in SQL. The B2B component
+    # IS populated. Recompute Total from the components after filling
+    # missing-values with 0 — matches main.py's _coerce() workaround in the
+    # /api/unit-forecast-merchant endpoint.
+    for col in ("Forecasted_B2B_Units", "Forecasted_D2C_Units",
+                "Total_Forecasted_Units"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
+    if "Forecasted_B2B_Units" in df.columns and "Forecasted_D2C_Units" in df.columns:
+        df["Total_Forecasted_Units"] = (
+            df["Forecasted_B2B_Units"] + df["Forecasted_D2C_Units"]
+        )
+    df = df.dropna(subset=["UserID", "FC_Id"])
+    df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+    df = df.dropna(subset=["Date"])
+    df["Month"] = df["Date"].dt.to_period("M")
+
+    grp = (
+        df.groupby(["UserID", "FC_Id", "Month"], as_index=False)
+          ["Total_Forecasted_Units"].sum()
+    )
+    lookup: dict[tuple, float] = {}
+    for _, r in grp.iterrows():
+        uid   = int(r["UserID"])
+        fc    = int(r["FC_Id"])
+        month = r["Month"]
+        v     = float(r["Total_Forecasted_Units"])
+        lookup[(uid, fc, month)] = v
+
+    n_keys = len(lookup)
+    n_months = grp["Month"].nunique()
+    logger.info("  unit_forecast_merchant: %d rows -> %d (uid,fc,month) keys "
+                "across %d months", len(df), n_keys, n_months)
+    return lookup
+
+
 SITE_PREFIX_RE = re.compile(r"^([A-Z]{3})-(\d+)")
 
 
@@ -911,12 +977,21 @@ def build_projections(
     wro: pd.DataFrame,
     dim_pkg: pd.DataFrame,
     future_months: list[pd.Period],
+    unit_forecast_lookup: dict[tuple, float] | None = None,
 ) -> pd.DataFrame:
     """Per-merchant projection. One row per (Site, UserId), columns include:
         - bucket
-        - per future month: in_units, out_units, vol, ACU, and one column per
-          DIM_PackageType.Type
+        - per future month: in_units, out_units, out_source, vol, ACU,
+          and one column per DIM_PackageType.Type
+
+    out_source per month is one of:
+      - "forecast" — Analytics-DB unit_forecast_merchant was the source
+      - "organic"  — fell back to historical × seasonality (forecast empty/missing)
+      - "deadwood" — bucket=deadwood (locked to 0)
+      - "capped"   — outbound got capped at available stock (no inventory to ship)
     """
+    if unit_forecast_lookup is None:
+        unit_forecast_lookup = {}
     today_period = pd.Period(datetime.today(), freq="M")
 
     # Pivot history once for fast merchant lookups
@@ -1152,11 +1227,12 @@ def build_projections(
                 organic_out[fm] = blended_out * idx_out
 
         # Layer pipeline + WRO over organic (skip for deadwood — they're locked)
-        in_units, out_units = {}, {}
+        in_units, out_units, out_source = {}, {}, {}
         for fm in future_months:
             if bucket == "deadwood":
-                in_units[fm]  = 0.0
-                out_units[fm] = 0.0
+                in_units[fm]   = 0.0
+                out_units[fm]  = 0.0
+                out_source[fm] = "deadwood"
                 continue
 
             pipe = pipeline_lookup.get((uid, fc, fm), 0.0)
@@ -1210,7 +1286,22 @@ def build_projections(
                     MONTHLY_IN_OUT_RATIO * organic_out[fm],
                 )
 
-            out_units[fm] = organic_out[fm]
+            # ── Outbound: prefer the Analytics-DB unit forecast where it
+            # exists (per-(UserId, FC_Id, Month)). Falls back to organic
+            # for months past the forecast horizon, or merchants with no
+            # forecast row (e.g. pipeline_only — they don't have a UserId
+            # in unit_forecast_merchant yet).
+            uid_int = int(uid) if pd.notna(uid) else None
+            fc_int  = int(fc)  if pd.notna(fc)  else None
+            forecasted = None
+            if uid_int is not None and fc_int is not None:
+                forecasted = unit_forecast_lookup.get((uid_int, fc_int, fm))
+            if forecasted is not None and forecasted > 0:
+                out_units[fm]  = float(forecasted)
+                out_source[fm] = "forecast"
+            else:
+                out_units[fm]  = organic_out[fm]
+                out_source[fm] = "organic"
 
         # Volume projection — outbound capped at available stock,
         # total volume capped at MAX_VOLUME_GROWTH_MULTIPLE × start_vol
@@ -1234,7 +1325,10 @@ def build_projections(
             # Inbound first (so today's arrival is shippable next month)
             running_units += in_units[fm]
             # Cap outbound at available units — can't ship what's not there
-            shipped = min(out_units[fm], max(running_units, 0))
+            requested = out_units[fm]
+            shipped = min(requested, max(running_units, 0))
+            if requested > shipped + 0.5:  # got materially capped
+                out_source[fm] = "capped"
             out_units[fm] = shipped
             running_units -= shipped
             running_vol = max(running_units * cube_per_unit, 0.0)
@@ -1360,9 +1454,10 @@ def build_projections(
 
         for fm in future_months:
             label = fm.strftime("%b %Y")
-            rec[f"In Units {label}"]  = round(in_units[fm], 0)
-            rec[f"Out Units {label}"] = round(out_units[fm], 0)
-            rec[f"Vol Cuft {label}"]  = round(vol_series[fm], 1)
+            rec[f"In Units {label}"]   = round(in_units[fm], 0)
+            rec[f"Out Units {label}"]  = round(out_units[fm], 0)
+            rec[f"Out Source {label}"] = out_source.get(fm, "organic")
+            rec[f"Vol Cuft {label}"]   = round(vol_series[fm], 1)
             for t in type_names:
                 rec[f"{t} {label}"] = round(loc_series[fm].get(t, 0.0), 1)
         rows_out.append(rec)
@@ -1422,6 +1517,7 @@ def _melt_to_long(
         snap["Month"] = snapshot_label
         snap["In Units"]   = 0
         snap["Out Units"]  = 0
+        snap["Out Source"] = ""   # "Now" is current state — no projection source applicable
         snap["Vol Cuft"]   = float(r.get("VolumeStored") or 0)
         for t in type_names:
             snap[t] = float(r.get(f"current_{t}", 0) or 0)
@@ -1430,10 +1526,11 @@ def _melt_to_long(
         for fm in future_months:
             label = fm.strftime("%b %Y")
             rec = {c: r.get(c) for c in id_cols}
-            rec["Month"]     = label
-            rec["In Units"]  = float(r.get(f"In Units {label}", 0) or 0)
-            rec["Out Units"] = float(r.get(f"Out Units {label}", 0) or 0)
-            rec["Vol Cuft"]  = float(r.get(f"Vol Cuft {label}", 0) or 0)
+            rec["Month"]      = label
+            rec["In Units"]   = float(r.get(f"In Units {label}", 0) or 0)
+            rec["Out Units"]  = float(r.get(f"Out Units {label}", 0) or 0)
+            rec["Out Source"] = str(r.get(f"Out Source {label}", "") or "")
+            rec["Vol Cuft"]   = float(r.get(f"Vol Cuft {label}", 0) or 0)
             for t in type_names:
                 rec[t] = float(r.get(f"{t} {label}", 0) or 0)
             rows.append(rec)
@@ -1614,6 +1711,11 @@ def main() -> int:
         inbound, outbound = load_history()
         dim_pkg = load_dim_packagetype()
         dim_user_names = load_dim_user_names()
+        # Authoritative per-merchant outbound forecast (Analytics DB,
+        # 26-week horizon). Used by build_projections to override organic
+        # outbound estimates where a real forecast exists; months past the
+        # forecast horizon fall back to organic.
+        unit_forecast_lookup = load_unit_forecast_merchant()
         # Pre-warm the merchant×FC×week cache for the Site Occupancy view —
         # not used by the projection itself, just cached for the dashboard.
         try:
@@ -1651,6 +1753,7 @@ def main() -> int:
         inbound, outbound,
         sheets["merchant_pipeline"], sheets["inbound_wro"],
         dim_pkg, future_months,
+        unit_forecast_lookup=unit_forecast_lookup,
     )
     logger.info("Projection rows: %d", len(proj))
     if not proj.empty:
