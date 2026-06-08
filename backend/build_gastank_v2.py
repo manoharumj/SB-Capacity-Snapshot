@@ -1378,17 +1378,45 @@ def build_projections(
         # consistent with vol_series (rather than recomputing from raw flow,
         # which would double-count what the volume cap already trimmed).
         running_locs = dict(cur_locs)
+        # Snapshot of the merchant's CURRENT cube-by-type mix — used as a
+        # template when re-seeding after a drain-to-zero (see fix below).
+        # Without this, a B2B merchant on DoublePallet (e.g. AMOS at ABE-5,
+        # 688 doubles today) who drains in Jul then refills in Sep would have
+        # all the new cube dumped into "Pallette" by the seeding path, giving
+        # impossible numbers (e.g. AMOS Dec '26 = 11,808 single pallets at a
+        # site that has only 247 single-pallet positions physically).
+        snapshot_cube_per_type = {
+            t: cur_locs.get(t, 0.0) * CUBE_PER_LOC_BY_TYPE.get(t, DEFAULT_CUBE_PER_LOC)
+            for t in type_names
+        }
+        snapshot_total_cube = sum(snapshot_cube_per_type.values())
+
         prev_vol = start_vol if start_vol > 0 else None
         loc_series: dict[pd.Period, dict[str, float]] = {}
         for fm in future_months:
             v = vol_series[fm]
 
             if prev_vol is None or prev_vol <= 0:
-                # Seeding: convert starting volume to pallets at 60 cu ft each
-                if v > 0 and pallette_typename and pallette_cuft > 0:
-                    running_locs[pallette_typename] = (
-                        running_locs.get(pallette_typename, 0.0) + v / pallette_cuft
-                    )
+                # Seeding: convert starting volume into locations.
+                # FIX (2026-06): preserve merchant's snapshot location-type mix
+                # rather than defaulting everything to Pallette. Only fall back
+                # to all-Pallette when the merchant has no historical mix
+                # (truly new / pipeline_only merchant with empty cur_locs).
+                if v > 0:
+                    if snapshot_total_cube > 0:
+                        for t in type_names:
+                            cuft_per_loc = CUBE_PER_LOC_BY_TYPE.get(t, DEFAULT_CUBE_PER_LOC)
+                            if cuft_per_loc <= 0:
+                                continue
+                            share = snapshot_cube_per_type[t] / snapshot_total_cube
+                            running_locs[t] = (
+                                running_locs.get(t, 0.0) + (v * share) / cuft_per_loc
+                            )
+                    elif pallette_typename and pallette_cuft > 0:
+                        # No historical mix — default to Pallette
+                        running_locs[pallette_typename] = (
+                            running_locs.get(pallette_typename, 0.0) + v / pallette_cuft
+                        )
             elif v < prev_vol:
                 # Depletion: scale every type proportionally with volume
                 scale = v / prev_vol
