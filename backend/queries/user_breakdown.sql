@@ -3,82 +3,94 @@
 --
 -- WINDOW: 14 days. Frontend consumers (alerts consol DoD, charts merchant
 -- breakdown, region drill-downs) only need latest + previous date. 14d gives
--- two-week WoW comparisons with a buffer. Cutting from 30d roughly halves
--- the row count and the Excel write time.
+-- two-week WoW comparisons with a buffer.
 --
--- VALIDATION FIX (2026-03): dist_SKUs double-counting corrected.
---   Previously: COUNT(DISTINCT InventoryId) was computed per TypeId group.
---   If a merchant stored the same SKU in both bins (TypeId=1) and pallets (TypeId=2)
---   on the same day at the same site, the frontend summed both rows and double-counted.
---   Fix: true_dist_SKUs computed in a separate CTE without the TypeId dimension.
---   Frontend should use true_dist_SKUs for total SKU display.
+-- PERF FIX (2026-06): Synapse was running the 4-table join twice — once for
+-- the sku_totals CTE and once for the main SELECT — because Synapse SQL does
+-- NOT cache CTE results. Materialize into a #base temp with HASH(UserId)
+-- distribution, derive #sku_totals from it, then aggregate. Same logic,
+-- single physical scan of the underlying facts.
 --
--- Also validated vs PowerBI CurrentInvSnapshot:
---   VolumeStored      = Product_cube_stored  ✓ (same L×W×H / 1728 formula)
---   TotalLocations    = SUM(loc_count)        ✓ (COUNT DISTINCT BinNumber)
---   Reachable_locs    = reach_occ_loc_count   ✓ (IsReachable=1 BinNumbers)
---   StoredUnits       = units_stored          ✓ (SUM Quantity)
+-- VALIDATION FIX (2026-03): dist_SKUs vs true_dist_SKUs split preserved.
+--   dist_SKUs       — per-TypeId count (useful for location-type breakdown)
+--   true_dist_SKUs  — cross-TypeId distinct (use for merchant SKU display)
+--
+-- Validated vs PowerBI CurrentInvSnapshot:
+--   VolumeStored      = Product_cube_stored  ✓
+--   TotalLocations    = SUM(loc_count)        ✓
+--   Reachable_locs    = reach_occ_loc_count   ✓
+--   StoredUnits       = units_stored          ✓
 
 SET NOCOUNT ON;
 
--- ── True per-(date, site, user) distinct SKU count (cross-TypeId correct) ────
-WITH sku_totals AS (
-    SELECT
-        fis.SnapshotDate,
-        fc.NearestAirport_Code_SequenceNumber + ' ' + fc.CenterName AS SiteName,
-        fi.UserId,
-        COUNT(DISTINCT fi.InventoryId)                              AS true_dist_SKUs
-    FROM dbo.Fact_InventoryDailySnapshot fis
-    JOIN dbo.DIM_Shelf             a  ON a.ShelfId             = fis.ShelfId
-    JOIN dbo.DIM_FulfillmentCenter fc ON fc.FulfillmentCenterId = a.FulfillmentCenterId
-    JOIN dbo.fact_item             fi ON fi.InventoryId         = fis.InventoryId
-    WHERE fis.SnapshotDate >= CAST(GETDATE() - 14 AS DATE)
-      AND fis.SnapshotDate <  CAST(GETDATE()      AS DATE)
-      AND fc.FulfillmentCenterTypeId IN (1, 2)
-      AND fc.IsTestFulfillmentCenter  = 0
-      AND a.BinTypeId IN (1, 2)
-      AND a.Deleted   = 0
-    GROUP BY
-        fis.SnapshotDate,
-        fc.NearestAirport_Code_SequenceNumber + ' ' + fc.CenterName,
-        fi.UserId
-)
+-- ── 1) Single materialized base row set (one scan of the facts) ─────────────
+IF OBJECT_ID('tempdb..#base') IS NOT NULL DROP TABLE #base;
 
+CREATE TABLE #base
+WITH (DISTRIBUTION = HASH(UserId), HEAP)
+AS
 SELECT
-    fis.SnapshotDate                                                            AS weekstart,
-    fc.NearestAirport_Code_SequenceNumber + ' ' + fc.CenterName                AS SiteName,
-    fc.RegionName                                                               AS regionname,
+    fis.SnapshotDate,
+    fc.NearestAirport_Code_SequenceNumber + ' ' + fc.CenterName AS SiteName,
+    fc.RegionName,
     a.TypeId,
     fi.UserId,
-    SUM((fis.quantity * (fi.LengthDec * fi.WidthDec * fi.HeightDec)) / 1728)   AS Product_cube_stored,
-    SUM(fis.Quantity)                                                           AS units_stored,
-    -- dist_SKUs: per-TypeId count (useful for location-type breakdown in UI)
-    COUNT(DISTINCT fi.InventoryId)                                              AS dist_SKUs,
-    -- true_dist_SKUs: cross-TypeId correct total; use this for merchant SKU count display
-    MAX(st.true_dist_SKUs)                                                      AS true_dist_SKUs,
-    COUNT(DISTINCT a.BinNumber)                                                 AS loc_count,
-    COUNT(DISTINCT CASE WHEN a.IsReachable = 1 THEN a.BinNumber END)           AS reach_occ_loc_count
-
+    fi.InventoryId,
+    a.BinNumber,
+    a.IsReachable,
+    fis.Quantity,
+    fi.LengthDec,
+    fi.WidthDec,
+    fi.HeightDec
 FROM dbo.Fact_InventoryDailySnapshot fis
 JOIN dbo.DIM_Shelf             a  ON a.ShelfId             = fis.ShelfId
 JOIN dbo.DIM_FulfillmentCenter fc ON fc.FulfillmentCenterId = a.FulfillmentCenterId
 JOIN dbo.fact_item             fi ON fi.InventoryId         = fis.InventoryId
-LEFT JOIN sku_totals            st ON st.SnapshotDate = fis.SnapshotDate
-                                   AND st.SiteName    = fc.NearestAirport_Code_SequenceNumber + ' ' + fc.CenterName
-                                   AND st.UserId      = fi.UserId
-
 WHERE fis.SnapshotDate >= CAST(GETDATE() - 14 AS DATE)
   AND fis.SnapshotDate <  CAST(GETDATE()      AS DATE)
   AND fc.FulfillmentCenterTypeId IN (1, 2)
   AND fc.IsTestFulfillmentCenter  = 0
-  AND a.BinTypeId IN (1, 2)
-  AND a.Deleted   = 0
+  AND a.BinTypeId                IN (1, 2)
+  AND a.Deleted                   = 0;
 
+-- ── 2) True per-(date,site,user) distinct SKU count (cross-TypeId correct) ──
+IF OBJECT_ID('tempdb..#sku_totals') IS NOT NULL DROP TABLE #sku_totals;
+
+CREATE TABLE #sku_totals
+WITH (DISTRIBUTION = HASH(UserId), HEAP)
+AS
+SELECT
+    SnapshotDate,
+    SiteName,
+    UserId,
+    COUNT(DISTINCT InventoryId) AS true_dist_SKUs
+FROM #base
+GROUP BY SnapshotDate, SiteName, UserId;
+
+-- ── 3) Final aggregation at (date, site, region, TypeId, user) grain ────────
+SELECT
+    b.SnapshotDate                                                                  AS weekstart,
+    b.SiteName,
+    b.RegionName                                                                    AS regionname,
+    b.TypeId,
+    b.UserId,
+    SUM((b.Quantity * (b.LengthDec * b.WidthDec * b.HeightDec)) / 1728)             AS Product_cube_stored,
+    SUM(b.Quantity)                                                                  AS units_stored,
+    COUNT(DISTINCT b.InventoryId)                                                    AS dist_SKUs,
+    MAX(st.true_dist_SKUs)                                                           AS true_dist_SKUs,
+    COUNT(DISTINCT b.BinNumber)                                                      AS loc_count,
+    COUNT(DISTINCT CASE WHEN b.IsReachable = 1 THEN b.BinNumber END)                AS reach_occ_loc_count
+FROM #base b
+LEFT JOIN #sku_totals st
+       ON st.SnapshotDate = b.SnapshotDate
+      AND st.SiteName     = b.SiteName
+      AND st.UserId       = b.UserId
 GROUP BY
-    fis.SnapshotDate,
-    fc.NearestAirport_Code_SequenceNumber + ' ' + fc.CenterName,
-    fc.RegionName,
-    a.TypeId,
-    fi.UserId
+    b.SnapshotDate,
+    b.SiteName,
+    b.RegionName,
+    b.TypeId,
+    b.UserId;
 
-ORDER BY fis.SnapshotDate, SiteName;
+DROP TABLE #base;
+DROP TABLE #sku_totals;
