@@ -225,7 +225,7 @@ def load_history() -> tuple[pd.DataFrame, pd.DataFrame]:
     """Last 12 months of per-(UserId, FCId, MonthStart) inbound + outbound.
     Cached to disk for CACHE_TTL_HOURS so re-runs don't need MFA."""
     inbound = _load_or_query(
-        "hist_inbound", "hist_inbound_units.sql",
+        "hist_inbound", "hist_inbound_v2.sql",
         post_load=lambda d: _normalize_history(d, "Inbound_Units"),
     )
     outbound = _load_or_query(
