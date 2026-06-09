@@ -1286,6 +1286,44 @@ def build_projections(
                     MONTHLY_IN_OUT_RATIO * organic_out[fm],
                 )
 
+            # ── Wind-down dampener (2026-06): cap inbound when recent trend is
+            # CLEARLY declining vs prior-year seasonal peaks (gate at 30% of
+            # baseline). Without this, Aroma360 @ EWR-2 (peaked Sep '25 at
+            # 788 PE, now 408 PE / -48% YoY, trailing 3mo inbound = 17% of
+            # 12mo avg) was projected to grow +500 PE in Jul '26 because
+            # Jul '25 happened to be a 365K-unit spike and seas_in[Jul] = 2.85.
+            #
+            # The 30% threshold avoids over-correcting high-velocity steady-
+            # state merchants (AMOS @ ABE-5 trailing/baseline = 39% — volatile
+            # but not winding down). For those, the seasonal peaks ARE real.
+            #
+            #   if trailing_3mo / baseline_12mo < 0.30:
+            #     cap = max(baseline_12mo, organic_out[fm])
+            #     in_units[fm] = min(in_units[fm], cap)
+            #
+            # organic_out is in the max() so even a winding-down merchant
+            # doesn't get capped below their own outbound (which would create
+            # artificial drain — the steady-state floor still applies).
+            #
+            # Applied AFTER apply_floor and the demand-anchored cap so it
+            # actually constrains the final in_units. Pipeline_only is exempt
+            # (their inbound is the EstimatedCube lump-sum, not seasonal).
+            WIND_DOWN_TRAILING_RATIO = 0.30
+            if bucket in {"established", "new_lite"} and in_series is not None and len(in_series) >= 3:
+                # Sort by MonthStart first — pivot_table column order is not
+                # guaranteed to be chronological, and we need the LAST 3 calendar
+                # months for trailing_3mo. Also exclude the current (partial)
+                # month — matches the same exclusion in_complete uses on line ~1118.
+                _is = in_series[in_series.index < today_period].sort_index()
+                trailing_3mo = float(_is.tail(3).mean()) if len(_is) >= 3 else 0.0
+                baseline_12mo = float(_is.mean()) if len(_is) > 0 else 0.0
+                if (pd.notna(trailing_3mo) and pd.notna(baseline_12mo)
+                        and baseline_12mo > 0
+                        and (trailing_3mo / baseline_12mo) < WIND_DOWN_TRAILING_RATIO):
+                    in_cap = max(baseline_12mo, organic_out[fm])
+                    if in_units[fm] > in_cap:
+                        in_units[fm] = in_cap
+
             # ── Outbound: prefer the Analytics-DB unit forecast where it
             # exists (per-(UserId, FC_Id, Month)). Falls back to organic
             # for months past the forecast horizon, or merchants with no
@@ -1354,19 +1392,25 @@ def build_projections(
             except (TypeError, ValueError):
                 return 0.0
         cur_locs = {t: _loc_val(row.get(t)) for t in type_names}
-        # Pipeline_only seed: distribute Exp_Bin/Shelf/Pallet_Locs into mapped names
+        # Pipeline-only seed (2026-06): pipeline merchants only have SPM, SKUs,
+        # and ONE pallet count (Exp_Pallet_Locs) in the merchant_pipeline sheet
+        # — Exp_Bin_Locs and Exp_Shelf_Locs are unreliable for these rows.
+        #
+        # The old loop matched "pallet" in EVERY pallet-class type name
+        # (Pallette, HalfPallet, DoublePallet, TallPallet, BulkPallet), so a
+        # merchant with Exp_Pallet_Locs=1,000 ended up with 1,000 of EACH type
+        # → 9,500 PE total (vs the intended 1,000). Same problem for Bin
+        # (replicated to RingBin/DrawerBinS/DrawerBinL) and Shelf (replicated
+        # to ShoeShelf). Manifested as e.g. Lulus showing 58K PE for ~6K
+        # expected pallets.
+        #
+        # Fix: only seed the canonical type ("Pallette" — standard pallet),
+        # zero everything else. SPM/SKUs are consumed elsewhere for the
+        # outbound forecast; this block only sizes the location footprint.
         if bucket == "pipeline_only":
-            exp_bin_locs    = float(row.get("Exp_Bin_Locs")    or 0.0)
-            exp_shelf_locs  = float(row.get("Exp_Shelf_Locs")  or 0.0)
             exp_pallet_locs = float(row.get("Exp_Pallet_Locs") or 0.0)
-            for tname in type_names:
-                low = tname.lower()
-                if "bin" in low:
-                    cur_locs[tname] = max(cur_locs[tname], exp_bin_locs)
-                elif "shelf" in low or "shelves" in low:
-                    cur_locs[tname] = max(cur_locs[tname], exp_shelf_locs)
-                elif "pallet" in low or "pallette" in low:
-                    cur_locs[tname] = max(cur_locs[tname], exp_pallet_locs)
+            if "Pallette" in type_names and exp_pallet_locs > 0:
+                cur_locs["Pallette"] = max(cur_locs["Pallette"], exp_pallet_locs)
 
         # Bin:shelf ratio for new SKUs (default to bin if no shelves yet)
         bin_keys   = [t for t in type_names if "bin" in t.lower()]
