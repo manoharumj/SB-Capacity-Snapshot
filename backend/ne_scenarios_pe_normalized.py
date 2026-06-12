@@ -9,8 +9,8 @@ from pathlib import Path
 import pandas as pd
 
 DATA = Path(r"C:\Users\ManoharU\OneDrive - ShipBob Inc\Desktop\Capacity\data")
-SRC  = DATA / "gastank_v2_2026-06-09_amos_normalized.xlsx"
-DST  = DATA / f"ne_scenarios_pe_normalized_{pd.Timestamp.today().date()}.xlsx"
+SRC  = DATA / "gastank_v2_2026-06-09_fully_normalized.xlsx"
+DST  = DATA / f"ne_scenarios_pe_fully_normalized_{pd.Timestamp.today().date()}.xlsx"
 
 MONTHS = ["Now","Jul 2026","Aug 2026","Sep 2026","Oct 2026","Nov 2026",
           "Dec 2026","Jan 2027","Feb 2027"]

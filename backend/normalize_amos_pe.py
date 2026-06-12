@@ -18,8 +18,9 @@ from pathlib import Path
 import pandas as pd
 
 DATA = Path(r"C:\Users\ManoharU\OneDrive - ShipBob Inc\Desktop\Capacity\data")
-SRC  = DATA / "gastank_v2_2026-06-09_amos_all_sites_pe.xlsx"
-DST  = DATA / "gastank_v2_2026-06-09_amos_normalized.xlsx"
+_TODAY = pd.Timestamp.today().date().isoformat()
+SRC  = DATA / f"gastank_v2_{_TODAY}_amos_all_sites_pe.xlsx"
+DST  = DATA / f"gastank_v2_{_TODAY}_amos_normalized.xlsx"
 
 AMOS_UID = 370145
 ABE5 = "ABE-5 Wind Gap 2 (PA)"

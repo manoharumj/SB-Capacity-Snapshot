@@ -210,6 +210,91 @@ def _load_or_query(name: str, sql_filename: str, post_load=None) -> pd.DataFrame
     return df
 
 
+def _load_or_query_incremental(
+    name: str,
+    sql_filename: str,
+    key_cols: list[str],
+    date_col: str,
+    safety_weeks: int = 2,
+    max_age_months: int = 12,
+    post_load=None,
+) -> pd.DataFrame:
+    """Incremental loader for time-series queries with __FROM_DATE__ placeholder.
+
+    On cold start (no pickle, or REFRESH_QUERIES): pulls a full max_age_months
+    window via __FROM_DATE__ = today − max_age_months.
+
+    On warm start: loads existing pickle, computes
+    from_date = pickle[date_col].max() − safety_weeks (so late WMS corrections
+    in recent weeks get re-pulled), runs the SQL with that lower bound, then
+    concats + de-duplicates (newer rows win) + prunes rows older than
+    max_age_months. Cuts the merchant_fc_week query from ~20+min full pull to
+    ~1-2min for typical weekly refreshes.
+
+    The SQL file MUST have an `'__FROM_DATE__'` literal that Python replaces
+    with `'YYYY-MM-DD'` (quoted in the SQL). See merchant_fc_week.sql for the
+    template.
+    """
+    from dateutil.relativedelta import relativedelta
+
+    path = _cache_path(name)
+    today = datetime.now().date()
+
+    # TTL short-circuit: pickle younger than CACHE_TTL_HOURS skips the query
+    # entirely (same as non-incremental _load_or_query). --refresh-queries
+    # bypasses this and falls through to the incremental pull.
+    if not REFRESH_QUERIES and _is_cache_fresh(path):
+        age_min = (datetime.now().timestamp() - path.stat().st_mtime) / 60
+        df = pd.read_pickle(path)
+        logger.info("  cached %s: %d rows (age %.0fmin, TTL %dh) — skip query",
+                    name, len(df), age_min, CACHE_TTL_HOURS)
+        return df
+
+    have_pickle = path.exists() and not REFRESH_QUERIES
+
+    if have_pickle:
+        existing = pd.read_pickle(path)
+        if date_col in existing.columns and len(existing) > 0:
+            last_date = pd.to_datetime(existing[date_col]).max().date()
+            from_date = last_date - timedelta(weeks=safety_weeks)
+            logger.info("  incremental %s: existing pickle has %d rows through %s; "
+                        "pulling from %s (−%d week safety buffer)",
+                        name, len(existing), last_date, from_date, safety_weeks)
+        else:
+            existing = None
+            from_date = today - relativedelta(months=max_age_months)
+            logger.info("  incremental %s: pickle exists but empty/missing date — cold pull from %s",
+                        name, from_date)
+    else:
+        existing = None
+        from_date = today - relativedelta(months=max_age_months)
+        logger.info("  incremental %s: no pickle (or --refresh-queries) — cold pull from %s",
+                    name, from_date)
+
+    sql = load_sql(sql_filename).replace("'__FROM_DATE__'", f"'{from_date.isoformat()}'")
+    fresh = run_query(sql)
+    if post_load:
+        fresh = post_load(fresh)
+    logger.info("  fetched %s: %d new rows (from %s)", name, len(fresh), from_date)
+
+    if existing is not None and len(existing) > 0:
+        combined = pd.concat([existing, fresh], ignore_index=True)
+        # Drop dupes — keep last (fresh data wins for overlapping rows)
+        combined = combined.drop_duplicates(subset=key_cols, keep="last").reset_index(drop=True)
+        # Prune rows older than max_age_months
+        cutoff = pd.Timestamp(today - relativedelta(months=max_age_months))
+        combined = combined[pd.to_datetime(combined[date_col]) >= cutoff].copy()
+        logger.info("  merged %s: %d existing + %d fresh → %d after dedup+prune",
+                    name, len(existing), len(fresh), len(combined))
+    else:
+        combined = fresh
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    combined.to_pickle(path)
+    logger.info("  cached %s: %d rows → %s", name, len(combined), path)
+    return combined
+
+
 def _normalize_history(df: pd.DataFrame, units_col: str) -> pd.DataFrame:
     df = df.copy()
     df["UserId"] = pd.to_numeric(df["UserId"], errors="coerce").astype("Int64")
@@ -281,7 +366,19 @@ def load_merchant_fc_week() -> pd.DataFrame:
             if c in df.columns:
                 df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
         return df
-    df = _load_or_query("merchant_fc_week", "merchant_fc_week.sql", post_load=_norm)
+    # Incremental backfill: pulls only weeks since last cached pickle (minus a
+    # 2-week safety buffer for late WMS corrections), merges + dedups + prunes
+    # rows older than 12 months. Cold-start (no pickle) falls back to full 12-mo
+    # pull.  ~25 min → ~1-2 min on typical refreshes.
+    df = _load_or_query_incremental(
+        name="merchant_fc_week",
+        sql_filename="merchant_fc_week.sql",
+        key_cols=["UserId", "FulfillmentCenterId", "WeekStart", "IsPackagingMat"],
+        date_col="WeekStart",
+        safety_weeks=2,
+        max_age_months=12,
+        post_load=_norm,
+    )
     logger.info("  merchant_fc_week: %d rows × %d cols", len(df), len(df.columns))
     return df
 

@@ -95,7 +95,7 @@ FROM dbo.FACT_WarehouseReceivingOrder wro
 JOIN #active a   ON a.UserId  = wro.UserId
 JOIN #sku_vol sv ON sv.InventoryId = wro.InventoryId
 WHERE wro.ArrivedOn IS NOT NULL
-  AND wro.ArrivedOn > DATEADD(MONTH, -12, GETDATE())
+  AND wro.ArrivedOn >= '__FROM_DATE__'   -- backfill: see build_gastank_v2._load_or_query_incremental
   AND wro.ArrivedOn < CAST(GETDATE() AS DATE)
   AND wro.ReceivedQuantity > 0
   AND wro.ReceivedQuantity < 2000000
@@ -134,7 +134,7 @@ WHERE o.PickupStatusID = 8         -- 'Picked Up' — successful shipments;
                                     -- implicitly excludes cancellations
                                     -- (FACT_Order has no CancellationDate
                                     -- column; that's on dw.Fact_Shipment)
-  AND o.InsertDate > DATEADD(MONTH, -12, GETDATE())
+  AND o.InsertDate >= '__FROM_DATE__'   -- backfill: see build_gastank_v2._load_or_query_incremental
   AND o.InsertDate < CAST(GETDATE() AS DATE)
   AND od.Quantity > 0
 GROUP BY
@@ -197,7 +197,7 @@ LEFT JOIN dbo.DIM_Shelf s
 LEFT JOIN dbo.DIM_PackageType p
     ON p.Id = s.TypeId
 WHERE DATENAME(WEEKDAY, ids.SnapshotDate) = 'Sunday'
-  AND ids.SnapshotDate > DATEADD(MONTH, -12, GETDATE())
+  AND ids.SnapshotDate >= '__FROM_DATE__'   -- backfill: see build_gastank_v2._load_or_query_incremental
   AND ids.BinTypeId IN (1, 2)
   AND ids.BinNumber <> '-1'
   AND ids.Quantity > 0

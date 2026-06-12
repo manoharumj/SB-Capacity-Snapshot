@@ -1,0 +1,179 @@
+"""Cap over-projected merchant PE with a MoM growth limit.
+
+Find merchants whose forward PE balloons unreasonably (peak/now >= RATIO_THRESH
+and now >= MIN_PE), then walk forward month-by-month capping each month's PE
+at MAX_MOM_GROWTH × prior month. This catches both:
+  - Single-month spikes (e.g. AMOS Nov +241%)
+  - Compound creep (e.g. Clean Simple Eats: 8 months × ~30% MoM = 3.3× total)
+
+Anchor: PE at "Now" stays untouched. Forward months are capped if and only if
+the original projection exceeds (1 + MAX_MOM_GROWTH) × prior cumulative cap.
+Months projected at or below the cap are left as-is.
+
+Per (UserId, SiteName) row group:
+  new_PE[Now] = original_PE[Now]
+  For each forward month j:
+    cap = new_PE[j-1] × (1 + MAX_MOM_GROWTH)
+    new_PE[j] = min(original_PE[j], cap)
+  Then scale_factor = new_PE / original_PE applied to all loc-type / Vol Cuft
+  / In/Out Units / Net Units columns to preserve type mix.
+
+Source: data/gastank_v2_2026-06-09_amos_normalized.xlsx
+Output: data/gastank_v2_2026-06-09_fully_normalized.xlsx
+        + data/over_projected_audit_<today>.xlsx (before/after per merchant)
+"""
+import sys, shutil
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+from pathlib import Path
+import pandas as pd
+
+DATA = Path(r"C:\Users\ManoharU\OneDrive - ShipBob Inc\Desktop\Capacity\data")
+_TODAY = pd.Timestamp.today().date().isoformat()
+SRC  = DATA / f"gastank_v2_{_TODAY}_amos_normalized.xlsx"
+DST  = DATA / f"gastank_v2_{_TODAY}_fully_normalized.xlsx"
+AUDIT = DATA / f"over_projected_audit_{_TODAY}.xlsx"
+
+# Tunables
+RATIO_THRESH    = 2.5    # flag if peak / now >= 2.5×
+MIN_PE          = 50.0   # only consider merchants with Now PE >= 50 (avoid tiny baselines)
+MAX_MOM_GROWTH  = 0.12   # 12% MoM = ~2.5× over 8 months — the upper edge of "plausible"
+
+MONTHS = ["Now","Jul 2026","Aug 2026","Sep 2026","Oct 2026","Nov 2026",
+          "Dec 2026","Jan 2027","Feb 2027"]
+
+# Already hand-normalized in normalize_amos_pe.py — skip to preserve that work.
+# The auto-detection sees AMOS's Sep→Oct +252% (our intentional step-up) as a
+# spike and would re-flatten the forward ramp to 0 slope. Manual override stands.
+EXCLUDE_UIDS = {370145}  # AMOS SWEETS INC.
+PE_FACTOR = {"Bin":1/36,"Pallette":1.0,"Shelf":1/10.5,"HalfPallet":0.5,
+             "DoublePallet":2.0,"RingBin":1/36,"ShoeShelf":1/10.5,
+             "TallPallet":2.0,"BulkPallet":4.0,"DrawerBinS":1/36,"DrawerBinL":1/36}
+
+def _open(p):
+    try: return pd.ExcelFile(p)
+    except PermissionError:
+        tmp = Path(r"C:\Temp")/p.name; tmp.parent.mkdir(exist_ok=True); shutil.copy2(p, tmp)
+        return pd.ExcelFile(tmp)
+
+print(f"Loading {SRC.name}...", flush=True)
+xl = _open(SRC)
+sheets = {sn: pd.read_excel(xl, sheet_name=sn) for sn in xl.sheet_names}
+mm = sheets["merchant_mom"]
+
+# Force scalable cols to float
+SCALE_BASE = ["In Units","Out Units","Vol Cuft","PE","Net Units"] + list(PE_FACTOR.keys())
+DELTA_COLS = [f"Δ {c}" for c in SCALE_BASE if f"Δ {c}" in mm.columns]
+SCALE_COLS = [c for c in SCALE_BASE + DELTA_COLS if c in mm.columns]
+for c in SCALE_COLS:
+    mm[c] = mm[c].astype(float)
+
+# ── Find flagged merchants ────────────────────────────────────────────────
+piv = mm.pivot_table(index=["UserId","SiteName","CompanyName","bucket"],
+                     columns="Month", values="PE", fill_value=0)
+piv = piv.reindex(columns=MONTHS, fill_value=0)
+piv["Peak"] = piv[MONTHS[1:]].max(axis=1)
+piv["Ratio"] = piv["Peak"] / piv["Now"].replace(0, float("nan"))
+flag = piv[(piv["Now"] >= MIN_PE) & (piv["Ratio"] >= RATIO_THRESH)].copy()
+# Drop already-normalized merchants (AMOS)
+pre_excl_count = len(flag)
+flag = flag[~flag.index.get_level_values("UserId").isin(EXCLUDE_UIDS)]
+flag = flag.sort_values("Peak", ascending=False)
+print(f"Flagged: {len(flag)} (UserId, SiteName) pairs  (excluded {pre_excl_count - len(flag)} hand-normalized)")
+
+# Build audit rows: before vs after per merchant
+audit_rows = []
+total_before = 0.0
+total_after = 0.0
+
+# ── For each flagged merchant, cap forward months at (1+MAX_MOM_GROWTH) × prior ─
+for (uid, site, name, bucket), row in flag.iterrows():
+    pre_vals = [float(row[m]) for m in MONTHS]
+    new_vals = [pre_vals[0]]  # Now stays
+    for j in range(1, len(MONTHS)):
+        prior = new_vals[-1]
+        cap = prior * (1 + MAX_MOM_GROWTH) if prior > 0 else pre_vals[j]
+        new_vals.append(min(pre_vals[j], cap))
+
+    # Apply scaling to merchant_mom rows for this (uid, site)
+    for j, m in enumerate(MONTHS):
+        if j == 0: continue  # Now untouched
+        if new_vals[j] >= pre_vals[j] - 0.01: continue  # not capped → leave row alone
+        mask = (mm["UserId"] == uid) & (mm["SiteName"] == site) & (mm["Month"] == m)
+        if not mask.any(): continue
+        old_pe = float(mm.loc[mask, "PE"].sum())
+        new_pe = new_vals[j]
+        if old_pe <= 0:
+            mm.loc[mask, "PE"] = new_pe
+            if "Pallette" in mm.columns:
+                mm.loc[mask, "Pallette"] = new_pe / PE_FACTOR["Pallette"]
+            continue
+        scale = new_pe / old_pe
+        mm.loc[mask, SCALE_COLS] = mm.loc[mask, SCALE_COLS] * scale
+        mm.loc[mask, "PE"] = new_pe  # snap exactly
+
+    # Detect first capped month for audit display
+    first_cap = next((MONTHS[j] for j in range(1, len(MONTHS))
+                      if new_vals[j] < pre_vals[j] - 0.01), "none")
+    audit_rows.append({
+        "SiteName": site, "UserId": uid, "CompanyName": name, "bucket": bucket,
+        "First_Capped": first_cap, "MoM_Cap": f"{MAX_MOM_GROWTH*100:.0f}%",
+        "Now": round(pre_vals[0], 0),
+        "Peak_Before": round(max(pre_vals[1:]), 0),
+        "Peak_After":  round(max(new_vals[1:]), 0),
+        "Feb27_Before": round(pre_vals[-1], 0),
+        "Feb27_After":  round(new_vals[-1], 0),
+        "Inflation_PE_Removed": round(sum(pre_vals[1:]) - sum(new_vals[1:]), 0),
+    })
+    total_before += sum(pre_vals[1:])
+    total_after  += sum(new_vals[1:])
+
+# Recompute Δ PE for affected rows
+print("Recomputing Δ PE...", flush=True)
+mm["_o"] = mm["Month"].map({m: i for i, m in enumerate(MONTHS)})
+mm = mm.sort_values(["UserId","SiteName","_o"]).reset_index(drop=True)
+mm["Δ PE"] = mm.groupby(["UserId","SiteName"])["PE"].diff().fillna(0).round(1)
+mm = mm.drop(columns="_o")
+sheets["merchant_mom"] = mm
+
+# ── Audit ──
+audit_df = pd.DataFrame(audit_rows).sort_values("Inflation_PE_Removed", ascending=False)
+print(f"\n=== Top 15 normalized merchants ===")
+print(audit_df.head(15).to_string(index=False))
+print(f"\nNetwork PE-month sum across flagged merchants:")
+print(f"  Before: {total_before:>12,.0f}")
+print(f"  After:  {total_after:>12,.0f}")
+print(f"  Removed: {total_before - total_after:>+12,.0f}  ({(total_before-total_after)/total_before*100:.0f}% reduction)")
+
+# Per-site rollup
+site_rollup = audit_df.groupby("SiteName").agg(
+    n_merchants=("UserId","count"),
+    total_inflation_removed=("Inflation_PE_Removed","sum"),
+).sort_values("total_inflation_removed", ascending=False)
+print(f"\n=== Per-site inflation removed (top 20) ===")
+print(site_rollup.head(20).to_string())
+
+# ── Write outputs (fallback to timestamped name if target is locked in Excel) ──
+def _safe_write(target: Path, write_fn):
+    try:
+        write_fn(target)
+        print(f"Done: {target}  ({target.stat().st_size/1024/1024:.1f} MB)", flush=True)
+    except PermissionError:
+        ts = pd.Timestamp.now().strftime("%H%M%S")
+        alt = target.with_name(f"{target.stem}_{ts}{target.suffix}")
+        print(f"  ⚠ {target.name} is locked (open in Excel?) — writing to {alt.name}", flush=True)
+        write_fn(alt)
+        print(f"Done: {alt}  ({alt.stat().st_size/1024/1024:.1f} MB)", flush=True)
+
+print(f"\nWriting {DST.name}...", flush=True)
+def _write_main(path):
+    with pd.ExcelWriter(path, engine="openpyxl") as xw:
+        for sn, df in sheets.items():
+            df.to_excel(xw, sheet_name=sn[:31], index=False)
+_safe_write(DST, _write_main)
+
+print(f"Writing {AUDIT.name}...", flush=True)
+def _write_audit(path):
+    with pd.ExcelWriter(path, engine="openpyxl") as xw:
+        audit_df.to_excel(xw, sheet_name="merchant_audit", index=False)
+        site_rollup.to_excel(xw, sheet_name="site_rollup")
+_safe_write(AUDIT, _write_audit)

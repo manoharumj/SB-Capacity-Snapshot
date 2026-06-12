@@ -23,9 +23,10 @@ from reportlab.platypus import (SimpleDocTemplate, Paragraph, Spacer, Table, Tab
 from reportlab.lib.enums import TA_LEFT
 
 DATA = Path(r"C:\Users\ManoharU\OneDrive - ShipBob Inc\Desktop\Capacity\data")
-SRC_GAS = DATA / "gastank_v2_2026-06-09_amos_normalized.xlsx"
-SRC_SCN = DATA / "ne_scenarios_pe_normalized_2026-06-09.xlsx"
-DST = DATA / f"Northeast_scenarios_PE_{datetime.now().date()}.pdf"
+SRC_GAS = DATA / "gastank_v2_2026-06-09_fully_normalized.xlsx"
+SRC_SCN = DATA / "ne_scenarios_pe_fully_normalized_2026-06-09.xlsx"
+SRC_AUDIT = DATA / "over_projected_audit_2026-06-09.xlsx"
+DST = DATA / f"Northeast_scenarios_PE_fully_normalized_{datetime.now().date()}.pdf"
 
 MONTHS = ["Now","Jul 2026","Aug 2026","Sep 2026","Oct 2026","Nov 2026",
           "Dec 2026","Jan 2027","Feb 2027"]
@@ -107,11 +108,12 @@ REC = ParagraphStyle("R", parent=CALLOUT, backColor=PALETTE["rec"],
 story = []
 
 # Title
-story.append(Paragraph("Northeast Capacity Scenarios — UPDATED (AMOS normalized)", H1))
+story.append(Paragraph("Northeast Capacity Scenarios — UPDATED (fully normalized)", H1))
 story.append(Paragraph(
     f"Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} · "
     f"PE = sum(loc × PEConversionFactor) per dim_packagetype. "
-    f"AMOS Nov '26 +241% spike normalized to small linear trend (+1,484 PE/mo from Oct anchor).",
+    f"Two passes applied: (1) AMOS Nov '26 +241% spike → linear ramp +1,484 PE/mo; "
+    f"(2) 64 other over-projected merchants capped at 12% MoM growth.",
     META))
 
 # ── Page 1: Site capacity per NE site ──
@@ -205,6 +207,42 @@ story.append(Paragraph(
     "<b>Slope:</b> +1,484 PE/mo = average of pre-spike Now→Oct deltas. "
     "<b>Site split:</b> ABE-5 27% / ONT-11 73% (frozen at Oct ratio). "
     "Highlighted rows = months overridden. AMOS Feb '27 went from 62,998 PE → 16,129 PE (−74%).",
+    CALLOUT))
+
+# ── Over-projected merchant cap section ──
+story.append(Paragraph("Over-Projected Merchant Cap (64 merchants, network-wide)", H2))
+
+# Load audit
+audit_xl = _open(SRC_AUDIT)
+audit = pd.read_excel(audit_xl, sheet_name="merchant_audit")
+ne_audit = audit[audit["SiteName"].isin(NE_SITES)].copy()
+
+# Show top 12 NE merchants by inflation removed
+ne_audit_top = ne_audit.sort_values("Inflation_PE_Removed", ascending=False).head(12)
+audit_rows_pdf = [["Site", "Merchant", "Now PE", "Peak Before", "Peak After", "Feb '27 Before", "Feb '27 After", "PE Removed"]]
+for _, r in ne_audit_top.iterrows():
+    audit_rows_pdf.append([
+        r["SiteName"].split(" ")[0], r["CompanyName"][:28],
+        f"{r['Now']:,.0f}", f"{r['Peak_Before']:,.0f}", f"{r['Peak_After']:,.0f}",
+        f"{r['Feb27_Before']:,.0f}", f"{r['Feb27_After']:,.0f}", f"{r['Inflation_PE_Removed']:,.0f}",
+    ])
+audit_tbl = Table(audit_rows_pdf, colWidths=[0.7*inch, 2.0*inch, 0.8*inch, 1.0*inch, 1.0*inch, 1.0*inch, 1.0*inch, 1.0*inch])
+audit_tbl.setStyle(TableStyle([
+    ("BACKGROUND", (0,0), (-1,0), PALETTE["header_bg"]),
+    ("TEXTCOLOR",  (0,0), (-1,0), PALETTE["header_text"]),
+    ("FONTNAME",   (0,0), (-1,0), "Helvetica-Bold"),
+    ("FONTSIZE",   (0,0), (-1,-1), 8),
+    ("ALIGN",      (2,1), (-1,-1), "RIGHT"),
+    ("ALIGN",      (0,0), (-1,0),  "CENTER"),
+    ("GRID",       (0,0), (-1,-1), 0.25, colors.grey),
+    ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.white, PALETTE["row_alt"]]),
+]))
+story.append(audit_tbl)
+story.append(Paragraph(
+    f"<b>Rule:</b> any forward month projected > 12% MoM above the prior month gets capped at that ceiling. "
+    f"12% MoM = ~2.5× growth over 8 months — at the upper edge of plausible. "
+    f"NE-only inflation removed: <b>{ne_audit['Inflation_PE_Removed'].sum():,.0f} PE-months</b> "
+    f"across {len(ne_audit)} merchants. Network total: 132,777 PE-months removed (34% reduction across all 64 flagged).",
     CALLOUT))
 
 story.append(PageBreak())
@@ -362,12 +400,20 @@ story.append(PageBreak())
 # ── Methodology ──
 story.append(Paragraph("Methodology & Caveats", H2))
 notes = [
-    ("AMOS normalization (new in this version)",
+    ("AMOS normalization (pass 1)",
      "The raw gastank projected AMOS network PE jumping from 10,193 (Oct '26) → 34,803 (Nov '26) = +241% MoM, "
      "then to 62,998 by Feb '27. Root cause: inbound seasonality from 2025-Nov was applied uncapped against a "
      "Feb '27 outbound forecast that fell short. We replaced Nov-Feb with a linear trend at +1,484 PE/mo "
      "(= average of pre-spike Now→Oct MoM deltas), keeping the Oct site split (ABE-5 27% / ONT-11 73%). "
      "Final Feb '27: 16,129 PE network — close to a flat continuation of observed H2 ramp."),
+    ("Over-projected merchant cap (pass 2)",
+     "Same root cause as AMOS — prior-year seasonality multipliers compounding against an outbound forecast "
+     "that doesn't keep pace. Detection: any merchant with Now PE ≥ 50 AND peak/now ≥ 2.5× was flagged "
+     "(64 merchants network-wide, AMOS excluded since already hand-normalized). "
+     "Cap: each forward month bound at 12% MoM above the prior month (= 2.46× max over the 8-month horizon). "
+     "Months projected at or below the cap are left alone. Loc-type, Vol Cuft, In/Out Units columns scaled "
+     "proportionally to preserve type mix. Top NE-impacted sites: FTW-1 (-27.5K PE-mo), ONT-1 (-11.6K), "
+     "ABE-1 (-11.5K), MDW-10 (-11.4K), EWR-2 (-7.8K)."),
     ("Scenario reassignment logic",
      "S2 = all ABE-5 merchant rows remapped to ABE-4 (SiteName replace). "
      "S3 = ABE-3 split: Dossier (UID 219650) → ABE-5; all other ABE-3 merchants halved and duplicated to (EWR-9, RDG-1). "
@@ -398,8 +444,9 @@ for title, body in notes:
 # ── Footer / generation info ──
 story.append(Spacer(1, 0.2*inch))
 story.append(Paragraph(
-    f"<i>Source files: gastank_v2_2026-06-09_amos_normalized.xlsx · "
-    f"ne_scenarios_pe_normalized_2026-06-09.xlsx</i>", META))
+    f"<i>Source files: gastank_v2_2026-06-09_fully_normalized.xlsx · "
+    f"ne_scenarios_pe_fully_normalized_2026-06-09.xlsx · "
+    f"over_projected_audit_2026-06-09.xlsx</i>", META))
 
 # ── Build ──
 print(f"Writing {DST.name}...", flush=True)

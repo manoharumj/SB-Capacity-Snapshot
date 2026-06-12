@@ -40,12 +40,12 @@ active_fc AS (
         fc.IsActive,
         fc.IsTestFulfillmentCenter,
         CAST(fc.InsertDate AS DATE) AS FMS_LiveDate,
-        fc.StreetAddress1+', '+fc.Country+', '+fc.ZipCode [Address],
-        CASE WHEN hub.CenterName IS NULL THEN 'Not Part of Hub Network' ELSE hub.CenterName end AS Hub
+		fc.StreetAddress1+', '+fc.Country+', '+fc.ZipCode [Address],
+		CASE WHEN hub.CenterName IS NULL THEN 'Not Part of Hub Network' ELSE hub.CenterName END AS Hub
     FROM dbo.DIM_FulfillmentCenter fc
-    LEFT JOIN Hist_InboundManagement.dbo_ReceivingHubToSpokeMapping h ON h.SpokeFulfillmentCenterId=fc.FulfillmentCenterId
-    LEFT JOIN dbo.DIM_FulfillmentCenter hub ON hub.FulfillmentCenterId=h.HubFulfillmentCenterId
-    WHERE fc.FulfillmentCenterTypeId IN (1, 2)          -- SFN (1) and Innovation Center/SIC (2) only
+	LEFT JOIN Hist_InboundManagement.dbo_ReceivingHubToSpokeMapping h ON h.SpokeFulfillmentCenterId=fc.FulfillmentCenterId
+	LEFT JOIN dbo.DIM_FulfillmentCenter hub ON hub.FulfillmentCenterId=h.HubFulfillmentCenterId
+    WHERE fc.FulfillmentCenterTypeId IN (1, 2, 5)      -- include Hubs (5)
       AND fc.IsTestFulfillmentCenter = 0
       AND fc.IsActive=1
 
@@ -86,10 +86,13 @@ fc_info AS (
         fci.InboundDockSpaceInSQFT,
         fci.OutboundDockSpaceInSQFT,
         fci.SheetReference,
-        fci.CloseOrContractEndDate
+		fci.CloseOrContractEndDate,
+		fci.PartnerName
 
     FROM sco.DIM_FCBuildingInformationSnapshot fci
-    WHERE fci.FulfillmentCenterId IS NOT NULL
+    WHERE
+        fci.SheetReference IN ('closed sfn + sic  locations', 'sic + sfn locations')
+        OR fci.SheetReference LIKE '%hub%'
 ),
 
 /* =======================================
@@ -131,8 +134,8 @@ joined AS (
         afc.FulfillmentCenterTypeDesc,
         afc.IsActive,
         afc.FMS_LiveDate,
-        afc.Address,
-        afc.Hub,
+		afc.Address,
+		afc.Hub,
 
         -- Scorecard (may be NULL if missing this week)
         sc.weekStartdate             AS SC_WeekStart,
@@ -179,7 +182,8 @@ joined AS (
         fi.InboundDockSpaceInSQFT,
         fi.OutboundDockSpaceInSQFT,
         fi.SheetReference,
-        fi.CloseOrContractEndDate
+		fi.CloseOrContractEndDate,
+		PartnerName
     FROM universe u
     LEFT JOIN active_fc     afc ON afc.FcSiteCodeKey          = u.SiteCodeKey
     LEFT JOIN scorecard     sc  ON sc.SiteCodeKey              = u.SiteCodeKey
@@ -251,6 +255,7 @@ flagged AS (
    9) Full merged view – for verification/exports
    ======================================= */
 SELECT
+DISTINCT
     SiteCodeKey,
     CASE WHEN flagged.IsActive IS NULL THEN 'Not in FMS'
        ELSE 'Existing' END AS SiteActiveStatus,
@@ -264,8 +269,8 @@ SELECT
     FulfillmentCenterTypeDesc,
     IsActive,
     FMS_LiveDate,
-    Address,
-    Hub,
+	Address,
+	Hub,
 
     -- Scorecard
     SC_status,
@@ -289,7 +294,7 @@ SELECT
 
     -- Building meta
     YearBuilt,
-    Total_Sq_ft,
+    Total_Sq_ft ,
     SB_Sq_ft,
     HeatingType,
     HeatingFuel,
@@ -299,7 +304,7 @@ SELECT
     FireAlarms,
     PestControlTypes,
     FDARegistrationNumber,
-    ReceivingDockDoors,
+    ReceivingDockDoors ,
     OutboundDockDoors,
     SecureLotForTrailers,
     ClearanceHeight,
@@ -310,13 +315,12 @@ SELECT
     InboundDockSpaceInSQFT,
     OutboundDockSpaceInSQFT,
     SheetReference,
-    CloseOrContractEndDate
+	CloseOrContractEndDate,
+	PartnerName
 FROM flagged
 
-WHERE (flagged.SheetReference IS NULL
-   OR flagged.SheetReference NOT IN ('closed sfn + sic  locations'))
-  AND (flagged.FulfillmentCenterTypeId IN (1, 2) OR flagged.FulfillmentCenterTypeId IS NULL)
-  AND COALESCE(flagged.FulfillmentCenterTypeDesc, '') NOT IN ('Hub', 'Long Term Storage')
+WHERE flagged.SheetReference IS NULL
+   OR flagged.SheetReference NOT IN ('closed sfn + sic  locations')
 
 ORDER BY
     SiteCodeKey;
