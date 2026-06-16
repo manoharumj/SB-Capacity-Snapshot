@@ -248,11 +248,10 @@ def load_excel_fallback() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.
             logger.info("load_excel_fallback: purging %d hollow rows (capacity-only, no occupancy)", n_hollow)
             df_historical = df_historical[~hollow].copy()
 
-    # Optional sheets — only exist after first successful live load
-    try:
-        df_user = read_sheet_cached(EXCEL_FILE, "user_breakdown")
-    except Exception:
-        df_user = pd.DataFrame()
+    # user_breakdown now lives in a pickle sidecar (data/cache/user_breakdown.pkl);
+    # read_big_sheet falls back to the legacy xlsx sheet if the sidecar is absent.
+    df_user = read_big_sheet("user_breakdown")
+    # merchant_dim stays a (small) xlsx sheet.
     try:
         df_merch = read_sheet_cached(EXCEL_FILE, "merchant_dim")
     except Exception:
@@ -266,6 +265,94 @@ def normalise_columns(df_universe: pd.DataFrame, df_historical: pd.DataFrame):
     df_historical = df_historical.rename(columns={"Occupied_cube_capacity": "Product_cube_stored"})
 
     return df_universe, df_historical
+
+
+# ── Large-sheet pickle sidecars ──────────────────────────────────────────────
+# The two giant sheets (user_breakdown ~681K rows / 7.5M cells, and
+# unit_forecast_merchant ~989K rows / 8.9M cells) used to live inside
+# fallback.xlsx. Because every upsert opens the workbook with openpyxl
+# mode="a" — which deserializes EVERY sheet into Cell objects just to replace
+# one — keeping the giants in the workbook made each small-sheet upsert a
+# 5-7 GB transient memory spike. Under memory pressure (or a Modern-Standby
+# working-set trim mid-write) the OS killed the process with no Python
+# traceback. These two sheets now live in their own pickle sidecars at
+# data/cache/<name>.pkl so fallback.xlsx stays small and every upsert is cheap.
+# See backend/migrate_giants_to_parquet.py for the one-time migration.
+SIDECAR_DIR = Path(__file__).resolve().parent.parent / "data" / "cache"
+_SIDECAR_SHEETS = {"user_breakdown", "unit_forecast_merchant"}
+
+
+def _sidecar_path(name: str) -> Path:
+    return SIDECAR_DIR / f"{name}.pkl"
+
+
+def read_big_sheet(name: str) -> pd.DataFrame:
+    """Read a large sheet from its pickle sidecar (data/cache/<name>.pkl).
+
+    Falls back to the legacy xlsx sheet if the sidecar is absent (pre-migration
+    / first run on a fresh checkout). Returns an empty DataFrame on any failure.
+    """
+    p = _sidecar_path(name)
+    if p.exists():
+        try:
+            return pd.read_pickle(p)
+        except Exception as e:
+            logger.warning("sidecar read failed for %s (%s) — falling back to xlsx", name, e)
+    try:
+        return read_sheet_cached(EXCEL_FILE, name)
+    except Exception:
+        return pd.DataFrame()
+
+
+def write_big_sheet_merge(name: str, df_live: pd.DataFrame, key_cols: list,
+                          sort_cols: list | None = None, date_col: str | None = None) -> None:
+    """Key-merge df_live into the pickle sidecar for `name` (atomic write).
+
+    Replaces existing rows whose key matches df_live, retains other existing
+    rows, appends new rows. No xlsx whole-workbook rewrite — writes only the
+    one pickle. Mirrors the row-merge semantics the old xlsx upserts used.
+    """
+    import shutil, tempfile
+    if df_live is None or df_live.empty:
+        return
+    try:
+        SIDECAR_DIR.mkdir(parents=True, exist_ok=True)
+        df_live = df_live.copy()
+        df_existing = read_big_sheet(name)  # sidecar-first, xlsx fallback (migration bridge)
+
+        # Normalise the date key to string on both sides so merge keys match
+        if date_col:
+            if date_col in df_live.columns:
+                df_live[date_col] = pd.to_datetime(df_live[date_col], errors="coerce").dt.strftime("%Y-%m-%d")
+            if not df_existing.empty and date_col in df_existing.columns:
+                df_existing = df_existing.copy()
+                df_existing[date_col] = pd.to_datetime(df_existing[date_col], errors="coerce").dt.strftime("%Y-%m-%d")
+
+        kc = [c for c in key_cols if c in df_live.columns] or [key_cols[0]]
+        if not df_existing.empty:
+            for c in kc:
+                if c not in df_existing.columns:
+                    df_existing[c] = None
+            live_keys = df_live[kc].drop_duplicates()
+            df_existing = df_existing.merge(live_keys.assign(_drop=True), on=kc, how="left")
+            df_existing = df_existing[df_existing["_drop"].isna()].drop(columns=["_drop"])
+            df_merged = pd.concat([df_existing, df_live], ignore_index=True)
+        else:
+            df_merged = df_live
+        if sort_cols:
+            sc = [c for c in sort_cols if c in df_merged.columns]
+            if sc:
+                df_merged = df_merged.sort_values(sc).reset_index(drop=True)
+
+        p = _sidecar_path(name)
+        with _excel_write_lock:
+            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".pkl", dir=p.parent)
+            tmp.close()
+            df_merged.to_pickle(tmp.name)
+            shutil.move(tmp.name, p)
+        logger.info("sidecar %s updated: %d rows total", name, len(df_merged))
+    except Exception as e:
+        logger.error("sidecar %s write failed (non-fatal): %s", name, e)
 
 
 def upsert_merchant_dim_to_excel(df_live: pd.DataFrame) -> None:
@@ -361,122 +448,33 @@ def upsert_unit_forecast_to_excel(df_live: pd.DataFrame) -> None:
 
 
 def upsert_unit_forecast_merchant_to_excel(df_live: pd.DataFrame) -> None:
+    """Upsert per-merchant unit_forecast into the pickle sidecar.
+
+    Merge key: (Date, FC_Id, UserID). Formerly a sheet in fallback.xlsx; moved
+    to data/cache/unit_forecast_merchant.pkl so a ~989K-row sheet no longer
+    forces an openpyxl whole-workbook deserialize on every upsert. Name kept
+    for caller compatibility (main.py, build_gastank_v2).
     """
-    Upsert per-merchant unit_forecast data into Excel fallback.
-    Merge key: (Date, FC_Id, UserID) — replaces any existing rows with same key.
-    Sheet: unit_forecast_merchant.
-    """
-    import shutil, tempfile
-
-    if not EXCEL_FILE.exists():
-        logger.warning("Excel fallback not found — skipping unit_forecast_merchant upsert")
-        return
-    if df_live is None or df_live.empty:
-        return
-
-    try:
-        try:
-            df_existing = pd.read_excel(EXCEL_FILE, sheet_name="unit_forecast_merchant")
-        except Exception:
-            df_existing = pd.DataFrame()
-
-        key_cols = [c for c in ["Date", "FC_Id", "UserID"] if c in df_live.columns]
-        if not key_cols:
-            key_cols = ["Date"]
-
-        if not df_existing.empty and "Date" in df_existing.columns:
-            df_existing = df_existing.copy()
-            df_existing["Date"] = pd.to_datetime(df_existing["Date"], errors="coerce").dt.strftime("%Y-%m-%d")
-        if "Date" in df_live.columns:
-            df_live = df_live.copy()
-            df_live["Date"] = pd.to_datetime(df_live["Date"], errors="coerce").dt.strftime("%Y-%m-%d")
-
-        if not df_existing.empty:
-            for c in key_cols:
-                if c not in df_existing.columns:
-                    df_existing[c] = None
-            live_keys = df_live[key_cols].drop_duplicates()
-            df_existing = df_existing.merge(
-                live_keys.assign(_drop=True), on=key_cols, how="left"
-            )
-            df_existing = df_existing[df_existing["_drop"].isna()].drop(columns=["_drop"])
-
-        df_merged = (
-            pd.concat([df_existing, df_live], ignore_index=True)
-            if not df_existing.empty else df_live.copy()
-        )
-        sort_cols = [c for c in ["Date", "FC_Id", "UserID"] if c in df_merged.columns]
-        df_merged = df_merged.sort_values(sort_cols).reset_index(drop=True)
-
-        with _excel_write_lock:
-            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx", dir=EXCEL_FILE.parent)
-            tmp.close()
-            shutil.copy2(EXCEL_FILE, tmp.name)
-            with pd.ExcelWriter(tmp.name, engine="openpyxl", mode="a", if_sheet_exists="replace") as writer:
-                df_merged.to_excel(writer, sheet_name="unit_forecast_merchant", index=False)
-            shutil.move(tmp.name, EXCEL_FILE)
-        logger.info("Excel unit_forecast_merchant sheet updated: %d rows total", len(df_merged))
-
-    except Exception as e:
-        logger.error("unit_forecast_merchant Excel upsert failed (non-fatal): %s", e)
+    write_big_sheet_merge(
+        "unit_forecast_merchant", df_live,
+        key_cols=["Date", "FC_Id", "UserID"],
+        sort_cols=["Date", "FC_Id", "UserID"], date_col="Date",
+    )
 
 
 def upsert_user_breakdown_to_excel(df_live: pd.DataFrame) -> None:
+    """Upsert live user_breakdown into the pickle sidecar.
+
+    Merge key: (weekstart, SiteName, TypeId, UserId). Formerly a sheet in
+    fallback.xlsx; moved to data/cache/user_breakdown.pkl (see
+    upsert_unit_forecast_merchant_to_excel for the why). Name kept for
+    caller compatibility.
     """
-    Upsert live user_breakdown data into Excel fallback (user_breakdown sheet).
-    Merge key: (weekstart, SiteName, TypeId, UserId)
-    """
-    import shutil, tempfile
-
-    if not EXCEL_FILE.exists():
-        logger.warning("Excel fallback not found — skipping user_breakdown upsert")
-        return
-    if df_live is None or df_live.empty:
-        return
-
-    try:
-        try:
-            df_existing = pd.read_excel(EXCEL_FILE, sheet_name="user_breakdown")
-        except Exception:
-            df_existing = pd.DataFrame()
-
-        # Normalise dates — copy first to avoid in-place mutation of caller's DataFrame
-        if not df_existing.empty:
-            df_existing = df_existing.copy()
-            df_existing["weekstart"] = pd.to_datetime(df_existing["weekstart"], errors="coerce").dt.strftime("%Y-%m-%d")
-        if not df_live.empty:
-            df_live = df_live.copy()
-            df_live["weekstart"] = pd.to_datetime(df_live["weekstart"], errors="coerce").dt.strftime("%Y-%m-%d")
-
-        key_cols = ["weekstart", "SiteName", "TypeId", "UserId"]
-
-        if not df_existing.empty:
-            # Ensure key cols exist in existing
-            for c in key_cols:
-                if c not in df_existing.columns:
-                    df_existing[c] = None
-            live_keys  = df_live[key_cols].drop_duplicates()
-            df_existing = df_existing.merge(
-                live_keys.assign(_drop=True), on=key_cols, how="left"
-            )
-            df_existing = df_existing[df_existing["_drop"].isna()].drop(columns=["_drop"])
-
-        df_merged = pd.concat([df_existing, df_live], ignore_index=True) if not df_existing.empty else df_live.copy()
-        df_merged = df_merged.sort_values(["weekstart", "SiteName"]).reset_index(drop=True)
-
-        with _excel_write_lock:
-            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx", dir=EXCEL_FILE.parent)
-            tmp.close()
-            shutil.copy2(EXCEL_FILE, tmp.name)
-
-            with pd.ExcelWriter(tmp.name, engine="openpyxl", mode="a", if_sheet_exists="replace") as writer:
-                df_merged.to_excel(writer, sheet_name="user_breakdown", index=False)
-
-            shutil.move(tmp.name, EXCEL_FILE)
-        logger.info("Excel user_breakdown sheet updated: %d rows", len(df_merged))
-
-    except Exception as e:
-        logger.error("user_breakdown Excel upsert failed (non-fatal): %s", e)
+    write_big_sheet_merge(
+        "user_breakdown", df_live,
+        key_cols=["weekstart", "SiteName", "TypeId", "UserId"],
+        sort_cols=["weekstart", "SiteName"], date_col="weekstart",
+    )
 
 
 def upsert_historical_to_excel(df_live: pd.DataFrame) -> None:
@@ -569,8 +567,19 @@ def upsert_historical_to_excel(df_live: pd.DataFrame) -> None:
 
 def upsert_inbound_wro_to_excel(df_live: pd.DataFrame) -> None:
     """
-    Upsert inbound WRO forecast data into Excel fallback.
-    Merge key: (Date, FulfillmentCenterId, UserId) — replaces existing rows with same key.
+    Write the inbound WRO snapshot to Excel fallback as a FULL SHEET REPLACE.
+
+    inbound_wro.sql returns the CURRENT set of still-open (STATUS=0) WROs, with
+    overdue ones re-snapped to the current week-start. It is a snapshot, not an
+    append-only series: a WRO that arrives/closes/cancels drops out of the
+    result, and an overdue WRO's snapped Date moves forward each week. The old
+    key-merge on (Date, FulfillmentCenterId, UserId) only overwrote colliding
+    keys and RETAINED every prior row whose key was absent from the new result —
+    so closed/re-ETA'd/re-snapped WROs lingered forever and inbound cube
+    monotonically over-accumulated, inflating planning/gas-tank inbound. Full
+    replace drops those phantoms cleanly each refresh.
+
+    The empty-guard prevents a transient 0-row query from wiping a good sheet.
     """
     import shutil, tempfile
 
@@ -578,39 +587,16 @@ def upsert_inbound_wro_to_excel(df_live: pd.DataFrame) -> None:
         logger.warning("Excel fallback not found — skipping inbound_wro upsert")
         return
     if df_live is None or df_live.empty:
+        logger.info("inbound_wro live result empty — keeping existing sheet (no replace)")
         return
 
     try:
-        try:
-            df_existing = pd.read_excel(EXCEL_FILE, sheet_name="inbound_wro")
-        except Exception:
-            df_existing = pd.DataFrame()
-
-        key_cols = [c for c in ["Date", "FulfillmentCenterId", "UserId"] if c in df_live.columns]
-        if not key_cols:
-            key_cols = ["Date"]
-
-        # Normalise dates safely — avoid in-place mutation of caller's DataFrame
-        if not df_existing.empty and "Date" in df_existing.columns:
-            df_existing = df_existing.copy()
-            df_existing["Date"] = pd.to_datetime(df_existing["Date"], errors="coerce").dt.strftime("%Y-%m-%d")
+        df_live = df_live.copy()
         if "Date" in df_live.columns:
-            df_live = df_live.copy()
             df_live["Date"] = pd.to_datetime(df_live["Date"], errors="coerce").dt.strftime("%Y-%m-%d")
-
-        if not df_existing.empty:
-            for c in key_cols:
-                if c not in df_existing.columns:
-                    df_existing[c] = None
-            live_keys = df_live[key_cols].drop_duplicates()
-            df_existing = df_existing.merge(
-                live_keys.assign(_drop=True), on=key_cols, how="left"
-            )
-            df_existing = df_existing[df_existing["_drop"].isna()].drop(columns=["_drop"])
-
-        df_merged = pd.concat([df_existing, df_live], ignore_index=True) if not df_existing.empty else df_live.copy()
-        sort_cols = [c for c in ["Date", "FulfillmentCenterId"] if c in df_merged.columns]
-        df_merged = df_merged.sort_values(sort_cols).reset_index(drop=True)
+        sort_cols = [c for c in ["Date", "FulfillmentCenterId"] if c in df_live.columns]
+        if sort_cols:
+            df_live = df_live.sort_values(sort_cols).reset_index(drop=True)
 
         with _excel_write_lock:
             tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".xlsx", dir=EXCEL_FILE.parent)
@@ -618,10 +604,10 @@ def upsert_inbound_wro_to_excel(df_live: pd.DataFrame) -> None:
             shutil.copy2(EXCEL_FILE, tmp.name)
 
             with pd.ExcelWriter(tmp.name, engine="openpyxl", mode="a", if_sheet_exists="replace") as writer:
-                df_merged.to_excel(writer, sheet_name="inbound_wro", index=False)
+                df_live.to_excel(writer, sheet_name="inbound_wro", index=False)
 
             shutil.move(tmp.name, EXCEL_FILE)
-        logger.info("Excel inbound_wro sheet updated: %d rows total", len(df_merged))
+        logger.info("Excel inbound_wro sheet REPLACED: %d rows (full snapshot)", len(df_live))
 
     except Exception as e:
         logger.error("inbound_wro Excel upsert failed (non-fatal): %s", e)

@@ -48,6 +48,8 @@ No test suite or linter is configured.
 
 **OneDrive is the project root** — files live in `OneDrive - ShipBob Inc/Desktop/Capacity`. Heavy IO during OneDrive sync can briefly lock files (especially `*.xlsx`). If you hit a transient `PermissionError`, pause OneDrive or wait for sync to settle.
 
+**Live load dies silently mid-refresh (OS kill, no traceback)** — historically the BG live load vanished with no "live DB load failed" log line, leaving an abandoned `data/tmp*.xlsx` (== fallback.xlsx size). Root cause: every `upsert_*_to_excel` opens `fallback.xlsx` with openpyxl `mode="a"`, which deserializes the WHOLE workbook into Cell objects to replace one sheet. With the two giant sheets in the workbook that was a 5-7 GB transient spike per upsert → OS-killed under memory pressure (often coinciding with a Modern-Standby working-set trim — `powercfg /change standby-timeout-ac 0` to disable). FIXED (2026-06): `user_breakdown` and `unit_forecast_merchant` now live in pickle **sidecars** at `data/cache/<name>.pkl` (not in `fallback.xlsx`), so the workbook is ~12 MB and every upsert is cheap. If you see this symptom return, check that the sidecars exist and that no giant sheet crept back into `fallback.xlsx` (`migrate_giants_to_parquet.py` re-splits them via openpyxl read_only/write_only streaming).
+
 ## Architecture
 
 **Stack**: FastAPI + pandas (backend) | Vanilla JS + Chart.js (frontend) | Azure Synapse SQL + Excel (data)
@@ -59,7 +61,9 @@ No test suite or linter is configured.
 4. `backend/main.py` FastAPI routes serve JSON to frontend
 5. `frontend/js/api.js` fetches `/api/all` on load → hydrates JS state → `charts.js` renders
 
-**Caching strategy** (important): Most endpoints use an Excel-first cache pattern. On startup (and on DB failure), the app reads from `data/fallback.xlsx`. Background jobs upsert fresh DB results back into that file. Per-sheet staleness TTLs: unit_forecast >12h, inbound_wro >4h, merchant_dim >4h, user_breakdown >2h. Staleness is tracked per-sheet in `_sheet_last_refreshed` (not by file mtime, which is shared across all sheets). All Excel writes are atomic (tempfile → rename) and protected by per-sheet threading locks.
+**Caching strategy** (important): Most endpoints use an Excel-first cache pattern. On startup (and on DB failure), the app reads from `data/fallback.xlsx`. Background jobs upsert fresh DB results back into that file. Per-sheet staleness TTLs: unit_forecast >12h, inbound_wro >4h, merchant_dim >4h, user_breakdown >2h. Staleness is tracked per-sheet in `_sheet_last_refreshed` (not by file mtime, which is shared across all sheets). All Excel writes are atomic (tempfile → rename) and protected by a single global `_excel_write_lock` (not per-sheet, despite the historical claim).
+
+**Large-sheet pickle sidecars** (important): the two giant sheets — `user_breakdown` (~681K rows) and `unit_forecast_merchant` (~989K rows) — do NOT live in `fallback.xlsx`. They are pickle sidecars at `data/cache/<name>.pkl`, read via `db.read_big_sheet(name)` (sidecar-first, falls back to the legacy xlsx sheet if absent) and written via `db.write_big_sheet_merge(...)` (key-merge into the pickle, no xlsx rewrite). `upsert_user_breakdown_to_excel` / `upsert_unit_forecast_merchant_to_excel` keep their names but now delegate to the sidecar writer. This keeps `fallback.xlsx` ~12 MB so openpyxl `mode="a"` upserts of the small sheets don't OOM (see Common Pitfalls). `inbound_wro` is a FULL-REPLACE (not key-merge) — it's an open-orders snapshot; the old merge retained closed/re-snapped WROs forever and inflated inbound cube.
 
 **`data_source` states**: The payload and `/api/health` carry a `data_source` field that drives the frontend status badge and auto-reload poller:
 - `"live"` — full DB load succeeded (universe + historical both from Synapse)
@@ -117,7 +121,8 @@ When `data_source == "excel"` and no live load is in flight, `get_payload()` kic
 | `frontend/js/admin_notes.js` | Admin notes UI: modal to create/edit/delete site/region/network annotations; calls `GET|POST|PUT|DELETE /api/admin/notes` |
 | `frontend/js/site_plan_admin.js` | Site Plan editor UI (Tools → Edit Site Plan): loads `Site Plan.xlsx` rows via `GET /api/admin/site-plan`, inline-edits fields (open/close dates, sq ft, status, region, notes), persists via `POST /api/admin/site-plan/update` which also rebuilds `site_forecast.json` |
 | `frontend/index.html` | Single-page app shell |
-| `data/fallback.xlsx` | Excel fallback cache (sheets: universe, historical, unit_forecast, merchant_dim, user_breakdown, inbound_wro) — `data/` is gitignored; these files are local-only |
+| `data/fallback.xlsx` | Excel fallback cache (~12 MB; sheets: universe, historical, merchant_dim, unit_forecast, inbound_wro, merchant_pipeline, hist_inbound, hist_outbound) — `data/` is gitignored; local-only |
+| `data/cache/user_breakdown.pkl` · `data/cache/unit_forecast_merchant.pkl` | Pickle sidecars for the two giant sheets, split out of `fallback.xlsx` (see Caching strategy). Read via `db.read_big_sheet()`. Gitignored |
 | `data/accuracy.xlsx` | Forecast accuracy output — per-site MAE/RMSE/bias written by `forecast_accuracy.py` |
 | `data/historical_raw.xlsx` | Dump of the raw historical sheet for offline inspection |
 | `data/Site Plan.xlsx` | Authoritative site directory (280 rows, 17 cols): open/close dates, sq ft timeline, airport codes; red-font rows auto-classified as Closed via openpyxl; status derived as Closed / To be Closed / New Launch / Existing; source for `/api/site-directory` and `/api/site-forecast` |

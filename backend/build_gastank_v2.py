@@ -417,11 +417,14 @@ def load_unit_forecast_merchant() -> dict[tuple, dict[pd.Period, float]]:
     Falls back to an empty dict if the sheet is missing or empty — the
     projection loop then uses pure organic + seasonality (the prior behavior).
     """
-    from backend.db import EXCEL_FILE
+    # unit_forecast_merchant now lives in a pickle sidecar
+    # (data/cache/unit_forecast_merchant.pkl); read_big_sheet falls back to the
+    # legacy xlsx sheet if the sidecar is absent.
     try:
-        df = pd.read_excel(EXCEL_FILE, sheet_name="unit_forecast_merchant")
+        from backend.db import read_big_sheet
+        df = read_big_sheet("unit_forecast_merchant")
     except Exception as e:
-        logger.warning("unit_forecast_merchant sheet missing/unreadable (%s) "
+        logger.warning("unit_forecast_merchant unreadable (%s) "
                        "— outbound will use organic only", e)
         return {}
     if df.empty:

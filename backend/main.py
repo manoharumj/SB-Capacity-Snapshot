@@ -1522,11 +1522,13 @@ def _load_ufm_dataframe():
     except Exception as e:
         logger.warning("unit-forecast-merchant pickle read failed (will reparse xlsx): %s", e)
 
-    # Tier 3: parse xlsx (slow), then write pickle for next time.
+    # Tier 3: read the pickle sidecar (data/cache/unit_forecast_merchant.pkl);
+    # read_big_sheet falls back to the legacy xlsx sheet if the sidecar is absent.
     try:
-        df = read_sheet_cached(EXCEL_FILE, "unit_forecast_merchant")
+        from backend.db import read_big_sheet
+        df = read_big_sheet("unit_forecast_merchant")
     except Exception as e:
-        logger.warning("unit-forecast-merchant Excel read failed: %s", e)
+        logger.warning("unit-forecast-merchant read failed: %s", e)
         return None
     if df is None or df.empty:
         return None
