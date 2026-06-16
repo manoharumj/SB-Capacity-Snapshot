@@ -556,13 +556,21 @@ def load_excel_state() -> dict[str, pd.DataFrame]:
         )
     logger.info("Loading current state from %s", EXCEL_FILE)
     sheets = {}
-    for name in ["universe", "user_breakdown", "merchant_dim",
-                 "merchant_pipeline", "inbound_wro"]:
+    # Small sheets still live in fallback.xlsx
+    for name in ["universe", "merchant_dim", "merchant_pipeline", "inbound_wro"]:
         try:
             sheets[name] = pd.read_excel(EXCEL_FILE, sheet_name=name, engine="openpyxl")
         except Exception as e:
             logger.warning("  could not read sheet %s: %s", name, e)
             sheets[name] = pd.DataFrame()
+    # user_breakdown moved to a pickle sidecar (data/cache/user_breakdown.pkl);
+    # read_big_sheet falls back to the legacy xlsx sheet if the sidecar is absent.
+    try:
+        from backend.db import read_big_sheet
+        sheets["user_breakdown"] = read_big_sheet("user_breakdown")
+    except Exception as e:
+        logger.warning("  could not read user_breakdown sidecar: %s", e)
+        sheets["user_breakdown"] = pd.DataFrame()
 
     if "FulfillmentCenterTypeDesc" in sheets["universe"].columns:
         sheets["universe"] = sheets["universe"][~sheets["universe"][
