@@ -186,7 +186,13 @@ envelope = {"snapshot_at": snapshot_at, "rows": rows}
 
 print(f"Writing {OUT_JSON.name} ({len(rows):,} rows)...", flush=True)
 OUT_JSON.write_text(json.dumps(envelope, separators=(",", ":")), encoding="utf-8")
-pd.DataFrame(rows).to_csv(OUT_CSV, index=False)
+try:
+    pd.DataFrame(rows).to_csv(OUT_CSV, index=False)
+except PermissionError:
+    alt = OUT_CSV.with_name(OUT_CSV.stem + "_" + pd.Timestamp.now().strftime("%H%M%S") + ".csv")
+    print(f"  ⚠ {OUT_CSV.name} locked (open in Excel/OneDrive) — CSV → {alt.name}", flush=True)
+    try: pd.DataFrame(rows).to_csv(alt, index=False)
+    except Exception as e: print(f"  CSV inspection copy skipped: {e}", flush=True)
 
 # ── Sanity print ──
 df = pd.DataFrame(rows)

@@ -30,6 +30,11 @@ import pandas as pd
 DATA = Path(r"C:\Users\ManoharU\OneDrive - ShipBob Inc\Desktop\Capacity\data")
 _TODAY = pd.Timestamp.today().date().isoformat()
 SRC  = DATA / f"gastank_v2_{_TODAY}_amos_normalized.xlsx"
+if not SRC.exists():
+    # The manual AMOS linear-override step (normalize_amos_pe.py) is retired for
+    # builds where its hard-coded Oct anchor (10,193 PE) has drifted; read the
+    # PE-added overlay directly and let the generic cap below handle AMOS too.
+    SRC = DATA / f"gastank_v2_{_TODAY}_amos_all_sites_pe.xlsx"
 DST  = DATA / f"gastank_v2_{_TODAY}_fully_normalized.xlsx"
 AUDIT = DATA / f"over_projected_audit_{_TODAY}.xlsx"
 
@@ -41,10 +46,12 @@ MAX_MOM_GROWTH  = 0.12   # 12% MoM = ~2.5× over 8 months — the upper edge of 
 MONTHS = ["Now","Jul 2026","Aug 2026","Sep 2026","Oct 2026","Nov 2026",
           "Dec 2026","Jan 2027","Feb 2027"]
 
-# Already hand-normalized in normalize_amos_pe.py — skip to preserve that work.
-# The auto-detection sees AMOS's Sep→Oct +252% (our intentional step-up) as a
-# spike and would re-flatten the forward ramp to 0 slope. Manual override stands.
-EXCLUDE_UIDS = {370145}  # AMOS SWEETS INC.
+# Manual AMOS linear override (normalize_amos_pe.py) retired for the 2026-06-17+
+# builds — its hard-coded Oct anchor (10,193 PE) drifted to 17,366 in the fresh
+# pull, and the inflation is now end-to-end (ONT-11 → 46,869 by Feb, 18× Now),
+# not just a November spike. AMOS now gets the same generic 12% MoM cap as every
+# other over-projected merchant, anchored at its real Now value (no stale const).
+EXCLUDE_UIDS = set()  # was {370145} AMOS SWEETS INC.
 PE_FACTOR = {"Bin":1/36,"Pallette":1.0,"Shelf":1/10.5,"HalfPallet":0.5,
              "DoublePallet":2.0,"RingBin":1/36,"ShoeShelf":1/10.5,
              "TallPallet":2.0,"BulkPallet":4.0,"DrawerBinS":1/36,"DrawerBinL":1/36}

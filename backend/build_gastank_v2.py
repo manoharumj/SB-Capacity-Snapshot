@@ -114,6 +114,17 @@ OUTLIER_INBOUND_OUTBOUND_RATIO = 1.2
 # see real history; the per-month cap should reflect demand, not stockpile.
 MONTHLY_IN_OUT_RATIO = 2.0
 
+# Outbound-forecast sanity clamp (2026-06). The Analytics-DB unit_forecast_merchant
+# is a DEMAND/sales forecast and runs systematically hot vs fulfilled reality — a
+# fresh pull projected YYZ-1 outbound at ~390K units/mo against a ~204K/mo actual
+# run-rate (merchant_fc_week), i.e. ~2x. The gastank trusted it at face value and
+# over-drained merchants to zero, making the whole network read as DECLINING. Cap
+# the forecast at this multiple of the merchant's own trailing-actual outbound so
+# genuine seasonal peaks still pass but a 2x phantom drain doesn't. Set <=0 to
+# disable (trust the forecast verbatim). trailing-actual = mean of last 3 complete
+# months of hist_outbound (excludes the partial current month).
+OUTBOUND_FORECAST_MAX_MULT = 1.5
+
 # Upper bound for per-month seasonality multipliers (HIGH clip only).
 # Caps prior-year-same-month idx at SEASONALITY_IDX_MAX × avg, so a single
 # outlier peak month (e.g. AMOS @ ABE-5 Nov 2025 = 3.21× avg outbound)
@@ -1210,6 +1221,17 @@ def build_projections(
         in_series  = in_pivot.loc[(uid, fc)]  if (uid, fc) in in_pivot.index  else None
         out_series = out_pivot.loc[(uid, fc)] if (uid, fc) in out_pivot.index else None
 
+        # Trailing-actual outbound run-rate (mean of last 3 complete months,
+        # excluding the partial current month). Used to clamp the Analytics
+        # demand forecast so it can't over-drain — see OUTBOUND_FORECAST_MAX_MULT.
+        trailing_out_actual = 0.0
+        if out_series is not None and len(out_series) > 0:
+            _os_c = out_series[out_series.index < today_period].sort_index()
+            if len(_os_c) > 0:
+                trailing_out_actual = float(_os_c.tail(3).mean())
+                if not np.isfinite(trailing_out_actual):
+                    trailing_out_actual = 0.0
+
         # Per-bucket organic baseline
         if bucket == "deadwood":
             organic_in  = {fm: 0.0 for fm in future_months}
@@ -1443,8 +1465,17 @@ def build_projections(
             if uid_int is not None and fc_int is not None:
                 forecasted = unit_forecast_lookup.get((uid_int, fc_int, fm))
             if forecasted is not None and forecasted > 0:
-                out_units[fm]  = float(forecasted)
-                out_source[fm] = "forecast"
+                val = float(forecasted)
+                # Clamp the demand forecast to a sane multiple of the merchant's
+                # own trailing-actual outbound — the forecast runs ~2x hot vs
+                # fulfilled reality and was over-draining merchants to zero.
+                if (OUTBOUND_FORECAST_MAX_MULT > 0 and trailing_out_actual > 0
+                        and val > OUTBOUND_FORECAST_MAX_MULT * trailing_out_actual):
+                    out_units[fm]  = OUTBOUND_FORECAST_MAX_MULT * trailing_out_actual
+                    out_source[fm] = "fcap"   # forecast capped to trailing-actual
+                else:
+                    out_units[fm]  = val
+                    out_source[fm] = "forecast"
             else:
                 out_units[fm]  = organic_out[fm]
                 out_source[fm] = "organic"
@@ -1515,10 +1546,19 @@ def build_projections(
         # Fix: only seed the canonical type ("Pallette" — standard pallet),
         # zero everything else. SPM/SKUs are consumed elsewhere for the
         # outbound forecast; this block only sizes the location footprint.
-        if bucket == "pipeline_only":
-            exp_pallet_locs = float(row.get("Exp_Pallet_Locs") or 0.0)
-            if "Pallette" in type_names and exp_pallet_locs > 0:
-                cur_locs["Pallette"] = max(cur_locs["Pallette"], exp_pallet_locs)
+        # Pipeline-only (2026-06 fix): do NOT seed cur_locs with Exp_Pallet_Locs.
+        # That seed is REDUNDANT with the EstimatedCube arrival (both are the
+        # same expected footprint — Exp_Pallet_Locs ≈ PEs and EstimatedCube =
+        # PEs × 60). Seeding cur_locs put the footprint into the "Now" column
+        # AND the arrival lump-sum added it again at the arrival month, so the
+        # row roughly DOUBLED at arrival (e.g. Truvani @ MDW-14: Now 5,276 →
+        # Jul 11,276 = 5,276 seed + 6,000 arrival). Leaving cur_locs at 0 makes
+        # "Now" correctly 0 (pipeline_only = not yet stored) and lets the
+        # EstimatedCube arrival build the footprint ONCE, at expected_arrival,
+        # routed to Pallette by the loc-seeding fallback below. Merchants whose
+        # arrival is beyond the 8-month horizon correctly show 0 in-window.
+        # (No type template needed — snapshot_total_cube==0 → Pallette fallback.)
+        pass
 
         # Bin:shelf ratio for new SKUs (default to bin if no shelves yet)
         bin_keys   = [t for t in type_names if "bin" in t.lower()]
