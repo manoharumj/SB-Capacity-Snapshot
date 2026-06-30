@@ -215,6 +215,16 @@ def _load_or_query(name: str, sql_filename: str, post_load=None) -> pd.DataFrame
     df = run_query(load_sql(sql_filename))
     if post_load:
         df = post_load(df)
+    # Empty-result guard: a 0-row pull (e.g. hist_outbound's inventory-snapshot
+    # cohort coming back empty) must NEVER be cached — caching it collapses every
+    # merchant to 'deadwood' and silently ruins the build. Fail loud and leave any
+    # existing good pickle intact so a retry (once the source recovers) is clean.
+    if df is None or len(df) == 0:
+        raise ValueError(
+            f"{sql_filename} returned 0 rows — refusing to cache an empty result. "
+            f"Existing cache at {path} left untouched. Investigate the source "
+            f"(for hist_outbound, the daily inventory snapshot may be unloaded) and retry."
+        )
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     df.to_pickle(path)
     logger.info("  fetched %s: %d rows (cached → %s)", name, len(df), path)
@@ -300,6 +310,13 @@ def _load_or_query_incremental(
     else:
         combined = fresh
 
+    # Empty-result guard (same rationale as _load_or_query): never cache/return an
+    # empty time series — fail loud, preserve any existing good pickle.
+    if combined is None or len(combined) == 0:
+        raise ValueError(
+            f"{sql_filename} produced 0 rows (no existing pickle and an empty fresh "
+            f"pull) — refusing to cache empty. Existing cache at {path} left untouched."
+        )
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     combined.to_pickle(path)
     logger.info("  cached %s: %d rows → %s", name, len(combined), path)

@@ -1,6 +1,16 @@
 -- hist_outbound_units.sql
 -- Last 12 months of shipped units, grouped by (UserId × FC × MonthStart).
--- Active-merchant cohort = anyone with non-zero stored inventory yesterday.
+-- Active-merchant cohort = anyone with non-zero stored inventory on the MOST
+-- RECENT available daily snapshot (searched over the last 10 days).
+--
+-- WHY "most recent available" not "yesterday": the cohort used to gate on
+-- SnapshotDate = yesterday exactly. When that one day's Fact_InventoryDailySnapshot
+-- partition isn't populated yet (load lag / weekend), the cohort came back EMPTY
+-- and the whole query returned 0 rows — which silently collapsed every merchant
+-- to 'deadwood' in build_gastank_v2 (or forced a different-cohort reconstruction
+-- fallback that inflates the forward projection). Anchoring on MAX(SnapshotDate)
+-- over a 10-day lookback keeps the identical "current inventory holders" semantics
+-- but is immune to a missing single day. (2026-06-30 hardening.)
 --
 -- Skips cancelled shipments and returns (ReturnTypeId IS NULL OR = 0) so the
 -- counts are clean outbound volume only. Output feeds build_gastank_v2.py
@@ -8,6 +18,16 @@
 -- for per-merchant seasonality indices.
 
 SET NOCOUNT ON;
+
+-- Newest inventory-snapshot day actually present in the last 10 days (immune to
+-- a missing 'yesterday' partition). Empty only if the snapshot fact has had no
+-- load for 10+ days — a real outage the build SHOULD fail loudly on.
+DECLARE @snap DATE = (
+    SELECT MAX(SnapshotDate)
+    FROM dbo.Fact_InventoryDailySnapshot
+    WHERE SnapshotDate >= CAST(DATEADD(DAY,-10,GETDATE()) AS DATE)
+      AND SnapshotDate <= CAST(GETDATE() AS DATE)
+);
 
 IF OBJECT_ID('tempdb..#active_user_fc') IS NOT NULL DROP TABLE #active_user_fc;
 CREATE TABLE #active_user_fc
@@ -17,7 +37,7 @@ SELECT DISTINCT
     fis.FulfillmentCenterId
 FROM dbo.Fact_InventoryDailySnapshot fis
 JOIN dbo.FACT_Item fi ON fi.InventoryId = fis.InventoryId
-WHERE fis.SnapshotDate = CAST(DATEADD(DAY,-1,GETDATE()) AS DATE)
+WHERE fis.SnapshotDate = @snap
   AND fis.Quantity > 0
   AND fi.UserId IS NOT NULL
   AND fi.UserId <> 323936;
