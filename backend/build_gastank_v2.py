@@ -38,9 +38,25 @@ from __future__ import annotations
 import logging
 import re
 import sys
+import os
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+# Horizon anchor (calendar-roll workaround). Setting GASTANK_TODAY=YYYY-MM-DD
+# pins the forecast horizon by overriding datetime.today() ONLY — datetime.now()
+# stays real, so cache-freshness and incremental-prune logic are untouched. This
+# lets the whole pipeline hold a fixed forward window (e.g. Jul 2026->Feb 2027)
+# across month boundaries so the chain scripts + downstream comparisons stay
+# aligned. Unset = normal rolling behaviour (horizon = next 8 months from today).
+if os.environ.get("GASTANK_TODAY"):
+    _GT = os.environ["GASTANK_TODAY"]
+    class _AnchoredDate(datetime):
+        @classmethod
+        def today(cls):
+            _y, _m, _d = map(int, _GT.split("-"))
+            return cls(_y, _m, _d, 12, 0, 0)
+    datetime = _AnchoredDate
 
 import numpy as np
 import pandas as pd
