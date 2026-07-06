@@ -5087,6 +5087,38 @@ async function buildPipelinePanel() {
   const fmtCube = n => n >= 1e6 ? (n/1e6).toFixed(1)+'M' : n >= 1000 ? (n/1000).toFixed(1)+'K' : Math.round(n)+'';
   const stageColor = s => ({"Done":"#5a5953","Closed Won":"#22c55e","Implementation":"#3b82f6","Implementing":"#3b82f6","Implementation Pushback":"#f59e0b","Capacity Team Approver":"#8b5cf6","Regional Directors":"#6366f1","Verbal Commitment":"#0891b2","Negotiation":"#d97706","Proposal":"#9ca3af","Needs Analysis":"#6b7280"})[s] || "#5a5953";
 
+  // Source of truth for "where can this merchant send inventory":
+  //  FC Assigned (SQL Part A) = real site access → truth; SF* (Part C/D) = Salesforce
+  //  fallback; Region Candidate/Only (Part B) = no access, region guess.
+  const truthOf = d => {
+    const a = String(d.assignment_type || '');
+    if (a === 'FC Assigned')   return { key:'access',     label:'Site Access', color:'#22c55e' };
+    if (a.indexOf('SF') === 0) return { key:'salesforce', label:'Salesforce',  color:'#0891b2' };
+    return { key:'region', label:'Region/JIRA', color:'#f59e0b' };
+  };
+
+  // Site codes a merchant is actually authorized for (from their Part A 'FC Assigned' rows).
+  const siteCodeOf = s => { const m = String(s || '').match(/[A-Z]{2,4}-\d+/); return m ? m[0] : null; };
+  const accessCodesByUser = {};
+  data.forEach(d => {
+    if (d.assignment_type === 'FC Assigned') {
+      const code = siteCodeOf(d.SiteName);
+      if (code) (accessCodesByUser[String(d.UserId)] = accessCodesByUser[String(d.UserId)] || new Set()).add(code);
+    }
+  });
+  // Mismatch = access merchant whose Salesforce-assigned FC(s) are NOT among their access sites.
+  // Returns {sf, access} or null. Conservative: only flags when sf_assigned_fc resolves to a
+  // site code and none overlap the merchant's authorized set. (sf_assigned_fc is added by the
+  // merchant_pipeline.sql Part A change; before the cache refreshes it's undefined → no flags.)
+  const mismatchOf = d => {
+    if (d.assignment_type !== 'FC Assigned' || !d.sf_assigned_fc) return null;
+    const access = accessCodesByUser[String(d.UserId)];
+    if (!access || !access.size) return null;
+    const sfCodes = String(d.sf_assigned_fc).match(/[A-Z]{2,4}-\d+/g) || [];
+    if (!sfCodes.length) return null;
+    return sfCodes.some(c => access.has(c)) ? null : { sf: sfCodes.join(', '), access: [...access].join(', ') };
+  };
+
   let filtered = data.slice();
   if (regionFilter) filtered = filtered.filter(d => d.Region === regionFilter);
   if (searchQuery) filtered = filtered.filter(d =>
@@ -5186,6 +5218,26 @@ async function buildPipelinePanel() {
 
   let html = "";
 
+  // ── Source-of-truth reconciliation strip (site access vs Salesforce fallback) ──
+  {
+    const allM = pipeline.concat(accessOnly);
+    const cnt = { access:0, salesforce:0, region:0 };
+    allM.forEach(d => { const k = truthOf(d).key; cnt[k] = (cnt[k]||0) + 1; });
+    const mmUsers = new Set(); allM.forEach(d => { if (mismatchOf(d)) mmUsers.add(String(d.UserId)); });
+    const tot = allM.length || 1;
+    const pc = n => Math.round(n*100/tot);
+    html += `<div style="margin-bottom:14px;padding:10px 12px;background:#1e1e1c;border:1px solid #2a2a27;border-radius:5px;">
+      <div style="${mono}font-size:10px;color:#8a8880;text-transform:uppercase;margin-bottom:6px;">Inventory-destination source of truth · ${allM.length} merchants</div>
+      <div style="display:flex;gap:18px;flex-wrap:wrap;${mono}font-size:11px;">
+        <span><span style="color:#22c55e;font-weight:700;">${cnt.access}</span> <span style="color:#8a8880;">Site Access (truth) · ${pc(cnt.access)}%</span></span>
+        <span><span style="color:#0891b2;font-weight:700;">${cnt.salesforce}</span> <span style="color:#8a8880;">Salesforce (fallback) · ${pc(cnt.salesforce)}%</span></span>
+        <span><span style="color:#f59e0b;font-weight:700;">${cnt.region}</span> <span style="color:#8a8880;">Region/JIRA, no access · ${pc(cnt.region)}%</span></span>
+        ${mmUsers.size ? `<span><span style="color:#ef4444;font-weight:700;">${mmUsers.size}</span> <span style="color:#8a8880;">⚠ SF-FC conflicts</span></span>` : ''}
+      </div>
+      <div style="${mono}font-size:9px;color:#5a5953;margin-top:6px;">Site access = where the merchant is actually authorized to send inventory. No access → Salesforce-assigned FC is the fallback.</div>
+    </div>`;
+  }
+
   // ── DEFAULT VIEW: FC summary table, split by Active vs Stale ────────
   if (!selectedFc) {
     // Helper to build a summary table from a list of merchants
@@ -5251,6 +5303,41 @@ async function buildPipelinePanel() {
       html += buildSummaryTable(stalePipeline, 'STALE — ACCESS >120 DAYS, NO INVENTORY (cleanup or followup)', '#f59e0b', true);
     }
 
+    // ── ⚠ Access Reconciliation: SF-assigned FC conflicts with actual site access ──
+    {
+      const seen = new Set(); const mmRows = [];
+      data.forEach(d => {
+        const x = mismatchOf(d);
+        if (!x) return;
+        const uid = String(d.UserId);
+        if (seen.has(uid)) return;
+        seen.add(uid);
+        mmRows.push({ co: d.CompanyName || ('User ' + d.UserId), uid, region: d.Region || '—', sf: x.sf, access: x.access });
+      });
+      if (mmRows.length) {
+        mmRows.sort((a, b) => (a.co || '').localeCompare(b.co || ''));
+        html += `<div style="margin-top:12px;border-top:1px solid #2a2a27;padding-top:8px;">
+          <div onclick="const b=this.nextElementSibling;b.style.display=b.style.display==='none'?'block':'none';"
+            style="cursor:pointer;${mono}font-size:11px;font-weight:700;color:#ef4444;">▶ ⚠ Access Reconciliation · ${mmRows.length} merchants — Salesforce-assigned FC not in their site access</div>
+          <div style="display:none;margin-top:6px;overflow-x:auto;">
+          <table style="width:100%;border-collapse:collapse;"><thead><tr style="background:#1e1e1c;">
+            <th style="padding:6px 10px;font-size:9px;color:#5a5953;${mono}text-align:left;">MERCHANT</th>
+            <th style="padding:6px 10px;font-size:9px;color:#5a5953;${mono}text-align:left;">REGION</th>
+            <th style="padding:6px 10px;font-size:9px;color:#5a5953;${mono}text-align:left;">SF-ASSIGNED FC</th>
+            <th style="padding:6px 10px;font-size:9px;color:#5a5953;${mono}text-align:left;">ACTUAL SITE ACCESS</th>
+          </tr></thead><tbody>`;
+        mmRows.forEach((r, i) => {
+          html += `<tr style="border-bottom:1px solid #1e1e1c;${i % 2 ? 'background:#1e1e1c;' : ''}">
+            <td style="padding:6px 10px;font-size:11px;color:#e8e6e1;">${r.co} <span style="color:#5a5953;${mono}font-size:9px;">#${r.uid}</span></td>
+            <td style="padding:6px 10px;font-size:10px;color:#8a8880;${mono}">${r.region}</td>
+            <td style="padding:6px 10px;font-size:10px;color:#0891b2;${mono}">${r.sf}</td>
+            <td style="padding:6px 10px;font-size:10px;color:#22c55e;${mono}">${r.access}</td>
+          </tr>`;
+        });
+        html += `</tbody></table></div></div>`;
+      }
+    }
+
     // Access-only collapsed
     if (accessOnly.length > 0) {
       // Group by UserId so a merchant with access at multiple FCs shows as one row
@@ -5305,6 +5392,7 @@ async function buildPipelinePanel() {
         <div style="overflow-x:auto;border:1px solid #2a2a27;border-radius:5px;max-height:400px;overflow-y:auto;">
         <table style="width:100%;border-collapse:collapse;"><thead><tr style="background:#1e1e1c;">
           <th style="padding:4px 8px;font-size:9px;color:#5a5953;${mono}text-align:left;">MERCHANT</th>
+          <th style="padding:4px 8px;font-size:9px;color:#5a5953;${mono}text-align:left;">SOURCE</th>
           <th style="padding:4px 8px;font-size:9px;color:#5a5953;${mono}text-align:left;">STAGE</th>
           <th style="padding:4px 8px;font-size:9px;color:#5a5953;${mono}text-align:right;">PEs</th>
           <th style="padding:4px 8px;font-size:9px;color:#5a5953;${mono}text-align:right;">SPM</th>
@@ -5313,11 +5401,14 @@ async function buildPipelinePanel() {
       h += `<th style="padding:4px 8px;font-size:9px;color:#5a5953;${mono}text-align:left;">FLAGS</th></tr></thead><tbody>`;
       rows.sort((a,b)=>(b.PEs||0)-(a.PEs||0)).forEach((r,i)=>{
         const sc = stageColor(r.stage);
+        const src = truthOf(r);
+        const mm = mismatchOf(r);
         const fl = []; if(r.needs_hazmat===1) fl.push('<span style="color:#ef4444;">HAZ</span>'); if(r.needs_gfsi===1) fl.push('<span style="color:#0f766e;">GFSI</span>'); if(r.needs_DG===1) fl.push('<span style="color:#f59e0b;">DG</span>'); if(r.is_B2B===1) fl.push('<span style="color:#8b5cf6;">B2B</span>');
         const arr = r.expected_arrival ? String(r.expected_arrival).split("T")[0] : "—";
         const od = r.expected_arrival && String(r.expected_arrival).split("T")[0] < new Date().toISOString().split("T")[0];
         h += `<tr style="border-bottom:1px solid #1e1e1c;${i%2?'background:#1e1e1c;':''}">
           <td style="padding:5px 8px;"><div style="font-size:11px;font-weight:600;color:#e8e6e1;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${r.CompanyName||'User '+r.UserId}${r.merchant_type==='Existing Expansion' ? ' <span style="font-size:8px;color:#f59e0b;border:1px solid #f59e0b44;border-radius:2px;padding:0 3px;">EXP</span>' : ''}</div><div style="font-size:8px;color:#5a5953;${mono}">${r.Email||''}</div></td>
+          <td style="padding:5px 8px;"><span style="font-size:8px;font-weight:700;color:${src.color};border:1px solid ${src.color}44;border-radius:2px;padding:1px 4px;${mono}white-space:nowrap;">${src.label}</span>${mm ? ` <span title="Salesforce-assigned FC ${mm.sf} not in this merchant's site access (${mm.access})" style="color:#ef4444;font-weight:700;cursor:help;">⚠</span>` : ''}</td>
           <td style="padding:5px 8px;color:${sc};font-size:10px;${mono}font-weight:600;">${r.stage||'—'}</td>
           <td style="padding:5px 8px;font-size:11px;${mono}text-align:right;color:#3b82f6;font-weight:600;">${r.PEs||0}</td>
           <td style="padding:5px 8px;font-size:10px;${mono}text-align:right;color:#8a8880;">${fmt(r.SPM||0)}</td>
@@ -5325,7 +5416,7 @@ async function buildPipelinePanel() {
         if (showArrival) h += `<td style="padding:5px 8px;font-size:10px;${mono}color:${od?'#ef4444':'#8a8880'};">${arr}${od?' <span style="font-size:8px;">OD</span>':''}</td>`;
         h += `<td style="padding:5px 8px;font-size:9px;${mono}">${fl.join(' ')||'—'}</td></tr>`;
       });
-      if (!rows.length) h += `<tr><td colspan="${showArrival?7:6}" style="padding:16px;text-align:center;color:#5a5953;${mono}font-size:11px;">None</td></tr>`;
+      if (!rows.length) h += `<tr><td colspan="${showArrival?8:7}" style="padding:16px;text-align:center;color:#5a5953;${mono}font-size:11px;">None</td></tr>`;
       h += `</tbody></table></div></div>`;
       return h;
     }

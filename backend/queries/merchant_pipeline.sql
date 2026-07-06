@@ -526,7 +526,10 @@ SELECT
         ELSE 'Active'
     END                                                                     AS [pipeline_freshness],
     0                                                                       AS [isHeroSite],
-    0                                                                       AS [site_active_merchant_count]
+    0                                                                       AS [site_active_merchant_count],
+    -- What Salesforce THINKS the FC is (Part A merchants have real access, so the UI
+    -- can flag when SF disagrees with actual site access). NULL on Parts B/C/D.
+    e.sf_FulfillmentCenterName                                              AS [sf_assigned_fc]
 FROM #siteaccess a
     LEFT JOIN #ticketdata c
         ON a.UserId = c.UserId AND a.Region = c.Region
@@ -614,7 +617,8 @@ SELECT
         ELSE 'Active'
     END                                                                     AS [pipeline_freshness],
     COALESCE(rs.isHeroSite, 0)                                              AS [isHeroSite],
-    COALESCE(rs.active_merchant_count, 0)                                   AS [site_active_merchant_count]
+    COALESCE(rs.active_merchant_count, 0)                                   AS [site_active_merchant_count],
+    CAST(NULL AS NVARCHAR(500))                                             AS [sf_assigned_fc]
 FROM #ticketdata c
     JOIN dbo.DIM_User du ON du.UserId = c.UserId
     -- Expand region → candidate active receiving sites (one row per site)
@@ -711,7 +715,8 @@ SELECT
     NULL                                                                    AS [TicketCreatedDate],
     COALESCE(e3.sf_freshness, 'Unknown')                                    AS [pipeline_freshness],
     0                                                                       AS [isHeroSite],
-    0                                                                       AS [site_active_merchant_count]
+    0                                                                       AS [site_active_merchant_count],
+    CAST(NULL AS NVARCHAR(500))                                             AS [sf_assigned_fc]
 FROM #sfoppdata e3
     -- Resolve FC from SF name field → DIM_FulfillmentCenter.
     -- Use only the full "AirportCode CenterName" match — the previous OR clause
@@ -812,7 +817,8 @@ SELECT
         ELSE 'Active'
     END                                                                     AS [pipeline_freshness],
     0                                                                       AS [isHeroSite],
-    0                                                                       AS [site_active_merchant_count]
+    0                                                                       AS [site_active_merchant_count],
+    CAST(NULL AS NVARCHAR(500))                                             AS [sf_assigned_fc]
 FROM (
     -- One row per distinct opportunity for UserId=0 (not aggregated since no UserId to group on)
     SELECT
