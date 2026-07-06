@@ -2237,6 +2237,197 @@ def get_capacity_outlook(detail: bool = False):
     return out
 
 
+# ── Network Planner (Phase 1 baseline + Phase 2 scenarios) ──────────────────
+# Reuses the capacity-outlook invalidation signals (forecast proxy + gastank_v2
+# + merchant_fc_week mtimes) so the planner baseline stays in lock-step with
+# the Capacity panel. Auto-rebalance + action queue land in Phase 3.
+_network_planner_lock = _co_threading.Lock()
+_network_planner_cache: dict[str, object | None] = {
+    "key": None, "payload": None, "expires_at": 0.0,
+}
+_NETWORK_PLANNER_TTL_SEC = 300   # 5 min — same window as capacity-outlook
+
+
+def _planner_plan_provider():
+    """Canonical planning_data for the planner (forecast_ts + launches)."""
+    from backend.planning import build_planning_data
+    ts = get_forecast_ts()
+    launches = []
+    try:
+        sf = get_site_forecast()
+        launches = _filter_launches(sf.get("launches", []))
+    except Exception:
+        pass
+    return build_planning_data(ts, launches=launches)
+
+
+def _planner_occ_payload():
+    """build_site_occupancy payload (anchored monthly trend + per-merchant
+    detail) — the substrate for both the baseline and scenario simulation.
+    Internally cached by site_occupancy (5-min TTL keyed on data mtimes)."""
+    from backend.site_occupancy import build_site_occupancy
+    return build_site_occupancy(planning_provider=_planner_plan_provider)
+
+
+@app.get("/api/planner/baseline", tags=["planning"])
+def get_planner_baseline():
+    """Network Planner baseline — month-over-month Loc Cube Util % trajectory
+    for every site plus capacity-weighted region and network rollups.
+
+    Pure reshape of the canonical stack (build_planning_data + build_site_occupancy)
+    so the numbers reconcile with the Capacity panel. The month axis is whatever
+    gastank_v2 produced ("Now" + N future months).
+    """
+    from backend.network_planner import build_baseline
+
+    cache_key = _capacity_outlook_cache_key()
+    now_ts    = _co_time.time()
+    with _network_planner_lock:
+        if (_network_planner_cache["key"] == cache_key
+                and _network_planner_cache["payload"] is not None
+                and _network_planner_cache["expires_at"] > now_ts):
+            return _network_planner_cache["payload"]
+
+    out = build_baseline(_planner_occ_payload)
+
+    with _network_planner_lock:
+        _network_planner_cache["key"] = cache_key
+        _network_planner_cache["payload"] = out
+        _network_planner_cache["expires_at"] = now_ts + _NETWORK_PLANNER_TTL_SEC
+    return out
+
+
+class PlannerSimulateRequest(BaseModel):
+    interventions: list[dict] = []
+
+
+@app.post("/api/planner/simulate", tags=["planning"])
+def post_planner_simulate(req: PlannerSimulateRequest):
+    """Run a scenario: apply interventions (launch/exit/move/resize) to the
+    baseline substrate and return {baseline, scenario, diff, notes}. Not cached
+    (varies by body); the underlying occ/planning data is cached, so warm runs
+    are fast."""
+    from backend.network_planner import simulate
+    return simulate(_planner_occ_payload, req.interventions)
+
+
+@app.get("/api/planner/site-merchants", tags=["planning"])
+def get_planner_site_merchants(site: str):
+    """Merchants at a site (for the move-intervention picker), with current
+    loc-cube footprint, largest first."""
+    occ = _planner_occ_payload()
+    s = (occ.get("sites") or {}).get(site) or {}
+    oh = float(s.get("overhead_ratio") or 1.0)
+    out = []
+    for uid, d in (s.get("detail") or {}).items():
+        rows = d.get("rows") or []
+        now_row = next((r for r in rows if r.get("month") == "Now"), None)
+        vol = 0.0
+        if now_row:
+            try:
+                vol = float(now_row.get("Vol Cuft") or 0.0)
+            except (TypeError, ValueError):
+                vol = 0.0
+        out.append({"user_id": uid, "company": d.get("company") or f"User {uid}",
+                    "current_loc_cube": round(vol * oh, 1)})
+    out.sort(key=lambda x: x["current_loc_cube"], reverse=True)
+    return {"site": site, "merchant_count": len(out), "merchants": out}
+
+
+class PlannerScenarioRequest(BaseModel):
+    name: str = "Untitled scenario"
+    interventions: list[dict] = []
+    notes: str = ""
+    author: str = "Admin"
+
+
+@app.get("/api/planner/scenarios", tags=["planning"])
+def list_planner_scenarios():
+    from backend.planner_store import list_scenarios
+    return {"scenarios": list_scenarios()}
+
+
+@app.post("/api/planner/scenarios", tags=["planning"])
+def create_planner_scenario(req: PlannerScenarioRequest):
+    from backend.planner_store import create_scenario
+    return create_scenario(req.name, req.interventions, req.notes, req.author)
+
+
+@app.put("/api/planner/scenarios/{scenario_id}", tags=["planning"])
+def update_planner_scenario(scenario_id: str, req: PlannerScenarioRequest):
+    from backend.planner_store import update_scenario
+    s = update_scenario(scenario_id, name=req.name,
+                        interventions=req.interventions, notes=req.notes)
+    if s is None:
+        raise HTTPException(status_code=404, detail="scenario not found")
+    return s
+
+
+@app.delete("/api/planner/scenarios/{scenario_id}", tags=["planning"])
+def delete_planner_scenario(scenario_id: str):
+    from backend.planner_store import delete_scenario
+    if not delete_scenario(scenario_id):
+        raise HTTPException(status_code=404, detail="scenario not found")
+    return {"deleted": True, "id": scenario_id}
+
+
+# ── Glide path (PE view) ────────────────────────────────────────────────────
+_glidepath_lock = _co_threading.Lock()
+_glidepath_cache: dict[str, object | None] = {"key": None, "payload": None, "expires_at": 0.0}
+
+
+@app.get("/api/planner/glidepath", tags=["planning"])
+def get_planner_glidepath():
+    """Per-site PE glide-path table (Total PE, Free Space, Contract, monthly
+    loc-util% + pe-util%). Reconciles with the team's trusted PE view; loc-cube
+    metric is carried alongside so the frontend can toggle."""
+    from backend.network_planner import build_glidepath
+    from backend.site_occupancy import build_site_occupancy
+
+    cache_key = _capacity_outlook_cache_key()
+    now_ts = _co_time.time()
+    with _glidepath_lock:
+        if (_glidepath_cache["key"] == cache_key
+                and _glidepath_cache["payload"] is not None
+                and _glidepath_cache["expires_at"] > now_ts):
+            return _glidepath_cache["payload"]
+
+    plan = _planner_plan_provider()
+    occ = build_site_occupancy(planning_data=plan)
+    out = build_glidepath(occ, planning_data=plan)
+
+    with _glidepath_lock:
+        _glidepath_cache["key"] = cache_key
+        _glidepath_cache["payload"] = out
+        _glidepath_cache["expires_at"] = now_ts + _NETWORK_PLANNER_TTL_SEC
+    return out
+
+
+@app.get("/api/planner/glidepath/merchants", tags=["planning"])
+def get_planner_glidepath_merchants(site: str):
+    """Per-merchant month-over-month PE at a site, grouped Pipeline / Existing
+    (lazy-loaded when a glide-path row is expanded)."""
+    from backend.network_planner import glidepath_merchants
+    occ = _planner_occ_payload()
+    return glidepath_merchants(occ, site)
+
+
+class ReliefRequest(BaseModel):
+    target_pct: float = 85.0
+
+
+@app.post("/api/planner/auto-rebalance", tags=["planning"])
+def post_planner_auto_rebalance(req: ReliefRequest):
+    """Expansion-first auto-rebalance over the PE glide-path. Returns a relief
+    plan (scenario-ready proposals + dated action queue + unrelievable list)."""
+    from backend.network_planner import build_glidepath, build_relief_plan
+    from backend.site_occupancy import build_site_occupancy
+    plan = _planner_plan_provider()
+    occ = build_site_occupancy(planning_data=plan)
+    gp = build_glidepath(occ, planning_data=plan)
+    return build_relief_plan(gp, occ, target_pct=req.target_pct)
+
+
 import re as _re
 
 _MON_MAP = {'jan':'01','feb':'02','mar':'03','apr':'04','may':'05','jun':'06',

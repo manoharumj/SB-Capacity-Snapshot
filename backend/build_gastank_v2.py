@@ -80,7 +80,8 @@ REFRESH_QUERIES  = False
 
 # ─── Tunables ───────────────────────────────────────────────────────────────
 
-HORIZON_MONTHS              = 8
+HORIZON_MONTHS              = 12  # 12-mo horizon for the Network Planner (was 8);
+                                   # takes effect on the next gastank_v2 rebuild
 BASELINE_MONTHS             = 3   # recent run-rate window for established merchants
 TREND_MONTHS                = 6   # window over which to fit linear slope
 ESTABLISHED_MIN_HISTORY     = 6   # months of own data to qualify as established

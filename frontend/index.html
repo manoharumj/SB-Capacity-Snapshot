@@ -159,6 +159,9 @@
   <button class="tnav-btn" data-tab="plansbx"   onclick="switchTab('plansbx',this)">
     <span class="tnav-icon">◐</span> Plan Sandbox
   </button>
+  <button class="tnav-btn" data-tab="planner"   onclick="switchTab('planner',this)">
+    <span class="tnav-icon">◱</span> Network Planner
+  </button>
 </nav>
 
 </div><!-- /stickyShell -->
@@ -173,6 +176,19 @@
   <div id="capacityRoot">
     <div style="text-align:center;padding:60px 0;color:#9ca3af;font-size:14px;">
       Loading capacity outlook…
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════════════════════════════════════════════════════════════════
+     NETWORK PLANNER — Phase 1: month-over-month baseline trajectory + heat
+     grid. Scenario levers (launch/exit/move) + auto-rebalance land in later
+     phases. One fetch from /api/planner/baseline.
+     ═══════════════════════════════════════════════════════════════════════ -->
+<div id="sectionNetworkPlanner" style="padding:0 16px 16px;display:none;">
+  <div id="networkPlannerRoot">
+    <div style="text-align:center;padding:60px 0;color:#9ca3af;font-size:14px;">
+      Loading network planner…
     </div>
   </div>
 </div>
@@ -992,6 +1008,7 @@
 <script src="/static/js/site_occupancy.js"></script>
 <script src="/static/js/gastank_pivot.js"></script>
 <script src="/static/js/capacity_panel.js"></script>
+<script src="/static/js/network_planner.js"></script>
 <script src="/static/js/admin_notes.js"></script>
 <script src="/static/js/site_plan_admin.js"></script>
 <script src="/static/js/chat.js"></script>
@@ -1431,6 +1448,7 @@ const _TAB_SECTIONS = {
   // not surfaced in the top nav (Phase 3 of merger plan).
   network:       ['sectionPlanning', 'sectionProjection', 'sectionNetwork', 'sectionContract'],
   plansbx:       ['sectionPlanSbx'],
+  planner:       ['sectionNetworkPlanner'],
   siteocc:       ['sectionSiteOcc'],
 };
 let _activeTab = 'overview';
@@ -1477,6 +1495,8 @@ function switchTab(name, btn) {
     if (typeof buildContractChart === 'function') buildContractChart();
   } else if (name === 'plansbx') {
     if (typeof buildPlanningSandboxPanel === 'function') buildPlanningSandboxPanel();
+  } else if (name === 'planner') {
+    if (typeof buildNetworkPlanner === 'function') buildNetworkPlanner();
   } else if (name === 'siteocc') {
     if (typeof buildSiteOccupancyPanel === 'function') buildSiteOccupancyPanel();
   }
