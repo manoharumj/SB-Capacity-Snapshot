@@ -114,6 +114,21 @@ STEADY_STATE_MERCHANT_OVERRIDES: set = {
     228447,    # RYZE — confirmed steady-state (user, 2026-04-30)
 }
 
+# Recent-baseline inventory floor (2026-07, leadership review). An EXISTING
+# merchant's projected on-hand cube must never be modelled BELOW its CURRENT
+# stored cube. The steady-state floor above operates on FLOWS (inbound ≥
+# organic outbound) but a merchant still drains whenever the unit-forecast
+# outbound (capped at 1.5× trailing actual) runs above the organic baseline —
+# so large, non-exiting merchants were visibly melting toward 0 over the 12-mo
+# horizon purely from a mildly-negative trend slope. This is an inventory-LEVEL
+# backstop: it holds a declining projection flat at today's cube instead of
+# letting it bleed out. Applied to every bucket that has current inventory
+# EXCEPT pipeline_only (which legitimately starts at 0 and ramps up via WRO).
+# NOTE: there is no explicit merchant-exit signal in this data, so a genuine
+# wind-down is also held flat here — real exits belong in the planning exit
+# overlays / admin notes, not the organic trend. See project_gastank_refresh_chain.
+INVENTORY_FLOOR_AT_CURRENT = True
+
 # Outlier guard on the LEVEL fit (raw historical mean): caps baseline_in at
 # max(StoredUnits, OUTLIER_INBOUND_OUTBOUND_RATIO * baseline_out). Protects
 # the linear trend from a single oversized WRO that would otherwise lift
@@ -1531,6 +1546,12 @@ def build_projections(
 
         running_vol = start_vol
         running_units = float(row.get("StoredUnits") or 0.0)
+        # Recent-baseline inventory floor (see INVENTORY_FLOOR_AT_CURRENT):
+        # an existing merchant's projected cube never drops below today's stored
+        # cube. pipeline_only is exempt (start_vol == 0, ramps up via arrival).
+        inv_floor_vol = (start_vol if (INVENTORY_FLOOR_AT_CURRENT
+                                       and bucket != "pipeline_only"
+                                       and start_vol > 0) else 0.0)
         vol_series: dict[pd.Period, float] = {}
         for fm in future_months:
             # Inbound first (so today's arrival is shippable next month)
@@ -1549,6 +1570,21 @@ def build_projections(
                 running_vol = vol_cap
                 if cube_per_unit > 0:
                     running_units = running_vol / cube_per_unit
+            # Recent-baseline floor LAST, after the growth cap so it can't be
+            # clipped away. This is a LEVEL clamp on the displayed series
+            # (vol_series, which the loc-type allocation reads) and deliberately
+            # does NOT top running_units back up: the natural trajectory keeps
+            # running underneath, so vol_series[m] = max(natural_vol[m], floor).
+            # A genuinely growing merchant still grows (max(rising, floor) =
+            # rising); a declining one is held FLAT at today's cube
+            # (max(falling, floor) = floor). Feeding the floored units forward
+            # instead would let re-injected units compound through later
+            # high-inbound months and turn a declining merchant into a growing
+            # one (e.g. AMOS 2.25M → 3.45M) — inflation, not a floor.
+            # inv_floor_vol ≤ vol_cap by construction (cap = max(start_vol × 3,
+            # 1000) ≥ start_vol), so the floor never fights the cap.
+            if running_vol < inv_floor_vol:
+                running_vol = inv_floor_vol
             vol_series[fm] = running_vol
 
         # Loc-type projection (per DIM_PackageType.Type)
