@@ -129,6 +129,27 @@ STEADY_STATE_MERCHANT_OVERRIDES: set = {
 # overlays / admin notes, not the organic trend. See project_gastank_refresh_chain.
 INVENTORY_FLOOR_AT_CURRENT = True
 
+# New_lite partial-arrival pipeline ramp (2026-07). A merchant who has STARTED
+# receiving (in current_state, so bucketed new_lite) but whose committed pipeline
+# arrival is RECENT — within [today − RAMP_LOOKBACK_DAYS, today + RAMP_WINDOW_
+# FUTURE_DAYS] — is genuinely arriving, yet the standard future-month pipeline
+# layer drops the commitment when the arrival month is the current/just-past
+# period (or EstimatedCube is unpopulated). Result: a merchant committed to e.g.
+# 200 PE who has only received 10 sits stuck at 10. When on, we raise that
+# merchant's inventory floor (and volume-cap basis) to the committed cube so the
+# projection reflects what's inbound. The recency window is the phantom filter —
+# stale rows (arrival months old, nothing landed) are excluded, matching the
+# ~98%-phantom finding in the pipeline audit. Committed cube = max(EstimatedCube,
+# PEs × 60); commitments above RAMP_MAX_PE are treated as implausible and skipped
+# (they'd need a manual look — e.g. a 6,001-PE row on a merchant who received 117).
+# This reuses INVENTORY_FLOOR_AT_CURRENT's LEVEL clamp, so it never double-counts
+# the existing pipeline-inbound layer (that layer is additive; this is max()).
+NEW_LITE_PIPELINE_RAMP    = True
+RAMP_LOOKBACK_DAYS        = 60     # arrival up to 60d past still counts as "arriving now"
+RAMP_WINDOW_FUTURE_DAYS   = 60     # ...and up to 60d ahead
+RAMP_MAX_PE               = 550    # skip implausibly large commitments (matches pipeline SQL cap)
+RAMP_CUFT_PER_PE          = 60.0   # PEs → cube when EstimatedCube is unpopulated
+
 # Outlier guard on the LEVEL fit (raw historical mean): caps baseline_in at
 # max(StoredUnits, OUTLIER_INBOUND_OUTBOUND_RATIO * baseline_out). Protects
 # the linear trend from a single oversized WRO that would otherwise lift
@@ -1218,6 +1239,32 @@ def build_projections(
         for _, r in wro_by_month.iterrows()
     }
 
+    # New_lite partial-arrival ramp target (see NEW_LITE_PIPELINE_RAMP): committed
+    # cube per (UserId, FC) for pipeline rows arriving in the recent window. Robust
+    # committed = max(EstimatedCube, PEs × RAMP_CUFT_PER_PE); implausibly large
+    # commitments (> RAMP_MAX_PE) are dropped. Applied later as a level FLOOR, so
+    # it's disjoint-safe with the additive pipeline_lookup above.
+    ramp_target_lookup: dict[tuple, float] = {}
+    if NEW_LITE_PIPELINE_RAMP and pipeline_full is not None and not pipeline_full.empty:
+        pf = pipeline_full.copy()
+        pf["UserId"] = pd.to_numeric(pf["UserId"], errors="coerce").astype("Int64")
+        pf["FulfillmentCenterId"] = pd.to_numeric(
+            pf["FulfillmentCenterId"], errors="coerce").astype("Int64")
+        pf["EstimatedCube"] = pd.to_numeric(pf["EstimatedCube"], errors="coerce").fillna(0.0)
+        pf["_pes"] = (pd.to_numeric(pf["PEs"], errors="coerce").fillna(0.0)
+                      if "PEs" in pf.columns else 0.0)
+        pf["expected_arrival"] = pd.to_datetime(pf["expected_arrival"], errors="coerce")
+        _lo = pd.Timestamp(datetime.today().date()) - pd.Timedelta(days=RAMP_LOOKBACK_DAYS)
+        _hi = pd.Timestamp(datetime.today().date()) + pd.Timedelta(days=RAMP_WINDOW_FUTURE_DAYS)
+        pf["_commit_cube"] = np.maximum(pf["EstimatedCube"], pf["_pes"] * RAMP_CUFT_PER_PE)
+        pf = pf[pf["expected_arrival"].notna()
+                & (pf["expected_arrival"] >= _lo) & (pf["expected_arrival"] <= _hi)
+                & (pf["_commit_cube"] > 0)
+                & (pf["_commit_cube"] <= RAMP_MAX_PE * RAMP_CUFT_PER_PE)
+                & pf["UserId"].notna() & pf["FulfillmentCenterId"].notna()]
+        for (u, f), grp in pf.groupby(["UserId", "FulfillmentCenterId"]):
+            ramp_target_lookup[(u, f)] = float(grp["_commit_cube"].sum())
+
     type_names = list(dim_pkg["TypeName"])
     pallette_typename = next(
         (t for t in type_names if t.lower() in ("pallette", "pallet")), None
@@ -1532,12 +1579,22 @@ def build_projections(
         # Volume projection — outbound capped at available stock,
         # total volume capped at MAX_VOLUME_GROWTH_MULTIPLE × start_vol
         start_vol = float(row.get("VolumeStored") or 0.0)
+        # New_lite partial-arrival ramp target (see NEW_LITE_PIPELINE_RAMP): the
+        # committed pipeline cube for a barely-arrived new_lite merchant. Stays 0
+        # unless the commitment materially exceeds what they've already received.
+        ramp_cube = 0.0
+        if bucket == "new_lite" and start_vol > 0:
+            _rc = ramp_target_lookup.get((uid, fc), 0.0)
+            if _rc > start_vol:
+                ramp_cube = _rc
         # Pick the basis for the volume cap: stored cube for active merchants,
         # EstimatedCube for pipeline_only (who start at 0 and ramp up via WRO).
         if bucket == "pipeline_only":
             cap_basis = float(row.get("EstimatedCube") or 0.0)
         else:
             cap_basis = start_vol
+        if ramp_cube > cap_basis:   # let the vol-cap accommodate the ramp target
+            cap_basis = ramp_cube
         if MAX_VOLUME_GROWTH_MULTIPLE > 0:
             vol_cap = max(cap_basis * MAX_VOLUME_GROWTH_MULTIPLE,
                           VOLUME_CAP_FLOOR_CUFT)
@@ -1552,6 +1609,15 @@ def build_projections(
         inv_floor_vol = (start_vol if (INVENTORY_FLOOR_AT_CURRENT
                                        and bucket != "pipeline_only"
                                        and start_vol > 0) else 0.0)
+        if ramp_cube > inv_floor_vol:  # hold new_lite up to its committed pipeline cube
+            inv_floor_vol = ramp_cube
+        # Floor-binding audit trackers: how often / how hard the floor propped
+        # this merchant up above what the organic model projected. Surfaced as
+        # export-sheet flag columns so we can see who is being held flat (and by
+        # how much) despite the trend — especially high-outbound fast-shippers.
+        floor_bound_months = 0
+        floor_lift_max = 0.0
+        floor_lift_end = 0.0
         vol_series: dict[pd.Period, float] = {}
         for fm in future_months:
             # Inbound first (so today's arrival is shippable next month)
@@ -1584,7 +1650,13 @@ def build_projections(
             # inv_floor_vol ≤ vol_cap by construction (cap = max(start_vol × 3,
             # 1000) ≥ start_vol), so the floor never fights the cap.
             if running_vol < inv_floor_vol:
+                lift = inv_floor_vol - running_vol   # cube the floor holds up
+                floor_bound_months += 1
+                floor_lift_max = max(floor_lift_max, lift)
+                floor_lift_end = lift                # prop at the last bound month
                 running_vol = inv_floor_vol
+            else:
+                floor_lift_end = 0.0                 # natural caught up this month
             vol_series[fm] = running_vol
 
         # Loc-type projection (per DIM_PackageType.Type)
@@ -1738,6 +1810,20 @@ def build_projections(
             "StoredUnits":        row.get("StoredUnits"),
             "VolumeStored":       row.get("VolumeStored"),
             "snapshot_date":      row.get("snapshot_date"),
+            # Floor-binding audit (see INVENTORY_FLOOR_AT_CURRENT). floor_applied
+            # = the organic model wanted to draw this merchant BELOW today's cube
+            # and the recent-baseline floor held them flat. Cross-ref
+            # trailing_out_cuft_mo to isolate high-outbound fast-shippers we've
+            # put a ceiling on (the ones most worth a manual sanity check).
+            "floor_applied":        bool(floor_bound_months > 0),
+            "floor_months":         int(floor_bound_months),
+            "floor_lift_max_cuft":  round(floor_lift_max, 1),
+            "floor_lift_end_cuft":  round(floor_lift_end, 1),
+            "trailing_out_cuft_mo": round(trailing_out_actual * cube_per_unit, 1),
+            # New_lite partial-arrival ramp (see NEW_LITE_PIPELINE_RAMP): held up to
+            # a recent committed pipeline arrival rather than their thin receipt.
+            "pipeline_ramped":      bool(ramp_cube > 0),
+            "ramp_committed_cuft":  round(ramp_cube, 1),
         }
         for t in type_names:
             rec[f"current_{t}"] = round(cur_locs.get(t, 0.0), 1)
