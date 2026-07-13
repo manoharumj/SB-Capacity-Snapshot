@@ -2152,12 +2152,14 @@ def _capacity_outlook_cache_key() -> tuple:
     """Cache key combines the upstream signals that invalidate the bundle.
     forecast_ts is in-memory (uses the planning cache) so we use payload
     refresh-time as its proxy. Gastank V2 is file-backed."""
-    from backend.site_occupancy import _V2_PATH, _MFW_PATH
+    from backend.site_occupancy import _resolve_v2_path, _MFW_PATH
     payload = cache.get_mem_only(CACHE_KEY) or {}
     forecast_proxy = payload.get("refreshed_at")
-    gv2_mtime = _V2_PATH.stat().st_mtime if _V2_PATH.exists() else 0
+    # Resolved source (normalized-preferred, 2026-07-13) so a fresh
+    # gastank_v2_normalized.xlsx invalidates the bundle like a canonical rebuild.
+    _, gv2_mtime = _resolve_v2_path()
     mfw_mtime = _MFW_PATH.stat().st_mtime if _MFW_PATH.exists() else 0
-    return (forecast_proxy, gv2_mtime, mfw_mtime)
+    return (forecast_proxy, gv2_mtime or 0, mfw_mtime)
 
 
 @app.get("/api/capacity-outlook", tags=["planning"])

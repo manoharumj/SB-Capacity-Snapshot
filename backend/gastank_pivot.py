@@ -53,8 +53,24 @@ _WATCH   = 75.0
 _ON_TRACK = 60.0
 
 
+def _gastank_file() -> Path:
+    """Resolved projection source — prefers the normalized planner file
+    (floor + 12% cap; see site_occupancy._resolve_v2_path) so this panel
+    shows the same numbers as the planner stack. Falls back to the raw
+    canonical path when nothing resolves."""
+    try:
+        from backend.site_occupancy import _resolve_v2_path
+        p, _ = _resolve_v2_path()
+        if p is not None:
+            return p
+    except Exception:
+        pass
+    return GASTANK_FILE
+
+
 def _cache_key() -> str:
-    gt = GASTANK_FILE.stat().st_mtime if GASTANK_FILE.exists() else 0.0
+    src = _gastank_file()
+    gt = src.stat().st_mtime if src.exists() else 0.0
     fb = FALLBACK_FILE.stat().st_mtime if FALLBACK_FILE.exists() else 0.0
     return f"{gt:.0f}-{fb:.0f}"
 
@@ -165,16 +181,17 @@ def _capacity_lookup_from_sites_payload(sites: list[dict]) -> dict[str, dict]:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _build_payload(sites_payload: list[dict] | None = None) -> dict:
-    if not GASTANK_FILE.exists():
+    src = _gastank_file()
+    if not src.exists():
         raise FileNotFoundError(
-            f"gastank_v2.xlsx not found at {GASTANK_FILE}. "
+            f"gastank_v2.xlsx not found at {src}. "
             "Run `python -m backend.build_gastank_v2` first."
         )
 
-    logger.info("gastank_pivot: building (gastank=%s)", GASTANK_FILE.name)
+    logger.info("gastank_pivot: building (gastank=%s)", src.name)
 
-    site_mom     = pd.read_excel(GASTANK_FILE, sheet_name="site_mom")
-    merchant_mom = pd.read_excel(GASTANK_FILE, sheet_name="merchant_mom")
+    site_mom     = pd.read_excel(src, sheet_name="site_mom")
+    merchant_mom = pd.read_excel(src, sheet_name="merchant_mom")
     cap_lookup   = _capacity_lookup_from_sites_payload(sites_payload or [])
 
     # Normalize column names we'll use
@@ -379,7 +396,7 @@ def _build_payload(sites_payload: list[dict] | None = None) -> dict:
     # Final shape
     payload = {
         "generated_at":  datetime.utcnow().isoformat() + "Z",
-        "source_mtime":  datetime.fromtimestamp(GASTANK_FILE.stat().st_mtime).isoformat(),
+        "source_mtime":  datetime.fromtimestamp(src.stat().st_mtime).isoformat(),
         "horizon":       months,
         "thresholds":    {"at_risk": _AT_RISK, "watch": _WATCH, "on_track": _ON_TRACK},
         "network": {

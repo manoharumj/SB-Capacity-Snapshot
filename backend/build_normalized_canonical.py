@@ -1,0 +1,190 @@
+"""Build data/gastank_v2_normalized.xlsx — the FULL-HORIZON (Now + 12 mo)
+normalized planner source.
+
+The export chain's `normalize_over_projected.py` produces the trusted
+`gastank_v2_<date>_fully_normalized.xlsx`, but only on the trimmed Jul→Feb
+window — while the Network Planner / Site Occupancy / capacity-outlook stack
+reads the 12-month canonical RAW, so over-projected merchants (e.g. AMOS @
+ONT-11: 4,198 → 94,969 PE) blow out the dashboard even though every export
+has them capped. This script applies the SAME normalization methodology to
+the full canonical axis and writes a sibling file that `site_occupancy`
+prefers when present (see `_resolve_v2_path`).
+
+Methodology (mirrors normalize_over_projected.py):
+  flag merchants with Now PE >= MIN_PE and peak/now >= RATIO_THRESH,
+  then walk forward capping each month's PE at (1+MAX_MOM_GROWTH) x the
+  prior CAPPED month (anchored at Now); the per-month scale factor is
+  applied to all volume/flow/loc-type columns so the type mix is preserved.
+  The engine-level floor (INVENTORY_FLOOR_AT_CURRENT) is already baked into
+  the canonical, so floor + cap here == "floored, fully normalized".
+
+In:  data/gastank_v2.xlsx (or data/gv2_snap.xlsx when the canonical is
+     locked/missing/mid-rebuild)
+Out: data/gastank_v2_normalized.xlsx (sheets: readme, site_summary,
+     merchant_mom, export — exactly what site_occupancy reads)
+
+Run after every canonical rebuild:  python -m backend.build_normalized_canonical
+"""
+import sys
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+import warnings; warnings.filterwarnings("ignore")
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+
+DATA = Path(__file__).resolve().parent.parent / "data"
+OUT  = DATA / "gastank_v2_normalized.xlsx"
+
+# Tunables — keep identical to normalize_over_projected.py
+RATIO_THRESH   = 2.5
+MIN_PE         = 50.0
+MAX_MOM_GROWTH = 0.12
+
+# PE per location type — authoritative reciprocals of DIM_PackageType
+# PEConversionFactor with the zero-factor overrides (mirrors
+# network_planner.PE_FACTORS / add_pe_to_amos_overlay.PE_FACTOR).
+PE_FACTOR = {
+    "N/A": 0.0, "Bin": 1/36.0, "Pallette": 1.0, "Shelf": 1/10.5,
+    "HalfPallet": 0.5, "DoublePallet": 2.0, "RingBin": 1/36.0,
+    "ShoeShelf": 1/10.5, "TallPallet": 2.0, "BulkPallet": 4.0,
+    "DrawerBinS": 1/36.0, "DrawerBinL": 1/36.0,
+}
+SCALE_COLS_BASE = ["In Units", "Out Units", "Vol Cuft", "Reach Locs"] + list(PE_FACTOR)
+
+
+def _source() -> Path:
+    """Canonical if it's a readable real workbook, else the snapshot."""
+    main = DATA / "gastank_v2.xlsx"
+    snap = DATA / "gv2_snap.xlsx"
+    try:
+        if main.exists() and main.stat().st_size > 1_000_000:
+            with open(main, "rb") as fh:
+                if fh.read(2) == b"PK":
+                    return main
+    except OSError:
+        pass
+    if snap.exists():
+        return snap
+    raise SystemExit("neither gastank_v2.xlsx nor gv2_snap.xlsx is readable")
+
+
+def main() -> int:
+    src = _source()
+    print(f"source: {src.name} ({src.stat().st_size/1e6:.1f} MB)")
+    xl = pd.ExcelFile(src, engine="openpyxl")
+    mm = pd.read_excel(xl, "merchant_mom")
+    sm = pd.read_excel(xl, "site_summary")
+    ex = pd.read_excel(xl, "export")
+    smom = pd.read_excel(xl, "site_mom") if "site_mom" in xl.sheet_names else None
+
+    months = list(dict.fromkeys(mm["Month"].tolist()))          # axis order as written
+    fut = [m for m in months if m != "Now"]
+    scale_cols = [c for c in SCALE_COLS_BASE if c in mm.columns]
+    for c in scale_cols:
+        mm[c] = pd.to_numeric(mm[c], errors="coerce").fillna(0.0)
+    pe = sum(mm[t] * f for t, f in PE_FACTOR.items() if t in mm.columns)
+    mm["_pe"] = pe
+
+    key = ["SiteName", "UserId"]
+    piv = mm.pivot_table(index=key, columns="Month", values="_pe", aggfunc="sum", fill_value=0.0)
+    now = piv.get("Now")
+    peak = piv[[m for m in fut if m in piv.columns]].max(axis=1)
+    flagged = piv[(now >= MIN_PE) & (peak >= RATIO_THRESH * now)].index
+    print(f"months: {len(months)} ({months[1] if len(months)>1 else ''}…{months[-1]}) | "
+          f"merchant-site rows: {len(piv):,} | flagged for cap: {len(flagged):,}")
+
+    # per-(site,uid,month) scale factor from the 12% walk
+    factors: dict[tuple, dict[str, float]] = {}
+    audit = []
+    for k in flagged:
+        row = piv.loc[k]
+        prev = float(row.get("Now", 0.0))
+        fac = {}
+        for m in fut:
+            orig = float(row.get(m, 0.0))
+            cap = prev * (1.0 + MAX_MOM_GROWTH)
+            if orig > cap and orig > 0:
+                fac[m] = cap / orig
+                prev = cap
+            else:
+                fac[m] = 1.0
+                prev = orig if orig > 0 else prev
+        factors[k] = fac
+        capped_peak = max((float(row.get(m, 0.0)) * fac[m]) for m in fut) if fut else 0.0
+        audit.append((k, float(row.get("Now", 0.0)), float(peak.loc[k]), capped_peak))
+
+    # apply factors
+    idx = pd.MultiIndex.from_frame(mm[key])
+    mvals = mm["Month"].values
+    sc = pd.Series(1.0, index=mm.index)
+    flagged_set = set(factors)
+    for i, (k, m) in enumerate(zip(idx, mvals)):
+        if k in flagged_set and m != "Now":
+            sc.iat[i] = factors[k].get(m, 1.0)
+    for c in scale_cols:
+        mm[c] = (mm[c] * sc).round(1)
+    # keep derived cols coherent
+    if {"In Units", "Out Units"} <= set(mm.columns):
+        mm["Net Units"] = (mm["In Units"] - mm["Out Units"]).round(0)
+    order = {m: i for i, m in enumerate(months)}
+    mm["_o"] = mm["Month"].map(order)
+    mm = mm.sort_values(key + ["_o"])
+    grp = mm.groupby(key, dropna=False, sort=False)
+    for c in ["Vol Cuft", "Reach Locs"] + [t for t in PE_FACTOR if t in mm.columns]:
+        dc = "Δ " + c
+        if dc in mm.columns:
+            mm[dc] = grp[c].diff().fillna(0).round(1)
+    mm = mm.drop(columns=["_o", "_pe"])
+
+    # Rebuild site_mom's value columns from the SCALED merchant_mom (rather
+    # than rescaling site_mom independently) so the two sheets stay coherent —
+    # the known post-normalize staleness trap. Static id/meta cols pass through.
+    if smom is not None:
+        agg_cols = [c for c in scale_cols + ["Net Units"] if c in mm.columns and c in smom.columns]
+        sums = mm.groupby(["SiteName", "Month"], dropna=False)[agg_cols].sum().round(1)
+        smom = smom.set_index(["SiteName", "Month"])
+        for c in agg_cols:
+            smom[c] = sums[c].reindex(smom.index).fillna(0.0)
+        smom = smom.reset_index()
+        smom["_o"] = smom["Month"].map(order)
+        smom = smom.sort_values(["SiteName", "_o"])
+        sgrp = smom.groupby(["SiteName"], dropna=False, sort=False)
+        for c in ["Vol Cuft", "Reach Locs"] + [t for t in PE_FACTOR if t in smom.columns]:
+            dc = "Δ " + c
+            if dc in smom.columns and c in smom.columns:
+                smom[dc] = sgrp[c].diff().fillna(0).round(1)
+        smom = smom.drop(columns=["_o"])
+
+    readme = pd.DataFrame([
+        ["Generated", datetime.now().isoformat(timespec="seconds")],
+        ["Source", src.name],
+        ["Purpose", "Full-horizon normalized planner source — preferred by "
+                    "site_occupancy._resolve_v2_path when present. Regenerate after "
+                    "every canonical rebuild: python -m backend.build_normalized_canonical"],
+        ["Method", f"engine floor (in canonical) + {MAX_MOM_GROWTH:.0%} MoM PE cap on "
+                   f"merchants with Now PE ≥ {MIN_PE:.0f} and peak/now ≥ {RATIO_THRESH}× "
+                   "(same tunables as normalize_over_projected.py), applied across the "
+                   "full month axis"],
+        ["Flagged merchants", str(len(flagged))],
+    ], columns=["field", "value"])
+
+    with pd.ExcelWriter(OUT, engine="openpyxl", mode="w") as xw:
+        readme.to_excel(xw, sheet_name="readme", index=False)
+        sm.to_excel(xw, sheet_name="site_summary", index=False)
+        if smom is not None:
+            smom.to_excel(xw, sheet_name="site_mom", index=False)
+        mm.to_excel(xw, sheet_name="merchant_mom", index=False)
+        ex.to_excel(xw, sheet_name="export", index=False)
+    print(f"wrote {OUT.name} ({OUT.stat().st_size/1e6:.1f} MB)")
+
+    audit.sort(key=lambda a: -(a[2] - a[3]))
+    print("\ntop capped (site, uid): now PE | raw peak -> capped peak")
+    for (site, uid), n, p0, p1 in audit[:8]:
+        print(f"  {str(site)[:30]:<30} uid={int(uid) if pd.notna(uid) else '?':<8} "
+              f"{n:>8,.0f} | {p0:>9,.0f} -> {p1:>9,.0f}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
