@@ -67,6 +67,14 @@ _response_cache: dict = {"key": None, "payload": None, "expires_at": 0}
 # the frontend can rely on these tab names. Any extra types in the data still
 # get summed into "All" but won't get their own tab.
 TYPE_TABS = ["Bin", "Pallette", "Shelf", "HalfPallet", "DoublePallet"]
+# ALL projected location-type columns (superset of TYPE_TABS). The trend
+# `by_type` dicts and per-merchant detail rows carry every type so PE
+# consumers (network_planner._pe_from_types) count the long-tail types —
+# notably DrawerBinS/DrawerBinL (2026-07: ~2.9K drawer locations appeared at
+# MKE-2/FTW-1 in a WMS re-typing; excluding them understated Evry Jewels @
+# MKE-2 by ~80 PE). TYPE_TABS stays the UI tab list only.
+ALL_TYPE_COLS = TYPE_TABS + ["RingBin", "ShoeShelf", "TallPallet",
+                             "BulkPallet", "DrawerBinS", "DrawerBinL"]
 
 
 def _safe_float(v) -> float:
@@ -337,7 +345,7 @@ def _load_v2() -> dict:
 
     # Determine which type columns are present (some workbooks have variants
     # like RingBin, ShoeShelf — those get folded into "All" only).
-    type_cols = [t for t in TYPE_TABS if t in mm.columns]
+    type_cols = [t for t in ALL_TYPE_COLS if t in mm.columns]
 
     sites: dict[str, dict] = {}
 
@@ -511,7 +519,7 @@ def _load_v2() -> dict:
         "missing":   False,
         "mtime":     mtime,
         "sites":     sites,
-        "type_tabs": type_cols,
+        "type_tabs": [t for t in TYPE_TABS if t in mm.columns],
         "error":     None,
     }
     with _cache_lock:
