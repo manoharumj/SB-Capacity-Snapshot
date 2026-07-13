@@ -63,7 +63,7 @@ import pandas as pd
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from backend.db import EXCEL_FILE, load_sql, run_query
+from backend.db import EXCEL_FILE, load_sql, run_query, read_sheet_cached
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -946,6 +946,39 @@ def cap_outlier_baseline(
     return baseline_in
 
 
+def load_reach_capacity() -> dict[str, float]:
+    """Per-site reachable-locations capacity: Total_reachable_locs at the latest
+    weekstart in fallback.xlsx's historical sheet, summed over TypeId — the same
+    denominator the dashboard's Loc Fill Rate % uses. Sites absent from the
+    sheet (new launches) are simply missing from the dict. Uses read_sheet_cached
+    so an Excel/OneDrive lock on the workbook falls back to a byte-buffer copy
+    instead of failing the read."""
+    try:
+        h = read_sheet_cached(EXCEL_FILE, "historical",
+                              usecols=["weekstart", "SiteName", "Total_reachable_locs"])
+        h["weekstart"] = pd.to_datetime(h["weekstart"], errors="coerce")
+        h = h.dropna(subset=["weekstart"])
+        mask = h.groupby("SiteName")["weekstart"].transform("max") == h["weekstart"]
+        cap = h[mask].groupby("SiteName")["Total_reachable_locs"].sum()
+        return {k: float(v) for k, v in cap.items() if pd.notna(v) and v > 0}
+    except Exception as e:
+        logger.warning("reachable-capacity load failed (Reach Fill %% omitted): %s", e)
+        return {}
+
+
+def _loc_val(v) -> float:
+    """NaN-safe float coercion. `float(x) or 0.0` does NOT work here — NaN is
+    truthy in Python's `or`, so it leaks through and poisons downstream sums
+    (see the proportional-growth allocator in build_projections)."""
+    if v is None:
+        return 0.0
+    try:
+        f = float(v)
+        return f if f == f else 0.0  # NaN guard
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def fit_trend(values: pd.Series, n: int = TREND_MONTHS) -> tuple[float, float]:
     """Linear slope+intercept of last n entries. Returns (level_at_last, slope_per_month).
 
@@ -1244,7 +1277,21 @@ def build_projections(
     # committed = max(EstimatedCube, PEs × RAMP_CUFT_PER_PE); implausibly large
     # commitments (> RAMP_MAX_PE) are dropped. Applied later as a level FLOOR, so
     # it's disjoint-safe with the additive pipeline_lookup above.
-    ramp_target_lookup: dict[tuple, float] = {}
+    #
+    # SITE RE-ROUTING (2026-07-06, validated): for partially-arrived merchants the
+    # SF pipeline row's FC is almost always the STALE pre-pivot site (e.g. uid
+    # 411549 stores at DFW-12, pipeline says LAS-1) — an exact (uid, fc) match
+    # made the ramp a network-wide no-op, while the committed cube got booked as
+    # a phantom pipeline_only twin at the stale FC. Rule: if the merchant has
+    # started receiving at EXACTLY ONE site and none of their pipeline FCs match
+    # it, re-route the committed cube to that receiving site (where inventory is
+    # physically landing) and suppress the pipeline_only twin's EstimatedCube
+    # arrival at the stale FC (real WROs there still count). Multi-site merchants
+    # only ramp on an exact FC match (re-route would be ambiguous / could clobber
+    # a genuine expansion).
+    ramp_target_lookup: dict[tuple, float] = {}   # (uid, fc) -> committed cube at that fc
+    ramp_uid_total: dict[int, float] = {}         # uid -> total committed in window
+    ramp_rerouted_uids: set[int] = set()          # uids whose commitment re-routes to their stored site
     if NEW_LITE_PIPELINE_RAMP and pipeline_full is not None and not pipeline_full.empty:
         pf = pipeline_full.copy()
         pf["UserId"] = pd.to_numeric(pf["UserId"], errors="coerce").astype("Int64")
@@ -1261,9 +1308,32 @@ def build_projections(
                 & (pf["expected_arrival"] >= _lo) & (pf["expected_arrival"] <= _hi)
                 & (pf["_commit_cube"] > 0)
                 & (pf["_commit_cube"] <= RAMP_MAX_PE * RAMP_CUFT_PER_PE)
-                & pf["UserId"].notna() & pf["FulfillmentCenterId"].notna()]
+                & pf["UserId"].notna() & (pf["UserId"] > 0)
+                & pf["FulfillmentCenterId"].notna()]
+        ramp_uid_fcs: dict[int, set] = {}
         for (u, f), grp in pf.groupby(["UserId", "FulfillmentCenterId"]):
-            ramp_target_lookup[(u, f)] = float(grp["_commit_cube"].sum())
+            ui, fi = int(u), int(f)
+            ramp_target_lookup[(ui, fi)] = float(grp["_commit_cube"].sum())
+            ramp_uid_fcs.setdefault(ui, set()).add(fi)
+        # Per-uid totals are just the per-(uid, fc) sums re-aggregated; cap the
+        # total the same way as per-row commitments.
+        for (ui, _fi), v in ramp_target_lookup.items():
+            ramp_uid_total[ui] = min(ramp_uid_total.get(ui, 0.0) + v,
+                                     RAMP_MAX_PE * RAMP_CUFT_PER_PE)
+        # Storage topology for the committed uids only: which FCs do they already
+        # store at? cur's UserId/FulfillmentCenterId are Int64 and VolumeStored is
+        # numeric by construction (aggregate_current_state / attach_merchant_attrs).
+        _cs = cur[(cur["VolumeStored"] > 0)
+                  & cur["UserId"].isin(ramp_uid_total)
+                  & cur["FulfillmentCenterId"].notna()]
+        _stored_fcs = {int(u): set(g.astype(int))
+                       for u, g in _cs.groupby("UserId")["FulfillmentCenterId"]}
+        for ui in ramp_uid_total:
+            sfcs = _stored_fcs.get(ui, set())
+            if len(sfcs) == 1 and not (ramp_uid_fcs.get(ui, set()) & sfcs):
+                ramp_rerouted_uids.add(ui)
+        logger.info("new_lite ramp: %d (uid,fc) targets, %d uids, %d re-routed to actual receiving site",
+                    len(ramp_target_lookup), len(ramp_uid_total), len(ramp_rerouted_uids))
 
     type_names = list(dim_pkg["TypeName"])
     pallette_typename = next(
@@ -1391,6 +1461,12 @@ def build_projections(
             if arrival <= today_period:
                 arrival = future_months[0]
             est_cube = float(row.get("EstimatedCube") or 0.0)
+            # Suppress the phantom twin: this merchant's commitment was re-routed
+            # to the site where they actually started receiving (see the ramp
+            # re-routing rule above) — don't ALSO land it at the stale SF FC.
+            # Real scheduled WROs at this FC still count via wro_lookup below.
+            if pd.notna(uid) and int(uid) in ramp_rerouted_uids:
+                est_cube = 0.0
             spm = float(row.get("SPM") or 0.0)
             upo = float(row.get("UPO") or 0.0)
             steady_out = max(spm * upo, 0)
@@ -1583,10 +1659,19 @@ def build_projections(
         # committed pipeline cube for a barely-arrived new_lite merchant. Stays 0
         # unless the commitment materially exceeds what they've already received.
         ramp_cube = 0.0
-        if bucket == "new_lite" and start_vol > 0:
-            _rc = ramp_target_lookup.get((uid, fc), 0.0)
-            if _rc > start_vol:
+        ramp_rerouted = False
+        if bucket == "new_lite" and start_vol > 0 and pd.notna(uid) and pd.notna(fc):
+            _ui, _fi = int(uid), int(fc)
+            _rc = ramp_target_lookup.get((_ui, _fi), 0.0)   # exact FC match
+            _via_reroute = _rc <= 0 and _ui in ramp_rerouted_uids
+            if _via_reroute:                                # stale-FC commitment → re-route here
+                _rc = ramp_uid_total.get(_ui, 0.0)
+            if _rc > start_vol:                             # only flag when the ramp actually applies
                 ramp_cube = _rc
+                ramp_rerouted = _via_reroute
+                logger.info("  ramp: uid=%s %s committed=%.0f cuft (%.0f PE) vs stored=%.0f cuft%s",
+                            _ui, row.get("SiteName"), ramp_cube, ramp_cube / RAMP_CUFT_PER_PE,
+                            start_vol, " [re-routed]" if ramp_rerouted else "")
         # Pick the basis for the volume cap: stored cube for active merchants,
         # EstimatedCube for pipeline_only (who start at 0 and ramp up via WRO).
         if bucket == "pipeline_only":
@@ -1665,13 +1750,6 @@ def build_projections(
         # or 0.0` returns NaN because NaN is truthy in Python's `or`. Left
         # untreated, this breaks the proportional-growth allocator below
         # (sum-with-NaN = NaN → falls into the all-Pallette fallback).
-        def _loc_val(v) -> float:
-            if v is None: return 0.0
-            try:
-                f = float(v)
-                return f if f == f else 0.0  # NaN guard
-            except (TypeError, ValueError):
-                return 0.0
         cur_locs = {t: _loc_val(row.get(t)) for t in type_names}
         # Pipeline-only seed (2026-06): pipeline merchants only have SPM, SKUs,
         # and ONE pallet count (Exp_Pallet_Locs) in the merchant_pipeline sheet
@@ -1824,9 +1902,19 @@ def build_projections(
             # a recent committed pipeline arrival rather than their thin receipt.
             "pipeline_ramped":      bool(ramp_cube > 0),
             "ramp_committed_cuft":  round(ramp_cube, 1),
+            "ramp_rerouted":        bool(ramp_rerouted),
         }
         for t in type_names:
             rec[f"current_{t}"] = round(cur_locs.get(t, 0.0), 1)
+
+        # Reachable-locs projection (2026-07, user ask): merchant's current
+        # reachable share scaled by projected total locations. New footprints
+        # (pipeline_only / zero-loc merchants) default to fully reachable until
+        # data says otherwise. Site-level Reach Fill % divides the rollup of
+        # this by the site's Total_reachable_locs from the historical sheet.
+        _tl = _loc_val(row.get("TotalLocations"))
+        _rl = _loc_val(row.get("ReachableLocations"))
+        reach_ratio = (_rl / _tl) if _tl > 0 else 1.0
 
         for fm in future_months:
             label = fm.strftime("%b %Y")
@@ -1836,12 +1924,29 @@ def build_projections(
             rec[f"Vol Cuft {label}"]   = round(vol_series[fm], 1)
             for t in type_names:
                 rec[f"{t} {label}"] = round(loc_series[fm].get(t, 0.0), 1)
+            rec[f"Reach Locs {label}"] = round(
+                sum(loc_series[fm].values()) * reach_ratio, 1)
         rows_out.append(rec)
 
     return pd.DataFrame(rows_out)
 
 
 # ─── Rollups ────────────────────────────────────────────────────────────────
+
+# Per-month metric columns beyond the loc types. site_rollup and _melt_to_long
+# both iterate THIS dict, so a new projected metric is registered here once
+# instead of hand-enumerating it in every consumer (a missed spot fails
+# silently — the column just vanishes from site_mom). Value = the wide-frame
+# column holding the metric's "Now" snapshot, or None for flows that are 0 at
+# Now. (region_rollup needs nothing: it sums all non-key columns dynamically.)
+MONTH_METRICS: dict[str, str | None] = {
+    "In Units":   None,
+    "Out Units":  None,
+    "Vol Cuft":   "VolumeStored",
+    "Reach Locs": "ReachableLocations",
+}
+DELTA_METRICS = ["Vol Cuft", "Reach Locs"]  # emit a Δ column (plus every loc type)
+
 
 def site_rollup(merchant_proj: pd.DataFrame, type_names: list[str],
                 future_months: list[pd.Period]) -> pd.DataFrame:
@@ -1850,7 +1955,7 @@ def site_rollup(merchant_proj: pd.DataFrame, type_names: list[str],
     sum_cols += [f"current_{t}" for t in type_names]
     for fm in future_months:
         label = fm.strftime("%b %Y")
-        sum_cols += [f"In Units {label}", f"Out Units {label}", f"Vol Cuft {label}"]
+        sum_cols += [f"{m} {label}" for m in MONTH_METRICS]
         sum_cols += [f"{t} {label}" for t in type_names]
     agg = {c: "sum" for c in sum_cols if c in merchant_proj.columns}
     out = merchant_proj.groupby(keys, dropna=False, as_index=False).agg(agg)
@@ -1888,27 +1993,27 @@ def _melt_to_long(
     read changes without spreading across 140 columns."""
     rows: list[dict[str, Any]] = []
     for _, r in wide_df.iterrows():
-        # Snapshot row (current month) — use current_* and VolumeStored as starting state
+        # Snapshot row (current month) — MONTH_METRICS maps each metric to its
+        # current-state source column (None → 0 flow at Now); loc types come
+        # from current_*.
         snap = {c: r.get(c) for c in id_cols}
         snap["Month"] = snapshot_label
-        snap["In Units"]   = 0
-        snap["Out Units"]  = 0
         snap["Out Source"] = ""   # "Now" is current state — no projection source applicable
-        snap["Vol Cuft"]   = float(r.get("VolumeStored") or 0)
+        for m, src in MONTH_METRICS.items():
+            snap[m] = _loc_val(r.get(src)) if src else 0
         for t in type_names:
-            snap[t] = float(r.get(f"current_{t}", 0) or 0)
+            snap[t] = _loc_val(r.get(f"current_{t}", 0))
         rows.append(snap)
         # Future month rows
         for fm in future_months:
             label = fm.strftime("%b %Y")
             rec = {c: r.get(c) for c in id_cols}
             rec["Month"]      = label
-            rec["In Units"]   = float(r.get(f"In Units {label}", 0) or 0)
-            rec["Out Units"]  = float(r.get(f"Out Units {label}", 0) or 0)
             rec["Out Source"] = str(r.get(f"Out Source {label}", "") or "")
-            rec["Vol Cuft"]   = float(r.get(f"Vol Cuft {label}", 0) or 0)
+            for m in MONTH_METRICS:
+                rec[m] = _loc_val(r.get(f"{m} {label}", 0))
             for t in type_names:
-                rec[t] = float(r.get(f"{t} {label}", 0) or 0)
+                rec[t] = _loc_val(r.get(f"{t} {label}", 0))
             rows.append(rec)
 
     df = pd.DataFrame(rows)
@@ -1924,7 +2029,7 @@ def _melt_to_long(
 
     # MoM deltas (Δ vs prior month for the same id-group)
     grp = df.groupby(id_cols, dropna=False, sort=False)
-    for col in ["Vol Cuft"] + type_names:
+    for col in DELTA_METRICS + type_names:
         df[f"Δ {col}"] = grp[col].diff().fillna(0).round(1)
     df["Net Units"] = (df["In Units"] - df["Out Units"]).round(0)
     df = df.drop(columns="_order")
@@ -1951,7 +2056,9 @@ def write_xlsx(
     type_names: list[str],
     future_months: list[pd.Period],
     snapshot_date: str,
+    reach_cap: dict[str, float] | None = None,
 ) -> None:
+    reach_cap = reach_cap or {}
     OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     meta = pd.DataFrame([
@@ -1999,6 +2106,15 @@ def write_xlsx(
          " (cube footprints from historical.sql, NOT DIM_PackageType.PEConversionFactor"
          " which is in PEs, not cu ft)."
          " New SKUs: 1 bin or shelf each at merchant's current ratio (default bin)."],
+        ["Reach Locs / Reach Fill %",
+         "Reach Locs = projected occupied reachable locations (merchant's current"
+         " reachable share × projected total locs; new footprints assumed fully"
+         " reachable). Site Reach Fill % = Reach Locs ÷ Total_reachable_locs at"
+         " the latest weekstart in the historical sheet (dashboard Loc Fill Rate"
+         " % denominator). Sites missing from historical show blank."],
+        ["SKUs (merchant_mom)",
+         "Current true_dist_SKUs carried FLAT across months — not projected;"
+         " no honest forward SKU signal without merchant forecasts."],
         ["DIM_PackageType columns", ", ".join(type_names)],
         ["Excluded UserIds", str(sorted(EXCLUDED_USERIDS))],
     ], columns=["field", "value"])
@@ -2020,19 +2136,39 @@ def write_xlsx(
     )
     merchant_mom = _melt_to_long(
         merchant_proj,
-        ["Region", "Code", "SiteName", "UserId", "CompanyName", "bucket"],
+        # SKUs rides along as an id col: current snapshot carried flat across
+        # months (deliberately NOT projected — no honest forward SKU signal
+        # without merchant forecasts; committed-WRO SKU counts mix restocks
+        # with new SKUs and would overstate).
+        ["Region", "Code", "SiteName", "UserId", "CompanyName", "bucket", "SKUs"],
         type_names, future_months, snapshot_label,
     )
+
+    # Reach Fill % (site_mom): reachable-locs rollup ÷ the site's reachable
+    # capacity (see load_reach_capacity). Sites absent from historical (new
+    # launches) get NaN → blank in Excel. NOTE: this is a build-time value; the
+    # normalize step rescales merchant_mom without touching site_mom, so on the
+    # post-chain workbook recompute it as Σ merchant_mom["Reach Locs"] ÷ the
+    # reach_capacity sheet (same rule as the GlidePath-Pivot staleness lesson).
+    if reach_cap and "Reach Locs" in site_mom.columns:
+        _capser = site_mom["SiteName"].map(reach_cap)
+        site_mom["Reach Fill %"] = (100.0 * site_mom["Reach Locs"] / _capser).round(1)
 
     # Preserve any user-added sheets (e.g. a hand-built pivot on "Sheet1") by
     # opening in append mode when the workbook already exists. `if_sheet_exists
     # ="replace"` swaps just our generated sheets, leaving foreign sheets
     # untouched. Pivot tables survive openpyxl's round-trip in 3.0+, but you
     # may need "Refresh All" in Excel after the rebuild.
+    # Tiny reference sheet so downstream consumers (normalize/overlay scripts,
+    # Network Planner) can RECOMPUTE Reach Fill % after rescaling merchant_mom
+    # instead of trusting the build-time site_mom column.
+    reach_cap_df = pd.DataFrame(sorted(reach_cap.items()),
+                                columns=["SiteName", "Total_reachable_locs"])
+
     GENERATED_SHEETS = [
         "readme", "bucket_counts", "acu_per_site",
         "region_summary", "site_summary",
-        "site_mom", "merchant_mom", "export",
+        "site_mom", "merchant_mom", "export", "reach_capacity",
     ]
     writer_kwargs: dict[str, Any] = (
         {"mode": "a", "if_sheet_exists": "replace"}
@@ -2047,6 +2183,7 @@ def write_xlsx(
         site_mom.to_excel(xw,       sheet_name="site_mom",       index=False)
         merchant_mom.to_excel(xw,   sheet_name="merchant_mom",   index=False)
         merchant_proj.to_excel(xw,  sheet_name="export",         index=False)
+        reach_cap_df.to_excel(xw,   sheet_name="reach_capacity", index=False)
 
         wb = xw.book
         header_fill = PatternFill("solid", fgColor="1F2937")
@@ -2063,7 +2200,7 @@ def write_xlsx(
                         ("acu_per_site", acu_summary),
                         ("region_summary", region_df), ("site_summary", site_df),
                         ("site_mom", site_mom), ("merchant_mom", merchant_mom),
-                        ("export", merchant_proj)]:
+                        ("export", merchant_proj), ("reach_capacity", reach_cap_df)]:
             _autosize(wb[sn], dfp)
 
 
@@ -2146,7 +2283,8 @@ def main() -> int:
     logger.info("Rollups: %d sites, %d regions", len(site_df), len(region_df))
 
     # 5. Write
-    write_xlsx(proj, site_df, region_df, bsum, type_names, future_months, snapshot_date)
+    write_xlsx(proj, site_df, region_df, bsum, type_names, future_months,
+               snapshot_date, reach_cap=load_reach_capacity())
     logger.info("Wrote %s", OUTPUT_PATH)
     return 0
 

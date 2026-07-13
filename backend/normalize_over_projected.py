@@ -67,8 +67,10 @@ xl = _open(SRC)
 sheets = {sn: pd.read_excel(xl, sheet_name=sn) for sn in xl.sheet_names}
 mm = sheets["merchant_mom"]
 
-# Force scalable cols to float
-SCALE_BASE = ["In Units","Out Units","Vol Cuft","PE","Net Units"] + list(PE_FACTOR.keys())
+# Force scalable cols to float. "Reach Locs" is loc-derived, so a capped
+# merchant's reachable locs must scale down with everything else (presence-
+# guarded below — no-ops on older files without the column).
+SCALE_BASE = ["In Units","Out Units","Vol Cuft","PE","Net Units","Reach Locs"] + list(PE_FACTOR.keys())
 DELTA_COLS = [f"Δ {c}" for c in SCALE_BASE if f"Δ {c}" in mm.columns]
 SCALE_COLS = [c for c in SCALE_BASE + DELTA_COLS if c in mm.columns]
 for c in SCALE_COLS:
