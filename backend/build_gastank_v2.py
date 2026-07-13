@@ -144,6 +144,10 @@ INVENTORY_FLOOR_AT_CURRENT = True
 # (they'd need a manual look — e.g. a 6,001-PE row on a merchant who received 117).
 # This reuses INVENTORY_FLOOR_AT_CURRENT's LEVEL clamp, so it never double-counts
 # the existing pipeline-inbound layer (that layer is additive; this is max()).
+# Stale SF destinations are corrected up front by resolve_pipeline_sites() —
+# applied once in main() over the raw pipeline frame, so every consumer
+# (pipeline_only extraction, committed-inbound aggregation, ramp targets) sees
+# the same corrected FC — and the ramp itself is a plain exact (uid, fc) match.
 NEW_LITE_PIPELINE_RAMP    = True
 RAMP_LOOKBACK_DAYS        = 60     # arrival up to 60d past still counts as "arriving now"
 RAMP_WINDOW_FUTURE_DAYS   = 60     # ...and up to 60d ahead
@@ -822,6 +826,102 @@ def attach_merchant_attrs(
     return out
 
 
+# ─── Pipeline site resolution (stale-SF-FC correction) ──────────────────────
+
+def resolve_pipeline_sites(pipeline: pd.DataFrame, cur: pd.DataFrame) -> pd.DataFrame:
+    """Rewrite stale Salesforce FCs on pipeline rows to the actually-receiving site.
+
+    SITE RE-ROUTING (2026-07-06, validated; hoisted to source-frame level
+    2026-07-13): for partially-arrived merchants the SF pipeline row's FC is
+    almost always the STALE pre-pivot site (e.g. uid 411549 stores at DFW-12,
+    pipeline says LAS-1). A row is re-routed when ALL of:
+      - expected_arrival within [today − RAMP_LOOKBACK_DAYS, today +
+        RAMP_WINDOW_FUTURE_DAYS] — the "arriving now" window; stale rows
+        outside it stay put (they're phantom-filtered downstream),
+      - committed cube = max(EstimatedCube, PEs × RAMP_CUFT_PER_PE) in
+        (0, RAMP_MAX_PE × RAMP_CUFT_PER_PE] — implausibly large commitments
+        need a manual look, don't relocate them onto a real site,
+      - the merchant stores (VolumeStored > 0) at EXACTLY ONE site, and
+      - NONE of the merchant's in-window pipeline FCs match that site
+        (multi-site merchants / any exact match = ambiguous, could be a
+        genuine expansion — leave untouched).
+    Rewrites FulfillmentCenterId + SiteName and sets `rerouted=True` on those
+    rows (all other rows get `rerouted=False`).
+
+    Called ONCE in main(), before ANY consumer reads the frame, so the
+    correction propagates everywhere without special-casing: the stale-FC
+    pipeline_only twin dies in extract_pipeline_only's current-state filter
+    (the corrected (uid, SiteName) now matches current_state), committed
+    inbound (aggregate_pipeline_arrivals_by_month) books at the receiving
+    site, the new_lite ramp target keys exactly on (uid, fc), and the uid's
+    OTHER rows — e.g. a genuine far-future commitment at a third FC — keep
+    their stated destination and their EstimatedCube.
+    """
+    out = pipeline.copy()
+    out["rerouted"] = False
+    if not NEW_LITE_PIPELINE_RAMP or out.empty or cur is None or cur.empty:
+        return out
+
+    uid_n = pd.to_numeric(out["UserId"], errors="coerce")
+    fc_n = pd.to_numeric(out["FulfillmentCenterId"], errors="coerce")
+    est = pd.to_numeric(out["EstimatedCube"], errors="coerce").fillna(0.0)
+    pes = (pd.to_numeric(out["PEs"], errors="coerce").fillna(0.0)
+           if "PEs" in out.columns else pd.Series(0.0, index=out.index))
+    arrival = pd.to_datetime(out["expected_arrival"], errors="coerce")
+    lo = pd.Timestamp(datetime.today().date()) - pd.Timedelta(days=RAMP_LOOKBACK_DAYS)
+    hi = pd.Timestamp(datetime.today().date()) + pd.Timedelta(days=RAMP_WINDOW_FUTURE_DAYS)
+    commit = np.maximum(est, pes * RAMP_CUFT_PER_PE)
+    eligible = (arrival.notna() & (arrival >= lo) & (arrival <= hi)
+                & (commit > 0) & (commit <= RAMP_MAX_PE * RAMP_CUFT_PER_PE)
+                & uid_n.notna() & (uid_n > 0) & fc_n.notna())
+    if not eligible.any():
+        return out
+
+    # Storage topology for the in-window uids: which sites do they already
+    # store at? cur's UserId/FulfillmentCenterId are Int64 and VolumeStored is
+    # numeric by construction (aggregate_current_state / attach_merchant_attrs).
+    elig_uids = {int(u) for u in uid_n[eligible]}
+    cs = cur[(cur["VolumeStored"] > 0)
+             & cur["UserId"].isin(elig_uids)
+             & cur["FulfillmentCenterId"].notna()
+             & cur["SiteName"].notna()]
+    single_site: dict[int, tuple[int, str]] = {}   # uid -> (fc, site) when exactly one
+    for u, g in cs.groupby("UserId"):
+        fcs = set(g["FulfillmentCenterId"].astype(int))
+        if len(fcs) == 1:
+            fc_i = next(iter(fcs))
+            single_site[int(u)] = (fc_i, str(g["SiteName"].iloc[0]))
+
+    # uid -> set of in-window pipeline FCs (the re-route decision set)
+    uid_fcs: dict[int, set[int]] = {}
+    for u, f in zip(uid_n[eligible], fc_n[eligible]):
+        uid_fcs.setdefault(int(u), set()).add(int(f))
+    reroute_to = {u: dest for u, dest in single_site.items()
+                  if dest[0] not in uid_fcs.get(u, set())}
+    if not reroute_to:
+        return out
+
+    n_rows, hit_uids = 0, set()
+    for idx in out.index[eligible]:
+        u = int(uid_n.at[idx])
+        dest = reroute_to.get(u)
+        if dest is None:
+            continue
+        fc_new, site_new = dest
+        logger.info("pipeline site-resolve: uid=%d %s (FC %s) -> %s (FC %d), "
+                    "arrival=%s, commit=%.0f cuft",
+                    u, out.at[idx, "SiteName"], out.at[idx, "FulfillmentCenterId"],
+                    site_new, fc_new, arrival.at[idx].date(), commit.at[idx])
+        out.at[idx, "FulfillmentCenterId"] = fc_new
+        out.at[idx, "SiteName"] = site_new
+        out.at[idx, "rerouted"] = True
+        n_rows += 1
+        hit_uids.add(u)
+    logger.info("pipeline site-resolve: %d row(s) across %d uid(s) re-routed "
+                "to their receiving site", n_rows, len(hit_uids))
+    return out
+
+
 # ─── Pipeline-only universe (merchants not in current_state) ────────────────
 
 def extract_pipeline_only(
@@ -1276,22 +1376,12 @@ def build_projections(
     # cube per (UserId, FC) for pipeline rows arriving in the recent window. Robust
     # committed = max(EstimatedCube, PEs × RAMP_CUFT_PER_PE); implausibly large
     # commitments (> RAMP_MAX_PE) are dropped. Applied later as a level FLOOR, so
-    # it's disjoint-safe with the additive pipeline_lookup above.
-    #
-    # SITE RE-ROUTING (2026-07-06, validated): for partially-arrived merchants the
-    # SF pipeline row's FC is almost always the STALE pre-pivot site (e.g. uid
-    # 411549 stores at DFW-12, pipeline says LAS-1) — an exact (uid, fc) match
-    # made the ramp a network-wide no-op, while the committed cube got booked as
-    # a phantom pipeline_only twin at the stale FC. Rule: if the merchant has
-    # started receiving at EXACTLY ONE site and none of their pipeline FCs match
-    # it, re-route the committed cube to that receiving site (where inventory is
-    # physically landing) and suppress the pipeline_only twin's EstimatedCube
-    # arrival at the stale FC (real WROs there still count). Multi-site merchants
-    # only ramp on an exact FC match (re-route would be ambiguous / could clobber
-    # a genuine expansion).
+    # it's disjoint-safe with the additive pipeline_lookup above. Stale SF FCs
+    # were already corrected by resolve_pipeline_sites() in main() (rows carry a
+    # `rerouted` flag), so a plain exact (uid, fc) match lands the target at the
+    # site actually receiving.
     ramp_target_lookup: dict[tuple, float] = {}   # (uid, fc) -> committed cube at that fc
-    ramp_uid_total: dict[int, float] = {}         # uid -> total committed in window
-    ramp_rerouted_uids: set[int] = set()          # uids whose commitment re-routes to their stored site
+    ramp_rerouted_pairs: set[tuple] = set()       # (uid, fc) pairs fed by re-routed rows
     if NEW_LITE_PIPELINE_RAMP and pipeline_full is not None and not pipeline_full.empty:
         pf = pipeline_full.copy()
         pf["UserId"] = pd.to_numeric(pf["UserId"], errors="coerce").astype("Int64")
@@ -1310,30 +1400,13 @@ def build_projections(
                 & (pf["_commit_cube"] <= RAMP_MAX_PE * RAMP_CUFT_PER_PE)
                 & pf["UserId"].notna() & (pf["UserId"] > 0)
                 & pf["FulfillmentCenterId"].notna()]
-        ramp_uid_fcs: dict[int, set] = {}
         for (u, f), grp in pf.groupby(["UserId", "FulfillmentCenterId"]):
             ui, fi = int(u), int(f)
             ramp_target_lookup[(ui, fi)] = float(grp["_commit_cube"].sum())
-            ramp_uid_fcs.setdefault(ui, set()).add(fi)
-        # Per-uid totals are just the per-(uid, fc) sums re-aggregated; cap the
-        # total the same way as per-row commitments.
-        for (ui, _fi), v in ramp_target_lookup.items():
-            ramp_uid_total[ui] = min(ramp_uid_total.get(ui, 0.0) + v,
-                                     RAMP_MAX_PE * RAMP_CUFT_PER_PE)
-        # Storage topology for the committed uids only: which FCs do they already
-        # store at? cur's UserId/FulfillmentCenterId are Int64 and VolumeStored is
-        # numeric by construction (aggregate_current_state / attach_merchant_attrs).
-        _cs = cur[(cur["VolumeStored"] > 0)
-                  & cur["UserId"].isin(ramp_uid_total)
-                  & cur["FulfillmentCenterId"].notna()]
-        _stored_fcs = {int(u): set(g.astype(int))
-                       for u, g in _cs.groupby("UserId")["FulfillmentCenterId"]}
-        for ui in ramp_uid_total:
-            sfcs = _stored_fcs.get(ui, set())
-            if len(sfcs) == 1 and not (ramp_uid_fcs.get(ui, set()) & sfcs):
-                ramp_rerouted_uids.add(ui)
-        logger.info("new_lite ramp: %d (uid,fc) targets, %d uids, %d re-routed to actual receiving site",
-                    len(ramp_target_lookup), len(ramp_uid_total), len(ramp_rerouted_uids))
+            if "rerouted" in grp.columns and bool(grp["rerouted"].fillna(False).any()):
+                ramp_rerouted_pairs.add((ui, fi))
+        logger.info("new_lite ramp: %d (uid,fc) targets, %d fed by re-routed pipeline rows",
+                    len(ramp_target_lookup), len(ramp_rerouted_pairs))
 
     type_names = list(dim_pkg["TypeName"])
     pallette_typename = next(
@@ -1461,12 +1534,6 @@ def build_projections(
             if arrival <= today_period:
                 arrival = future_months[0]
             est_cube = float(row.get("EstimatedCube") or 0.0)
-            # Suppress the phantom twin: this merchant's commitment was re-routed
-            # to the site where they actually started receiving (see the ramp
-            # re-routing rule above) — don't ALSO land it at the stale SF FC.
-            # Real scheduled WROs at this FC still count via wro_lookup below.
-            if pd.notna(uid) and int(uid) in ramp_rerouted_uids:
-                est_cube = 0.0
             spm = float(row.get("SPM") or 0.0)
             upo = float(row.get("UPO") or 0.0)
             steady_out = max(spm * upo, 0)
@@ -1658,17 +1725,16 @@ def build_projections(
         # New_lite partial-arrival ramp target (see NEW_LITE_PIPELINE_RAMP): the
         # committed pipeline cube for a barely-arrived new_lite merchant. Stays 0
         # unless the commitment materially exceeds what they've already received.
+        # Plain exact (uid, fc) match — stale SF FCs were corrected up front by
+        # resolve_pipeline_sites(), so re-routed commitments already key here.
         ramp_cube = 0.0
         ramp_rerouted = False
         if bucket == "new_lite" and start_vol > 0 and pd.notna(uid) and pd.notna(fc):
             _ui, _fi = int(uid), int(fc)
-            _rc = ramp_target_lookup.get((_ui, _fi), 0.0)   # exact FC match
-            _via_reroute = _rc <= 0 and _ui in ramp_rerouted_uids
-            if _via_reroute:                                # stale-FC commitment → re-route here
-                _rc = ramp_uid_total.get(_ui, 0.0)
+            _rc = ramp_target_lookup.get((_ui, _fi), 0.0)
             if _rc > start_vol:                             # only flag when the ramp actually applies
                 ramp_cube = _rc
-                ramp_rerouted = _via_reroute
+                ramp_rerouted = (_ui, _fi) in ramp_rerouted_pairs
                 logger.info("  ramp: uid=%s %s committed=%.0f cuft (%.0f PE) vs stored=%.0f cuft%s",
                             _ui, row.get("SiteName"), ramp_cube, ramp_cube / RAMP_CUFT_PER_PE,
                             start_vol, " [re-routed]" if ramp_rerouted else "")
@@ -2253,8 +2319,14 @@ def main() -> int:
     logger.info("Current state: %d (Site, UserId) rows; snapshot=%s",
                 len(cur), snapshot_date)
 
+    # 1.5 Resolve pipeline destinations ONCE, before any consumer reads the
+    #     frame (extract_pipeline_only, aggregate_pipeline_arrivals_by_month,
+    #     the new_lite ramp targets). Stale SF FCs on arriving-now rows get
+    #     rewritten to the site actually receiving — see the docstring.
+    pipeline = resolve_pipeline_sites(sheets["merchant_pipeline"], cur)
+
     # 2. Pipeline-only merchants
-    pipeline_only = extract_pipeline_only(sheets["merchant_pipeline"], cur, dim_pkg)
+    pipeline_only = extract_pipeline_only(pipeline, cur, dim_pkg)
     pipeline_only = attach_merchant_attrs(pipeline_only, sheets["merchant_dim"], universe,
                                             dim_user_names=dim_user_names, site_plan=site_plan,
                                             prefix_region_map=prefix_region_map)
@@ -2264,7 +2336,7 @@ def main() -> int:
     proj = build_projections(
         cur, pipeline_only,
         inbound, outbound,
-        sheets["merchant_pipeline"], sheets["inbound_wro"],
+        pipeline, sheets["inbound_wro"],
         dim_pkg, future_months,
         unit_forecast_lookup=unit_forecast_lookup,
     )
