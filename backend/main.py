@@ -150,6 +150,56 @@ app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)
 # Serve the frontend folder as static files at /static
 app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
 
+# Serve extracted 3D-warehouse assets (model JSON + floor/minimap textures)
+# consumed by /static/warehouse3d.html
+_W3D_DIR = BASE_DIR / "data" / "warehouse3d"
+if _W3D_DIR.exists():
+    app.mount("/w3d-data", StaticFiles(directory=str(_W3D_DIR)), name="w3d-data")
+
+# ── Smoketree 3D model: self-contained single-file viewer + view log ─────────
+# Exported bundle (Three.js + model JSON + textures inlined) lives in
+# data/reports/. Served via an explicit route (not the static mount) so every
+# open is appended to views.jsonl — who/when tracking the artifact host can't do.
+_SMOKETREE_3D_FILE = BASE_DIR / "data" / "reports" / "smoketree_3d.html"
+_SMOKETREE_3D_LOG = BASE_DIR / "data" / "reports" / "smoketree_3d_views.jsonl"
+
+
+@app.get("/smoketree-3d", include_in_schema=False)
+def serve_smoketree_3d(request: Request):
+    import json as _json
+    if not _SMOKETREE_3D_FILE.exists():
+        raise HTTPException(404, "smoketree_3d.html not found in data/reports/")
+    try:
+        with open(_SMOKETREE_3D_LOG, "a", encoding="utf-8") as f:
+            f.write(_json.dumps({
+                "ts": datetime.now().isoformat(timespec="seconds"),
+                "ip": request.client.host if request.client else None,
+                "ua": request.headers.get("user-agent", "")[:200],
+            }) + "\n")
+    except OSError as e:
+        logger.warning("smoketree-3d view log write failed: %s", e)
+    return FileResponse(_SMOKETREE_3D_FILE, media_type="text/html")
+
+
+@app.get("/api/smoketree-3d/views")
+def smoketree_3d_views():
+    """View log for the served 3D model: total hits + per-IP counts + recent opens."""
+    import json as _json
+    if not _SMOKETREE_3D_LOG.exists():
+        return {"total": 0, "by_ip": {}, "recent": []}
+    hits = []
+    with open(_SMOKETREE_3D_LOG, encoding="utf-8") as f:
+        for line in f:
+            try:
+                hits.append(_json.loads(line))
+            except ValueError:
+                continue
+    by_ip: dict[str, int] = {}
+    for h in hits:
+        ip = h.get("ip") or "unknown"
+        by_ip[ip] = by_ip.get(ip, 0) + 1
+    return {"total": len(hits), "by_ip": by_ip, "recent": hits[-20:]}
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # INTERNAL HELPERS
