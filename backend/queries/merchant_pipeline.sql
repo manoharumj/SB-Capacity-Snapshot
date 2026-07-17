@@ -275,8 +275,10 @@ GROUP BY
 
 -- ─────────────────────────────────────────────────────────────────────────────
 -- 4. Salesforce opportunity data — sourced from raw SF tables
---    PE fix: COALESCE(NULLIF(NumberofPalletsSentinFirstWRO, 0), PalletsonHand, 0)
---    so merchants with only PalletsonHand populated are no longer zero.
+--    PE fix (v3): pallets = MAX(NumberofPalletsSentinFirstWRO, PalletsonHand).
+--    First-WRO alone sizes the first truck, not the merchant (DIV Brands: 150
+--    first-WRO vs 1,500 on hand — 10× under); on-hand alone misses merchants
+--    where only the WRO field is populated. Max covers both.
 --    Extra fields: IMName, AEName, SFNCapabilities, peak data, IPPBilling, Probability.
 -- ─────────────────────────────────────────────────────────────────────────────
 IF OBJECT_ID('tempdb.dbo.#sfoppdata') IS NOT NULL DROP TABLE #sfoppdata;
@@ -298,13 +300,19 @@ WITH sf_raw AS (
         -- Part C exclusion join (c3.Region = e3.Region) correctly deduplicates
         -- merchants who have both a JIRA ticket and an SF opp for the same region
         -- stored with different label variants (e.g. SF 'West' vs JIRA 'West Coast').
+        -- CRITICAL: Part A's SF join is UserId AND Region — SF's spaced spellings
+        -- ('North East'/'South East'/'South West') can never equal the access-side
+        -- labels ('Northeast'/'Southeast'/'Southwest'), which silently dropped ALL
+        -- SF opp data for FC-assigned merchants in those regions (found via DIV
+        -- Brands @ EWR-9, 2026-07-15). Multi-select strings ('North East;West
+        -- Coast') still pass through unmapped — known residual gap.
         CASE
             WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('West Region','West')                          THEN 'West Coast'
             WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Netherlands','Poland')                        THEN 'Europe'
             WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Midwest Region')                              THEN 'Midwest'
-            WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Northeast Region')                            THEN 'Northeast'
-            WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Southeast Region')                            THEN 'Southeast'
-            WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Southwest Region')                            THEN 'Southwest'
+            WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Northeast Region','North East')               THEN 'Northeast'
+            WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Southeast Region','South East')               THEN 'Southeast'
+            WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Southwest Region','South West')               THEN 'Southwest'
             WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Canada','Toronto(CA)','Vancouver(CA)')        THEN 'Canada'
             ELSE TRY_CAST(o.Region_s__c AS NVARCHAR(200))
         END                                                                 AS [Region],
@@ -313,31 +321,38 @@ WITH sf_raw AS (
         -- Without it, NULLIF / SUM / * arithmetic throw 8114 (varchar→float).
         COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0)              AS [SKUs],
         COALESCE(TRY_CAST(o.Shipments_Per_Month__c AS FLOAT), 0)           AS [SPM],
-        -- PE fix (v2): max(SKUs, pallets) with 550-cap guard.
-        -- Catches 0-PE merchants who have SKU data: if max(SKUs, PEs) <= 550 use
-        -- whichever is larger; if > 550 trust PEs if non-zero, else estimate SKUs/5.
+        -- PE fix (v3): pallets = MAX(first-WRO pallets, pallets-on-hand), then
+        -- max(SKUs, pallets) with the 550-cap guard: if max(SKUs, pallets) <= 550
+        -- use whichever is larger; if > 550 trust pallets if non-zero, else
+        -- estimate SKUs/5. First-WRO-first (v2) sized merchants to the first
+        -- truck, not the inventory position (DIV Brands: 150 vs 1,500 on hand).
         -- Uses CASE WHEN instead of GREATEST() for Synapse Dedicated Pool compatibility.
         CASE
-            WHEN (CASE WHEN COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0)
-                              >= COALESCE(NULLIF(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0),
-                                         TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
+            WHEN (CASE WHEN COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0) >= COALESCE(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0)
+                        AND COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0) >= COALESCE(TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
                        THEN COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0)
-                       ELSE COALESCE(NULLIF(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0),
-                                     TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
+                       WHEN COALESCE(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0)
+                              >= COALESCE(TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
+                       THEN COALESCE(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0)
+                       ELSE COALESCE(TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
                   END) > 550
             THEN CASE
-                    WHEN COALESCE(NULLIF(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0),
-                                  TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0) > 0
-                    THEN COALESCE(NULLIF(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0),
-                                  TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
+                    WHEN COALESCE(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0) > 0
+                      OR COALESCE(TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0) > 0
+                    THEN CASE WHEN COALESCE(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0)
+                                     >= COALESCE(TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
+                              THEN COALESCE(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0)
+                              ELSE COALESCE(TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
+                         END
                     ELSE COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0) / 5
                  END
-            ELSE CASE WHEN COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0)
-                              >= COALESCE(NULLIF(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0),
-                                         TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
+            ELSE CASE WHEN COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0) >= COALESCE(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0)
+                       AND COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0) >= COALESCE(TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
                       THEN COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0)
-                      ELSE COALESCE(NULLIF(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0),
-                                    TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
+                      WHEN COALESCE(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0)
+                             >= COALESCE(TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
+                      THEN COALESCE(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0)
+                      ELSE COALESCE(TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
                  END
         END                                                                 AS [PEs],
         TRY_CAST(o.Backorder_Preorder_Quantity__c AS FLOAT)                 AS [BackorderQty],
@@ -823,34 +838,51 @@ FROM (
     -- One row per distinct opportunity for UserId=0 (not aggregated since no UserId to group on)
     SELECT
         o.Fulfillment_Center_s__c                                           AS [FCName],
-        o.Region_s__c                                                       AS [Region],
+        -- Same label normalization as sf_raw above (keep in sync).
+        CASE
+            WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('West Region','West')                          THEN 'West Coast'
+            WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Netherlands','Poland')                        THEN 'Europe'
+            WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Midwest Region')                              THEN 'Midwest'
+            WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Northeast Region','North East')               THEN 'Northeast'
+            WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Southeast Region','South East')               THEN 'Southeast'
+            WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Southwest Region','South West')               THEN 'Southwest'
+            WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Canada','Toronto(CA)','Vancouver(CA)')        THEN 'Canada'
+            ELSE TRY_CAST(o.Region_s__c AS NVARCHAR(200))
+        END                                                                 AS [Region],
         a.Name                                                              AS [CompanyName],
         o.Opportunity_Owner_Name__c                                         AS [AEName],
         b.firstname + ' ' + b.lastname                                      AS [IMName],
         o.StageName,
         o.Opportunity_Record_Type_Name__c                                   AS [RecordType],
         o.ForecastCategoryName                                              AS [ForecastCategoryName],
+        -- PE fix (v3): pallets = MAX(first-WRO, on-hand) — keep in sync with the
+        -- #sfoppdata PEs expression above.
         CASE
-            WHEN (CASE WHEN COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0)
-                              >= COALESCE(NULLIF(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0),
-                                         TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
+            WHEN (CASE WHEN COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0) >= COALESCE(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0)
+                        AND COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0) >= COALESCE(TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
                        THEN COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0)
-                       ELSE COALESCE(NULLIF(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0),
-                                     TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
+                       WHEN COALESCE(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0)
+                              >= COALESCE(TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
+                       THEN COALESCE(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0)
+                       ELSE COALESCE(TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
                   END) > 550
             THEN CASE
-                    WHEN COALESCE(NULLIF(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0),
-                                  TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0) > 0
-                    THEN COALESCE(NULLIF(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0),
-                                  TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
+                    WHEN COALESCE(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0) > 0
+                      OR COALESCE(TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0) > 0
+                    THEN CASE WHEN COALESCE(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0)
+                                     >= COALESCE(TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
+                              THEN COALESCE(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0)
+                              ELSE COALESCE(TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
+                         END
                     ELSE COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0) / 5
                  END
-            ELSE CASE WHEN COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0)
-                              >= COALESCE(NULLIF(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0),
-                                         TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
+            ELSE CASE WHEN COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0) >= COALESCE(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0)
+                       AND COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0) >= COALESCE(TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
                       THEN COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0)
-                      ELSE COALESCE(NULLIF(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0),
-                                    TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
+                      WHEN COALESCE(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0)
+                             >= COALESCE(TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
+                      THEN COALESCE(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0)
+                      ELSE COALESCE(TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
                  END
         END                                                                 AS [PEs],
         TRY_CAST(o.Shipments_Per_Month__c AS FLOAT)                        AS [SPM],
