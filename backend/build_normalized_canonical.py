@@ -137,6 +137,14 @@ def main() -> int:
             mm[dc] = grp[c].diff().fillna(0).round(1)
     mm = mm.drop(columns=["_o", "_pe"])
 
+    # Manual per-merchant flat overrides (team directive — see manual_overrides.py).
+    # Applied BEFORE the site_mom re-aggregation so site totals inherit it.
+    from backend.manual_overrides import flatten_flagged, MANUAL_FLAT_UIDS
+    mm, n_flat = flatten_flagged(mm)
+    if n_flat:
+        print(f"manual flat overrides: {n_flat} rows pinned at Now "
+              f"(uids: {sorted(MANUAL_FLAT_UIDS)})")
+
     # Rebuild site_mom's value columns from the SCALED merchant_mom (rather
     # than rescaling site_mom independently) so the two sheets stay coherent —
     # the known post-normalize staleness trap. Static id/meta cols pass through.

@@ -142,6 +142,15 @@ mm["_o"] = mm["Month"].map({m: i for i, m in enumerate(MONTHS)})
 mm = mm.sort_values(["UserId","SiteName","_o"]).reset_index(drop=True)
 mm["Δ PE"] = mm.groupby(["UserId","SiteName"])["PE"].diff().fillna(0).round(1)
 mm = mm.drop(columns="_o")
+
+# Manual per-merchant flat overrides (team directive — see backend/manual_overrides.py):
+# pins flagged merchants at their Now row across the horizon, independent of the
+# generic ratio-triggered cap above (which merchants under the 2.5x trigger escape).
+from backend.manual_overrides import flatten_flagged, MANUAL_FLAT_UIDS
+mm, _n_flat = flatten_flagged(mm)
+if _n_flat:
+    print(f"manual flat overrides: {_n_flat} rows pinned at Now (uids: {sorted(MANUAL_FLAT_UIDS)})", flush=True)
+
 sheets["merchant_mom"] = mm
 
 # ── Audit ──
