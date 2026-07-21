@@ -1,0 +1,304 @@
+"""MOMENTUM OVERLAY (report-only) — growth mirror of the inventory floor.
+
+The engine floor stops decliners melting below today's cube, but established
+merchants who are actually BUILDING often ride that same floor flat: the
+organic math wants to shrink them (derived inbound < forecast outbound), the
+floor rescues them to flat, and their +50-130%/26wk real growth never enters
+the plan (top-100 deep-dive: 26 merchants / 52K PE "model too bearish").
+
+This overlay re-projects those merchants from their OWN observed build rate:
+
+  eligibility  : bucket == established, no manual_flat, >= 26 wks history,
+                 both 13wk and 26wk OLS on-hand-cube trends positive,
+                 current cube >= MIN_CUFT
+  momentum path: vol[m] = model_now_vol + sum_k( slope_wk x 4.33 x DAMP^k )
+                 (26wk OLS slope, geometrically damped - growth fades)
+  guardrails   : MoM growth <= +12% (same MAX_MOM_GROWTH as the normalizer),
+                 total <= 2.5x Now (same RATIO_THRESH), and the overlay only
+                 LIFTS: final[m] = max(model[m], momentum[m]). Never lowers,
+                 so decliner-floor and bullish-side behavior are unchanged.
+  PE conversion: merchant's own current cuft/PE ratio; per-type detail is out
+                 of scope (engine convention would put growth into Pallette).
+
+In : data/gastank_v2_<date>_fully_normalized.xlsx  (model, capped+floored)
+     data/.gastank_v2_cache/merchant_fc_week.pkl   (actual weekly on-hand)
+Out: data/momentum_overlay_<date>.xlsx  (merchant grain, site rollup, summary)
+
+Engine untouched. Run after each full refresh to regenerate.
+"""
+import sys
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+import warnings; warnings.filterwarnings("ignore")
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from backend.manual_overrides import MANUAL_FLAT_UIDS
+
+DATA = Path(__file__).resolve().parent.parent / "data"
+
+# Auto-target the newest dated fully_normalized build (override: --date YYYY-MM-DD)
+import re as _re
+_arg = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--date=")), None)
+if _arg:
+    BUILD_DATE = _arg
+else:
+    _builds = sorted(m.group(1) for p in DATA.glob("gastank_v2_*_fully_normalized.xlsx")
+                     if (m := _re.search(r"gastank_v2_(\d{4}-\d{2}-\d{2})_fully_normalized", p.name)))
+    if not _builds:
+        raise SystemExit("no gastank_v2_<date>_fully_normalized.xlsx found in data/")
+    BUILD_DATE = _builds[-1]
+FN = DATA / f"gastank_v2_{BUILD_DATE}_fully_normalized.xlsx"
+MFW = DATA / ".gastank_v2_cache" / "merchant_fc_week.pkl"
+OUT = DATA / f"momentum_overlay_{BUILD_DATE}.xlsx"
+print(f"targeting build: {BUILD_DATE}")
+
+MONTHS = ["Now", "Jul 2026", "Aug 2026", "Sep 2026", "Oct 2026", "Nov 2026",
+          "Dec 2026", "Jan 2027", "Feb 2027"]
+FWD = MONTHS[1:]
+WKS_PER_MONTH = 4.33
+DAMP = 0.85           # monthly momentum decay
+MAX_MOM_GROWTH = 0.12  # same ceiling as normalize_over_projected
+RATIO_CAP = 2.5        # same ratio guard as normalize_over_projected
+MIN_WKS = 26
+MIN_CUFT = 600.0       # ~10 PE — skip noise/tiny ramps
+
+
+def trend_slope(series: pd.Series, weeks: int):
+    s = series.tail(weeks)
+    if len(s) < max(8, weeks // 2):
+        return np.nan
+    x = np.arange(len(s))
+    return np.polyfit(x, s.values, 1)[0]
+
+
+# ── model side ───────────────────────────────────────────────────────────────
+mm = pd.read_excel(FN, sheet_name="merchant_mom")
+mm["UserId"] = pd.to_numeric(mm["UserId"], errors="coerce")
+mm = mm[mm["UserId"].notna()]
+mm["PE"] = pd.to_numeric(mm["PE"], errors="coerce").fillna(0.0)
+mm["Vol Cuft"] = pd.to_numeric(mm["Vol Cuft"], errors="coerce").fillna(0.0)
+key = ["UserId", "SiteName"]
+g = mm.groupby(key + ["Month"]).agg(pe=("PE", "sum"), vol=("Vol Cuft", "sum")).reset_index()
+pe_p = g.pivot_table(index=key, columns="Month", values="pe", fill_value=0.0).reindex(columns=MONTHS, fill_value=0.0)
+vol_p = g.pivot_table(index=key, columns="Month", values="vol", fill_value=0.0).reindex(columns=MONTHS, fill_value=0.0)
+meta = mm.groupby(key).agg(CompanyName=("CompanyName", "first"), bucket=("bucket", "first"),
+                           manual_flat=("manual_flat", "max") if "manual_flat" in mm.columns else ("bucket", "size"))
+
+# ── actual side ──────────────────────────────────────────────────────────────
+w = pd.read_pickle(MFW)
+w = w[w["IsPackagingMat"] == "No"].copy()
+w["WeekStart"] = pd.to_datetime(w["WeekStart"])
+wk = (w.groupby(["UserId", "SiteName", "WeekStart"])["OnHand_Cube"].sum()
+        .reset_index().sort_values("WeekStart"))
+
+rows = []
+for (uid, site), grp in wk.groupby(["UserId", "SiteName"]):
+    k = (float(uid), site)
+    if k not in pe_p.index:
+        continue
+    m = meta.loc[k]
+    # NOTE: np.bool_(True) is not `is True`; compare by value (manual-flat leak)
+    if m["bucket"] != "established" or bool(m.get("manual_flat", False)) or int(uid) in MANUAL_FLAT_UIDS:
+        continue
+    cube = grp.set_index("WeekStart")["OnHand_Cube"]
+    if len(cube) < MIN_WKS or cube.iloc[-1] < MIN_CUFT:
+        continue
+    s26, s13 = trend_slope(cube, 26), trend_slope(cube, 13)
+    if not (pd.notna(s26) and pd.notna(s13) and s26 > 0 and s13 > 0):
+        continue
+
+    now_vol, now_pe = vol_p.loc[k, "Now"], pe_p.loc[k, "Now"]
+    if now_vol <= 0 or now_pe <= 0:
+        continue
+    cuft_per_pe = now_vol / now_pe
+
+    mom_vol, prev = [], now_vol
+    added = 0.0
+    for j, mo in enumerate(FWD, start=1):
+        added += s26 * WKS_PER_MONTH * (DAMP ** j)
+        v = min(now_vol + added, prev * (1 + MAX_MOM_GROWTH), now_vol * RATIO_CAP)
+        mom_vol.append(v)
+        prev = v
+
+    model_pe = [pe_p.loc[k, mo] for mo in FWD]
+    model_vol = [vol_p.loc[k, mo] for mo in FWD]
+    final_vol = [max(a, b) for a, b in zip(model_vol, mom_vol)]
+    final_pe = [max(mp, fv / cuft_per_pe) for mp, fv in zip(model_pe, final_vol)]
+    lift_feb = final_pe[-1] - model_pe[-1]
+    if lift_feb < 1.0:
+        continue
+    rows.append({
+        "UserId": int(uid), "SiteName": site, "CompanyName": m["CompanyName"],
+        "now_pe": round(now_pe, 1),
+        "slope_cuft_wk": round(s26, 0),
+        "trend_26wk_pct": round(s26 * 26 / cube.iloc[-1] * 100, 0),
+        **{f"model_{mo}": round(p, 1) for mo, p in zip(FWD, model_pe)},
+        **{f"mom_{mo}": round(fp, 1) for mo, fp in zip(FWD, final_pe)},
+        "model_feb_pe": round(model_pe[-1], 1),
+        "momentum_feb_pe": round(final_pe[-1], 1),
+        "lift_feb_pe": round(lift_feb, 1),
+        "months_lifted": int(sum(1 for a, b in zip(final_pe, model_pe) if a > b + 0.5)),
+    })
+
+res = pd.DataFrame(rows).sort_values("lift_feb_pe", ascending=False)
+
+# sanity asserts: lift-only, no manual flats
+assert (res["momentum_feb_pe"] >= res["model_feb_pe"] - 0.01).all()
+assert not set(res["UserId"]) & MANUAL_FLAT_UIDS.keys(), "manual-flat merchant leaked into momentum"
+
+site_roll = res.groupby("SiteName").agg(
+    merchants=("UserId", "nunique"),
+    model_feb_pe=("model_feb_pe", "sum"),
+    momentum_feb_pe=("momentum_feb_pe", "sum"),
+    lift_feb_pe=("lift_feb_pe", "sum")).round(0).sort_values("lift_feb_pe", ascending=False)
+
+net_model_feb = pe_p["Feb 2027"].sum()
+summary = pd.DataFrame([
+    ("build", FN.name),
+    ("eligible+lifted merchant-sites", len(res)),
+    ("network model Feb PE", round(net_model_feb)),
+    ("network momentum Feb PE", round(net_model_feb + res["lift_feb_pe"].sum())),
+    ("total lift Feb PE", round(res["lift_feb_pe"].sum())),
+    ("damp / MoM cap / ratio cap", f"{DAMP} / {MAX_MOM_GROWTH:.0%} / {RATIO_CAP}x"),
+], columns=["metric", "value"])
+
+with pd.ExcelWriter(OUT, engine="openpyxl") as xw:
+    summary.to_excel(xw, sheet_name="summary", index=False)
+    res.to_excel(xw, sheet_name="merchant_grain", index=False)
+    site_roll.to_excel(xw, sheet_name="site_rollup")
+print(f"wrote {OUT.name}")
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Phase 2 — momentum TWIN of the fully_normalized workbook (same schema), so
+# it can be loaded side-by-side with gastank_v2_<date>_fully_normalized.xlsx.
+# merchant_mom + site_mom fully adjusted; site/region summary stock columns
+# recomputed; export sheet passed through unchanged (flows stay model-valued).
+# ═════════════════════════════════════════════════════════════════════════════
+TWIN = DATA / f"gastank_v2_{BUILD_DATE}_momentum_normalized.xlsx"
+xl = pd.ExcelFile(FN)
+sheets = {sn: pd.read_excel(xl, sheet_name=sn) for sn in xl.sheet_names}
+xl.close()
+
+mm2 = sheets["merchant_mom"].copy()
+mm2["UserId"] = pd.to_numeric(mm2["UserId"], errors="coerce")
+
+# long (uid, site, month) -> (model_pe, momentum_pe) from res
+long_rows = []
+for _, r in res.iterrows():
+    for mo in FWD:
+        long_rows.append((r["UserId"], r["SiteName"], mo, r[f"model_{mo}"], r[f"mom_{mo}"]))
+lift_long = pd.DataFrame(long_rows, columns=["UserId", "SiteName", "Month", "_model_pe", "_mom_pe"])
+lift_long = lift_long[lift_long["_mom_pe"] > lift_long["_model_pe"] + 0.05]
+
+mm2 = mm2.merge(lift_long, on=["UserId", "SiteName", "Month"], how="left")
+f = (mm2["_mom_pe"] / mm2["_model_pe"].replace(0, np.nan)).fillna(1.0).clip(lower=1.0)
+
+ALL_TYPES = ["N/A", "Bin", "Pallette", "Shelf", "HalfPallet", "DoublePallet",
+             "RingBin", "ShoeShelf", "TallPallet", "BulkPallet", "DrawerBinS", "DrawerBinL"]
+STOCK = [c for c in ["Vol Cuft", "PE", "Reach Locs"] + ALL_TYPES if c in mm2.columns]
+for c in STOCK:
+    mm2[c] = pd.to_numeric(mm2[c], errors="coerce").fillna(0.0) * f
+snap = mm2["_mom_pe"].notna()
+mm2.loc[snap, "PE"] = mm2.loc[snap, "_mom_pe"]  # snap exactly to the overlay path
+mm2["momentum_lifted"] = snap
+mm2["momentum_lift_pe"] = (mm2["_mom_pe"] - mm2["_model_pe"]).fillna(0.0).round(1)
+mm2 = mm2.drop(columns=["_model_pe", "_mom_pe"])
+
+# recompute Δ columns group-wise on the month order
+order = {m: i for i, m in enumerate(MONTHS)}
+mm2["_o"] = mm2["Month"].map(order)
+mm2 = mm2.sort_values(["UserId", "SiteName", "_o"])
+grp = mm2.groupby(["UserId", "SiteName"], dropna=False, sort=False)
+for c in STOCK:
+    dc = f"Δ {c}"
+    if dc in mm2.columns:
+        mm2[dc] = grp[c].diff().fillna(0).round(1)
+mm2 = mm2.drop(columns="_o")
+sheets["merchant_mom"] = mm2
+
+# site_mom: re-aggregate value columns from the adjusted merchant grain
+if "site_mom" in sheets:
+    sm = sheets["site_mom"].copy()
+    agg_cols = [c for c in STOCK if c in sm.columns]
+    sums = mm2.groupby(["SiteName", "Month"], dropna=False)[agg_cols].sum().round(1)
+    sm = sm.set_index(["SiteName", "Month"])
+    for c in agg_cols:
+        sm[c] = sums[c].reindex(sm.index).fillna(sm[c])
+    sm = sm.reset_index()
+    sm["_o"] = sm["Month"].map(order)
+    sm = sm.sort_values(["SiteName", "_o"])
+    sgrp = sm.groupby("SiteName", dropna=False, sort=False)
+    for c in agg_cols:
+        dc = f"Δ {c}"
+        if dc in sm.columns:
+            sm[dc] = sgrp[c].diff().fillna(0).round(1)
+    sheets["site_mom"] = sm.drop(columns="_o")
+
+# site/region summary: recompute wide stock columns ("<metric> <month>")
+region_of = None
+if "site_summary" in sheets and {"SiteName", "Region"} <= set(sheets["site_summary"].columns):
+    region_of = sheets["site_summary"].set_index("SiteName")["Region"]
+for sn, keycol in [("site_summary", "SiteName"), ("region_summary", "Region")]:
+    if sn not in sheets:
+        continue
+    ws = sheets[sn].copy()
+    src = mm2.copy()
+    if keycol == "Region":
+        if region_of is None:
+            continue
+        src["Region"] = src["SiteName"].map(region_of)
+    piv = src.pivot_table(index=keycol, columns="Month",
+                          values=[c for c in STOCK if c in src.columns],
+                          aggfunc="sum", fill_value=0.0)
+    for metric, mo in piv.columns:
+        col = f"{metric} {mo}" if mo != "Now" else f"{metric} Now"
+        for cand in (col, f"{metric} {mo}"):
+            if cand in ws.columns:
+                ws[cand] = ws[keycol].map(piv[(metric, mo)]).fillna(ws[cand])
+                break
+    sheets[sn] = ws
+
+readme = pd.DataFrame([
+    ["file", TWIN.name],
+    ["compare against", FN.name],
+    ["overlay", "MOMENTUM — established merchants with positive 13wk AND 26wk actual "
+                "on-hand trends get their observed build rate extended (damped 15%/mo), "
+                "capped at +12% MoM and 2.5x Now. Lift-only: max(model, momentum)."],
+    ["lifted merchant-sites", len(res)],
+    ["network Feb PE", f"{net_model_feb:,.0f} model -> {net_model_feb + res['lift_feb_pe'].sum():,.0f} momentum"],
+    ["adjusted sheets", "merchant_mom (+momentum_lifted/momentum_lift_pe cols), site_mom, "
+                        "site_summary + region_summary stock columns"],
+    ["NOT adjusted", "In/Out Units flows and the export sheet stay at model values — momentum "
+                     "adjusts stock levels only; manual flats (CSE/EHPLabs) untouched"],
+], columns=["field", "value"])
+sheets = {"readme_momentum": readme, **sheets}
+
+def _safe_write(target: Path, write_fn):
+    """Write, falling back to a timestamped name if the target is open in Excel."""
+    try:
+        write_fn(target)
+        print(f"wrote {target.name} ({target.stat().st_size/1e6:.1f} MB)")
+    except PermissionError:
+        alt = target.with_name(f"{target.stem}_{pd.Timestamp.now():%H%M%S}{target.suffix}")
+        print(f"  ! {target.name} is locked (open in Excel?) — writing {alt.name}")
+        write_fn(alt)
+        print(f"wrote {alt.name} ({alt.stat().st_size/1e6:.1f} MB)")
+
+
+def _write_twin(path: Path):
+    with pd.ExcelWriter(path, engine="openpyxl") as xw:
+        for sn, df_ in sheets.items():
+            df_.to_excel(xw, sheet_name=sn[:31], index=False)
+
+
+_safe_write(TWIN, _write_twin)
+
+print(f"\nlifted merchant-sites: {len(res)} | total Feb lift: +{res['lift_feb_pe'].sum():,.0f} PE "
+      f"({net_model_feb:,.0f} -> {net_model_feb + res['lift_feb_pe'].sum():,.0f})")
+print("\n=== top 20 lifts (Feb PE: model -> momentum) ===")
+print(res.head(20)[["CompanyName", "SiteName", "now_pe", "trend_26wk_pct",
+                    "model_feb_pe", "momentum_feb_pe", "lift_feb_pe", "months_lifted"]].to_string(index=False))
+print("\n=== site rollup (top 15 by lift) ===")
+print(site_roll.head(15).to_string())
