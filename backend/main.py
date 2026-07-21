@@ -181,6 +181,42 @@ def serve_smoketree_3d(request: Request):
     return FileResponse(_SMOKETREE_3D_FILE, media_type="text/html")
 
 
+# ── Smoketree 3D layout overrides: aisle numbers + per-bay/level configs ─────
+# Written by the viewer's Edit mode; consumed at load. This is the addressing
+# layer the WMS location dump will be tagged against (aisle-bay-level-position).
+_W3D_OVERRIDES = BASE_DIR / "data" / "warehouse3d" / "layout_overrides.json"
+
+
+class W3DOverrides(BaseModel):
+    aisles: dict = {}   # row_id -> aisle label (e.g. "A03")
+    bays: dict = {}     # "<row_id>:<bay>" | "<row_id>:*" | "area:<key>" -> {levels: {1: {type, count}}}
+    meta: dict = {}
+
+
+@app.get("/api/w3d/overrides")
+def get_w3d_overrides():
+    import json as _json
+    if _W3D_OVERRIDES.exists():
+        with open(_W3D_OVERRIDES, encoding="utf-8") as f:
+            return _json.load(f)
+    return {"aisles": {}, "bays": {}, "meta": {}}
+
+
+@app.post("/api/w3d/overrides")
+def save_w3d_overrides(doc: W3DOverrides):
+    import json as _json
+    import os as _os
+    import tempfile as _tempfile
+    _W3D_OVERRIDES.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"aisles": doc.aisles, "bays": doc.bays,
+               "meta": dict(doc.meta, saved=datetime.now().isoformat(timespec="seconds"))}
+    fd, tmp = _tempfile.mkstemp(suffix=".json", dir=str(_W3D_OVERRIDES.parent))
+    with _os.fdopen(fd, "w", encoding="utf-8") as f:
+        _json.dump(payload, f, indent=1)
+    _os.replace(tmp, _W3D_OVERRIDES)
+    return {"ok": True, "aisles": len(doc.aisles), "bays": len(doc.bays)}
+
+
 @app.get("/api/smoketree-3d/views")
 def smoketree_3d_views():
     """View log for the served 3D model: total hits + per-IP counts + recent opens."""

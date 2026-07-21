@@ -627,8 +627,15 @@ STORAGE_TYPES = {
 
 # ---------------------------------------------------------------------------
 # AREA census — authoritative numbers from the IE deck
-# "Layout Summary - ShipBob - 260714.pdf" (enVista). Do not re-derive these
-# from geometry; geometry is used only to locate rows and assign them to areas.
+# "Layout Summary - ShipBob - 260721.pdf" (enVista; supersedes 260714).
+# Do not re-derive these from geometry; geometry is used only to locate rows
+# and assign them to areas.
+# NOTE (26-07-21): the "ARR new floor plan 7.20.26" PDF re-arranges the floor —
+# 4&5 shelving becomes two banks w/ 10' center aisle (480 bays), sorter +
+# gaylord staging move south with the new ARR line, and a 4,250 SF staging
+# block is added on the dock side. Rack GEOMETRY here still comes from the
+# 26-06-30 concept DWG, so the 45 geometry check reads high until an updated
+# DWG is provided for re-extraction.
 # Per user (2026-07-14): TYPE H racks (Area 6, with TYPE T1) are unreachable —
 # reserve only ("reserve pick faces"), they house inventory but are NOT
 # pick faces.
@@ -645,10 +652,12 @@ AREAS = {
                bays=90, pick_bins=0, pick_shelves=1096, pick_plt=0,
                reserve_plt=900, reserve_cases=0,
                note="4-level shelving: 43 bays 24x48x16 + 47 bays 24x24x16; 5-high reserve above"),
-    "45": dict(label="Area 4 & 5 — Grey Bin Shelving (537 BAYS)",
-               bays=537, pick_bins=18864, pick_shelves=0, pick_plt=0,
+    "45": dict(label="Area 4 & 5 — Grey Bin Shelving (480 BAYS)",
+               bays=480, pick_bins=15360, pick_shelves=0, pick_plt=0,
                reserve_plt=0, reserve_cases=0,
-               note="502 bays 24x12x16 + 35 bays 24x6x12; floor-level bin pick, 6 ft aisles"),
+               note="480 bays 24x12x16 (single config, 32 bins/bay); floor-level "
+                    "bin pick, 6 ft aisles; ARR plan 26-07-20 splits into two "
+                    "banks with a 10 ft center aisle — geometry still 26-06-30 DWG"),
     "6":  dict(label="Area 6 — VNA Reserve (TYPE H 291 + TYPE T1 15)",
                bays=306, pick_bins=0, pick_shelves=0, pick_plt=0,
                reserve_plt=0, reserve_cases=57804,

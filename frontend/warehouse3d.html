@@ -60,6 +60,28 @@
     border-radius: 50%; background: rgba(255,255,255,.85); box-shadow: 0 0 4px rgba(0,0,0,.8);
     display: none; pointer-events: none; }
 
+  #editor { top: 56px; right: 12px; width: 320px; background: rgba(24,27,33,.96);
+    border: 1px solid #b99b3a; border-radius: 10px; padding: 12px 14px;
+    font-size: 12.5px; display: none; max-height: calc(100vh - 140px); overflow-y: auto; }
+  #editor h2 { font-size: 13px; margin-bottom: 8px; color: #ffd95e; }
+  #editor label { display: block; color: var(--muted); font-size: 11px;
+    text-transform: uppercase; letter-spacing: .08em; margin: 10px 0 3px; }
+  #editor input, #editor select { background: var(--panel2); border: 1px solid var(--border);
+    color: var(--text); border-radius: 5px; padding: 4px 7px; font-size: 12px; }
+  #editor input[type=number] { width: 58px; }
+  #editor input[type=text] { width: 90px; }
+  #editor .lvrow { display: flex; align-items: center; gap: 6px; padding: 2.5px 0; }
+  #editor .lvrow span:first-child { width: 32px; color: var(--muted); }
+  #editor .lvrow select { flex: 1; }
+  #editor .btnrow { display: flex; gap: 8px; margin-top: 12px; }
+  #editor .addr { font-family: Consolas, monospace; font-size: 11.5px; color: #8fd45e;
+    background: rgba(0,0,0,.3); border-radius: 5px; padding: 5px 8px; margin-top: 8px; }
+  #editor .scope { display: flex; gap: 10px; margin-top: 4px; font-size: 12px; }
+  #editor .scope label { display: inline; text-transform: none; letter-spacing: 0;
+    font-size: 12px; color: var(--text); margin: 0; }
+  #editor .close { position: absolute; top: 8px; right: 10px; cursor: pointer; color: var(--muted); }
+  #editor .hint { color: var(--muted); font-size: 11px; margin-top: 6px; line-height: 1.5; }
+
   #dims { display: none; position: absolute; z-index: 12; pointer-events: none;
     background: rgba(18,20,25,.94); border: 1px solid #b99b3a; border-radius: 8px;
     padding: 8px 11px; font-size: 12px; line-height: 1.55; max-width: 320px;
@@ -88,6 +110,7 @@
     <h1>SMOKETREE <span>· 3D warehouse concept</span></h1>
     <button class="btn active" id="btnOrbit">Orbit</button>
     <button class="btn" id="btnWalk">Fly / Walk</button>
+    <button class="btn" id="btnEdit">Edit</button>
     <input id="search" placeholder="Find row / dock (e.g. TYPE_I-004)" list="rowlist">
     <datalist id="rowlist"></datalist>
     <div id="stats"></div>
@@ -98,6 +121,11 @@
   <div class="hud" id="info">
     <div class="close" onclick="this.parentElement.style.display='none'">✕</div>
     <div id="infoBody"></div>
+  </div>
+
+  <div class="hud" id="editor">
+    <div class="close" onclick="this.parentElement.style.display='none'">✕</div>
+    <div id="editorBody"></div>
   </div>
 
   <div class="hud" id="help">
@@ -126,6 +154,6 @@
   }
 }
 </script>
-<script type="module" src="/static/js/warehouse3d.js?v=21"></script>
+<script type="module" src="/static/js/warehouse3d.js?v=23"></script>
 </body>
 </html>

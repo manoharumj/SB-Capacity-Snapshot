@@ -21,6 +21,8 @@ const state = {
   walkVel: new THREE.Vector3(),
   speedMul: 1,       // wheel-adjustable fly speed multiplier
   flyFallback: false, // drag-look fly when pointer lock is unavailable (embeds)
+  overrides: null,   // { aisles: {row_id: label}, bays: {key: {levels}} } from /api/w3d/overrides
+  editMode: false,
 };
 
 // ---------------------------------------------------------------- bootstrap
@@ -66,6 +68,16 @@ async function loadData() {
     const res = await fetch("/w3d-data/smoketree.json", { cache: "no-store" });
     if (!res.ok) throw new Error(`smoketree.json ${res.status} — run: python -m backend.build_warehouse3d`);
     state.data = await res.json();
+    // layout overrides (aisle numbers, per-bay/level configs) — editable via
+    // Edit mode against the live dashboard; embedded read-only in static builds
+    try {
+      state.overrides = window.W3D_OVERRIDES ||
+        await (await fetch("/api/w3d/overrides", { cache: "no-store" })).json();
+    } catch (e) { /* editing backend unavailable */ }
+    state.overrides = state.overrides || {};
+    state.overrides.aisles = state.overrides.aisles || {};
+    state.overrides.bays = state.overrides.bays || {};
+    if (window.W3D_DATA) document.getElementById("btnEdit").style.display = "none";
     msg.textContent = "Building 3D scene…";
     await new Promise(r => setTimeout(r, 30)); // let the message paint
     buildScene(state.data);
@@ -216,6 +228,10 @@ function buildScene(d) {
   // --- racks (instanced per type: posts + beams)
   buildRacks(d);
 
+  // --- storage units (defaults + overrides) and aisle labels
+  rebuildStorage();
+  rebuildAisleLabels();
+
   // --- floating area-name labels above each IE area's rack footprint
   buildAreaLabels(d);
 
@@ -235,31 +251,88 @@ function bag(kind, x, y, z, sx, sy, sz, tintVar) {
   _bags[kind].push([x, y + sy / 2, z, sx, sy, sz, tintVar ?? 1]);
 }
 
-/* Fill one bay with storage units per its IE-area config.
+/* Default per-tier plan for a row, from its IE-area config (tier 0 = floor).
+ * Entries: {type: bins|shelf|pallet|case|gaylord|empty, count?, rows?, stacks?, tiers?}
+ */
+function defaultPlan(r, levels) {
+  const plan = Array.from({ length: levels }, () => ({ type: "empty" }));
+  const P = (t, e) => { if (t < levels) plan[t] = e; };
+  switch (r.area) {
+    case "2A":   // 80 return bins/bay floor + 5-high pallet reserve
+      P(0, { type: "bins", rows: 2, stacks: 3 });
+      for (let t = 1; t < levels; t++) P(t, { type: "pallet", count: 2 });
+      break;
+    case "2B":   // 2 pick pallets floor + 32 bins + reserve above
+      P(0, { type: "pallet", count: 2 });
+      P(1, { type: "bins", rows: 2, stacks: 1 });
+      for (let t = 2; t < levels; t++) P(t, { type: "pallet", count: 2 });
+      break;
+    case "2C":   // 4-level floor shelving + 5-high reserve
+      P(0, { type: "shelf", count: 4, tiers: 2 });
+      for (let t = 1; t < levels; t++) P(t, { type: "pallet", count: 2 });
+      break;
+    case "45":   // grey bin shelving, bins on every level
+      for (let t = 0; t < levels; t++) P(t, { type: "bins", rows: 1, stacks: 1 });
+      break;
+    case "6":    // TYPE H/T1 reserve case storage
+      for (let t = 0; t < levels; t++) P(t, { type: "case" });
+      break;
+    case "EAST": // 21 shelves (3 levels x 7) + pallet reserve above
+      for (let t = 0; t < Math.min(3, levels); t++) P(t, { type: "shelf", count: 7 });
+      for (let t = 3; t < levels; t++) P(t, { type: "pallet", count: 2 });
+      break;
+    case "CUST": // one 40x48x42 gaylord box per drawn cell, on the floor
+      P(0, { type: "gaylord" });
+      break;
+  }
+  return plan;
+}
+
+// override resolution: exact bay -> whole row -> whole area
+function bayLevelConfig(r, bayIdx) {
+  const o = state.overrides?.bays || {};
+  return o[`${r.id}:${bayIdx}`] || o[`${r.id}:*`] || (r.area ? o[`area:${r.area}`] : null) || null;
+}
+
+// effective per-tier plan (override keys are 1-based levels; "default" = keep)
+function bayPlan(r, bayIdx) {
+  const plan = defaultPlan(r, r.levels);
+  const ov = bayLevelConfig(r, bayIdx);
+  if (ov?.levels) {
+    for (const [lv, e] of Object.entries(ov.levels)) {
+      const t = parseInt(lv, 10) - 1;
+      if (t >= 0 && t < plan.length && e?.type && e.type !== "default") plan[t] = e;
+    }
+  }
+  return plan;
+}
+
+/* Fill one bay with storage units per its effective plan.
  * (cx, cz) = bay center in world ft; alongX = row runs along world X;
  * span/depth in ft; tierY(t) gives the resting height of tier t (0 = floor).
  */
-function fillBay(r, cx, cz, alongX, span, depth, levels, tierY) {
+function fillBay(r, bayIdx, cx, cz, alongX, span, depth, levels, tierY) {
   // alternating shade so adjacent units read as separate cells you can count
   const cell = (i) => (i % 2 === 0 ? 1.12 : 0.74);
-  const binRow = (y, rows, stacks) => {
-    const n = Math.max(2, Math.round(span / (8.5 / 12)));      // ~8.5" bin pitch
-    const bw = (span / n) * 0.72;                              // gap between bins
+  const binRow = (y, rows, stacks, count) => {
+    const n = count || Math.max(2, Math.round(span / (8.5 / 12)));  // ~8.5" bin pitch
+    const bw = (span / n) * 0.72;                                    // gap between bins
     for (let s = 0; s < stacks; s++)
       for (let rr = 0; rr < rows; rr++)
         for (let i = 0; i < n; i++) {
           const a = -span / 2 + (i + 0.5) * (span / n);
           const b = (rr - (rows - 1) / 2) * (21.5 / 12);
           bag("bin", cx + (alongX ? a : b), y + s * (11.8 / 12), cz + (alongX ? b : a),
-              alongX ? bw : 20 / 12, 10 / 12, alongX ? 20 / 12 : bw, cell(i + rr));
+              alongX ? Math.min(bw, 2) : 20 / 12, 10 / 12,
+              alongX ? 20 / 12 : Math.min(bw, 2), cell(i + rr));
         }
   };
-  const pallets = (y, pick) => {
-    for (const s of [-1, 1]) {
-      const a = s * span / 4;
+  const palletsN = (y, count) => {
+    for (let j = 0; j < count; j++) {
+      const a = -span / 2 + (j + 0.5) * (span / count);
       const px = cx + (alongX ? a : 0), pz = cz + (alongX ? 0 : a);
       bag("palletBase", px, y, pz, 40 / 12, 5 / 12, 44 / 12, 1);
-      bag("palletLoad", px, y + 5 / 12, pz, 38 / 12, 46 / 12, 42 / 12, s < 0 ? 1.05 : 0.85);
+      bag("palletLoad", px, y + 5 / 12, pz, 38 / 12, 46 / 12, 42 / 12, cell(j) + 0.02);
     }
   };
   const shelfSlots = (y, slots) => {
@@ -275,39 +348,29 @@ function fillBay(r, cx, cz, alongX, span, depth, levels, tierY) {
     bag("caseBlk", cx, y, cz, alongX ? span * 0.92 : depth * 0.9, h,
         alongX ? depth * 0.9 : span * 0.92, 0.95);
   };
+  const caseH = Math.max(1.6, levels > 1 ? (tierY(1) - tierY(0)) * 0.55 : 3);
 
-  switch (r.area) {
-    case "2A":   // 80 return bins/bay floor + 5-high pallet reserve
-      binRow(tierY(0), 2, 3);
-      for (let t = 1; t < levels; t++) pallets(tierY(t));
-      break;
-    case "2B":   // 2 pick pallets floor + 32 bins + reserve above
-      pallets(tierY(0), true);
-      binRow(tierY(1), 2, 1);
-      for (let t = 2; t < levels; t++) pallets(tierY(t));
-      break;
-    case "2C":   // 4-level floor shelving + 5-high reserve
-      shelfSlots(tierY(0), 4);
-      shelfSlots(tierY(0) + 24.5 / 12, 4);
-      for (let t = 1; t < levels; t++) pallets(tierY(t));
-      break;
-    case "45":   // grey bin shelving, bins on every level
-      for (let t = 0; t < levels; t++) binRow(tierY(t), 1, 1);
-      break;
-    case "6":    // TYPE H/T1 reserve case storage
-      for (let t = 0; t < levels; t++) caseBlock(tierY(t), Math.max(1.6, (tierY(1) - tierY(0)) * 0.55));
-      break;
-    case "EAST": // 21 shelves (3 levels x 7) + pallet reserve above
-      for (let t = 0; t < Math.min(3, levels); t++) shelfSlots(tierY(t), 7);
-      for (let t = 3; t < levels; t++) pallets(tierY(t));
-      break;
-    case "CUST": {  // one 40x48x42 gaylord box per drawn cell, on the floor
-      const gy = tierY(0);
-      bag("caseBlk", cx, gy, cz, alongX ? 40 / 12 : 48 / 12, 42 / 12,
-          alongX ? 48 / 12 : 40 / 12, cell(Math.round(cx + cz)));
-      break;
+  bayPlan(r, bayIdx).forEach((e, t) => {
+    const y = tierY(t);
+    switch (e.type) {
+      case "bins":
+        binRow(y, e.rows || 1, e.stacks || 1, e.count || null);
+        break;
+      case "shelf":
+        for (let k = 0; k < (e.tiers || 1); k++) shelfSlots(y + k * (24.5 / 12), e.count || 4);
+        break;
+      case "pallet":
+        palletsN(y, Math.max(1, e.count ?? 2));
+        break;
+      case "case":
+        caseBlock(y, caseH);
+        break;
+      case "gaylord":
+        bag("caseBlk", cx, y, cz, alongX ? 40 / 12 : 48 / 12, 42 / 12,
+            alongX ? 48 / 12 : 40 / 12, cell(Math.round(cx + cz)));
+        break;
     }
-  }
+  });
 }
 
 function buildStorageMeshes() {
@@ -454,18 +517,6 @@ function buildRacks(d) {
             deckInst.setMatrixAt(di++, m4);
           }
         }
-        // storage units in this bay (bins / pallets / shelves / cases)
-        const lvH = hFt / r.levels;
-        fillBay(
-          r,
-          r.orient === "v" ? W.toX(midCross) : W.toX(mid),
-          r.orient === "v" ? W.toZ(mid) : W.toZ(midCross),
-          r.orient !== "v",
-          span - 0.3,
-          Math.max(depthFt - 0.2, 1.5),
-          r.levels,
-          (t) => t === 0 ? 0.02 : lvH * t - 0.38
-        );
       }
 
       // translucent volume so the row reads as a block from a distance,
@@ -497,11 +548,76 @@ function buildRacks(d) {
     state.groups[type] = grp;
   }
 
-  // one group for all storage units, toggleable from the legend
-  const storageGrp = buildStorageMeshes();
-  storageGrp.name = "_storage";
-  scene.add(storageGrp);
-  state.groups["_storage"] = storageGrp;
+}
+
+// walk a row's bays with the same geometry math the rack builder uses
+function forEachBay(r, cb) {
+  const hFt = r.height * FT;
+  const depthFt = (r.orient === "v" ? (r.x1 - r.x0) : (r.y1 - r.y0)) * FT;
+  const midCross = r.orient === "v" ? (r.x0 + r.x1) / 2 : (r.y0 + r.y1) / 2;
+  const lvH = hFt / r.levels;
+  const tierY = (t) => t === 0 ? 0.02 : lvH * t - 0.38;
+  for (let i = 0; i + 1 < r.frames.length; i++) {
+    const a = r.frames[i], b = r.frames[i + 1];
+    const span = Math.abs(b - a) * FT;
+    if (span * 12 > 200) continue;      // aisle gap, not a bay
+    const mid = (a + b) / 2;
+    cb(i + 1,
+       r.orient === "v" ? W.toX(midCross) : W.toX(mid),
+       r.orient === "v" ? W.toZ(mid) : W.toZ(midCross),
+       r.orient !== "v",
+       span - 0.3,
+       Math.max(depthFt - 0.2, 1.5),
+       tierY);
+  }
+}
+
+// (re)build every storage unit from area defaults + overrides — called at load
+// and again after each Edit-mode save
+function rebuildStorage() {
+  const old = state.groups["_storage"];
+  const wasVisible = old ? old.visible : true;
+  if (old) {
+    scene.remove(old);
+    old.traverse(o => {
+      if (o.isInstancedMesh) { o.geometry.dispose(); o.material.dispose(); }
+    });
+  }
+  for (const arr of Object.values(_bags)) arr.length = 0;
+  for (const r of state.data.rack_rows)
+    forEachBay(r, (bayIdx, cx, cz, alongX, span, depth, tierY) =>
+      fillBay(r, bayIdx, cx, cz, alongX, span, depth, r.levels, tierY));
+  const grp = buildStorageMeshes();
+  grp.name = "_storage";
+  grp.visible = wasVisible;
+  scene.add(grp);
+  state.groups["_storage"] = grp;
+}
+
+function aisleOf(r) { return state.overrides?.aisles?.[r.id] || null; }
+
+// floating aisle-number sprites at each labeled row's near end
+function rebuildAisleLabels() {
+  const old = state.groups["_aisles"];
+  const wasVisible = old ? old.visible : true;
+  if (old) scene.remove(old);
+  const grp = new THREE.Group();
+  grp.name = "_aisles";
+  for (const r of state.data.rack_rows) {
+    const lbl = aisleOf(r);
+    if (!lbl) continue;
+    const s = labelSprite(lbl, "#ffe27a", 7);
+    const endAlong = (r.orient === "v" ? r.y0 : r.x0) - 30;
+    const midCross = r.orient === "v" ? (r.x0 + r.x1) / 2 : (r.y0 + r.y1) / 2;
+    s.position.set(
+      r.orient === "v" ? W.toX(midCross) : W.toX(endAlong),
+      r.height * FT * 0.75,
+      r.orient === "v" ? W.toZ(endAlong) : W.toZ(midCross));
+    grp.add(s);
+  }
+  grp.visible = wasVisible;
+  scene.add(grp);
+  state.groups["_aisles"] = grp;
 }
 
 const AREA_LABELS = {
@@ -606,7 +722,7 @@ function buildLegend(d) {
       <span style="color:#d98e2b">amber = unreachable</span></span></div>`;
   }
   if (d.areas) {
-    html += "<hr><h2>Areas — IE Layout Summary (26-07-14)</h2>";
+    html += "<hr><h2>Areas — IE Layout Summary (26-07-21)</h2>";
     let tp = { bins: 0, sh: 0, plt: 0, rplt: 0, rcase: 0 };
     for (const [key, a] of Object.entries(d.areas)) {
       const pick = a.pick_bins + a.pick_shelves + a.pick_plt;
@@ -648,6 +764,7 @@ function buildLegend(d) {
   }
   html += "<hr><h2>Layers</h2>";
   for (const [key, name] of [["_storage", "Storage Units"],
+    ["_aisles", "Aisle Numbers"],
     ["_arealabels", "Area Names"],
     ["_walls", "Walls"], ["_iwalls", "Interior Walls"],
     ["_columns", "Columns"], ["_docks", "Dock Doors"], ["_zones", "Zone Labels"]]) {
@@ -842,7 +959,8 @@ function dimsHTML(res) {
   const spec = d.rack_types[r.type];
   const bd = bayDims(r, f0, f1);
   const bays = Math.max(0, r.frames.length - 1);
-  let h = `<div class="dhead"><b>${r.id}</b>${bayIdx ? ` · Bay ${bayIdx}/${bays}` : ""}
+  const aisle = aisleOf(r);
+  let h = `<div class="dhead">${aisle ? `<span style="color:#ffe27a">${aisle}</span> · ` : ""}<b>${r.id}</b>${bayIdx ? ` · Bay ${bayIdx}/${bays}` : ""}
     <span class="dmuted">— ${spec.label}</span></div>`;
   h += bd.wIn != null
     ? `<div class="dline">Bay opening <b>${fmtIn(bd.wIn)}"W × ${fmtIn(bd.depthIn)}"D × ${fmtIn(r.height)}"H</b></div>`
@@ -892,7 +1010,8 @@ renderer.domElement.addEventListener("click", (ev) => {
   const res = pickBay(ndc);
   if (!res) return;
   placeHL(selHL, res.r, res.f0, res.f1);
-  showRowInfo(res.r, res.point);
+  if (state.editMode && res.bayIdx) openEditor(res.r, res.bayIdx);
+  else showRowInfo(res.r, res.point);
 });
 
 function showRowInfo(r, point) {
@@ -920,6 +1039,7 @@ function showRowInfo(r, point) {
   document.getElementById("infoBody").innerHTML = `
     <h2>${r.id}${bayIdx ? ` · Bay ${bayIdx}/${bays}` : ""}</h2>
     <table>
+      ${aisleOf(r) ? `<tr><td>Aisle</td><td><b style="color:#ffe27a">${aisleOf(r)}</b></td></tr>` : ""}
       <tr><td>Type</td><td>${spec.label}</td></tr>
       ${bd.wIn != null ? `
       <tr><td>Bay opening</td><td>${fmtIn(bd.wIn)}"W × ${fmtIn(bd.depthIn)}"D × ${fmtIn(r.height)}"H</td></tr>` : ""}
@@ -941,6 +1061,154 @@ function showRowInfo(r, point) {
     </table>`;
   document.getElementById("info").style.display = "block";
 }
+
+// ----------------------------------------------------------------- editor
+// Edit mode: click a bay to assign aisle numbers and per-level configs.
+// Overrides persist to data/warehouse3d/layout_overrides.json via the API —
+// this is the addressing layer the WMS location dump gets tagged against.
+
+const TYPE_OPTS = [
+  ["default", "area default"], ["bins", "Bins"], ["shelf", "Shelves"],
+  ["pallet", "Pallets"], ["case", "Case stack"], ["gaylord", "Gaylord"], ["empty", "Empty"],
+];
+let _edit = null;   // { r, bayIdx }
+
+function openEditor(r, bayIdx) {
+  _edit = { r, bayIdx };
+  const plan = bayPlan(r, bayIdx);
+  const ovr = bayLevelConfig(r, bayIdx) || {};
+  const lvRows = plan.map((e, t) => {
+    const cur = ovr.levels?.[t + 1];
+    const sel = TYPE_OPTS.map(([v, lbl]) =>
+      `<option value="${v}" ${cur?.type === v ? "selected" : ""}>${lbl}${!cur && v === e.type ? " ←" : ""}</option>`
+    ).join("");
+    const cnt = cur?.count ?? e.count ?? "";
+    return `<div class="lvrow"><span>L${t + 1}</span>
+      <select data-lv="${t + 1}">${sel}</select>
+      <input type="number" data-lvcount="${t + 1}" value="${cnt}" min="1" max="200"
+        title="units on this level (bins across / shelf slots / pallet positions)">
+    </div>`;
+  }).join("");
+  document.getElementById("editorBody").innerHTML = `
+    <h2>${r.id} · Bay ${bayIdx}</h2>
+    <label>Aisle number (applies to the whole row)</label>
+    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+      <input type="text" id="edAisle" value="${aisleOf(r) || ""}" placeholder="e.g. A03">
+      <button class="btn" id="edAisleAuto">Auto-number area ${r.area || ""}…</button>
+    </div>
+    <div id="edAutoRow" style="display:none;margin-top:6px">
+      prefix <input type="text" id="edPrefix" value="A" style="width:44px">
+      start <input type="number" id="edStart" value="1" style="width:52px">
+      <button class="btn" id="edAutoGo">Apply to ${r.area ? "area " + r.area : "area"}</button>
+    </div>
+    <label>Level configuration (L1 = floor; ← marks the area default)</label>
+    ${lvRows}
+    <label>Apply level config to</label>
+    <div class="scope">
+      <label><input type="radio" name="edScope" value="bay" checked> this bay</label>
+      <label><input type="radio" name="edScope" value="row"> whole row</label>
+      <label><input type="radio" name="edScope" value="area"> area ${r.area || ""}</label>
+    </div>
+    <div class="addr" id="edAddr"></div>
+    <div class="btnrow">
+      <button class="btn active" id="edSave">Save</button>
+      <button class="btn" id="edClear">Clear overrides</button>
+    </div>
+    <div class="hint">Count = units on that level. "area default" keeps the IE-deck
+      config. Saved server-side — the WMS location dump will be tagged against
+      these aisle-bay-level addresses.</div>`;
+  const updAddr = () => {
+    const a = document.getElementById("edAisle").value.trim() || r.id;
+    const b = String(bayIdx).padStart(2, "0");
+    document.getElementById("edAddr").textContent =
+      `address: ${a}-${b}-L1 … ${a}-${b}-L${r.levels}`;
+  };
+  updAddr();
+  document.getElementById("edAisle").addEventListener("input", updAddr);
+  document.getElementById("edAisleAuto").onclick = () => {
+    const el = document.getElementById("edAutoRow");
+    el.style.display = el.style.display === "none" ? "block" : "none";
+  };
+  document.getElementById("edAutoGo").onclick = () => autoNumberArea(r);
+  document.getElementById("edSave").onclick = saveEditor;
+  document.getElementById("edClear").onclick = clearEditor;
+  document.getElementById("info").style.display = "none";
+  document.getElementById("editor").style.display = "block";
+}
+
+// sequential aisle labels across the area, sorted by cross-axis position
+function autoNumberArea(r) {
+  const prefix = document.getElementById("edPrefix").value.trim() || "A";
+  let n = parseInt(document.getElementById("edStart").value, 10) || 1;
+  const rows = state.data.rack_rows
+    .filter(x => x.area === r.area)
+    .sort((a, b) => {
+      const ca = a.orient === "v" ? (a.x0 + a.x1) / 2 : (a.y0 + a.y1) / 2;
+      const cb = b.orient === "v" ? (b.x0 + b.x1) / 2 : (b.y0 + b.y1) / 2;
+      return ca - cb || a.y0 - b.y0 || a.x0 - b.x0;
+    });
+  for (const row of rows) state.overrides.aisles[row.id] = prefix + String(n++).padStart(2, "0");
+  persistOverrides(`auto-numbered ${rows.length} rows in area ${r.area}`);
+  openEditor(_edit.r, _edit.bayIdx);
+}
+
+function collectLevels() {
+  const levels = {};
+  document.querySelectorAll("#editor select[data-lv]").forEach(sel => {
+    if (sel.value === "default") return;
+    const lv = sel.dataset.lv;
+    const count = parseInt(document.querySelector(`#editor input[data-lvcount="${lv}"]`)?.value, 10);
+    levels[lv] = count > 0 ? { type: sel.value, count } : { type: sel.value };
+  });
+  return levels;
+}
+
+function saveEditor() {
+  const { r, bayIdx } = _edit;
+  const aisle = document.getElementById("edAisle").value.trim();
+  if (aisle) state.overrides.aisles[r.id] = aisle;
+  else delete state.overrides.aisles[r.id];
+  const scope = document.querySelector('input[name="edScope"]:checked').value;
+  const key = scope === "bay" ? `${r.id}:${bayIdx}`
+            : scope === "row" ? `${r.id}:*` : `area:${r.area}`;
+  const levels = collectLevels();
+  if (Object.keys(levels).length) state.overrides.bays[key] = { levels };
+  else delete state.overrides.bays[key];
+  persistOverrides(`saved ${key}`);
+}
+
+function clearEditor() {
+  const { r, bayIdx } = _edit;
+  delete state.overrides.bays[`${r.id}:${bayIdx}`];
+  delete state.overrides.bays[`${r.id}:*`];
+  if (r.area) delete state.overrides.bays[`area:${r.area}`];
+  persistOverrides(`cleared overrides around ${r.id}`);
+  openEditor(r, bayIdx);
+}
+
+async function persistOverrides(what) {
+  rebuildStorage();
+  rebuildAisleLabels();
+  let ok = false;
+  try {
+    const res = await fetch("/api/w3d/overrides", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(state.overrides),
+    });
+    ok = res.ok;
+  } catch (e) { /* static build or server down */ }
+  const st = document.getElementById("stats");
+  const prev = st.textContent;
+  st.textContent = ok ? `✓ ${what} — saved` : `⚠ ${what} — NOT saved (no server)`;
+  setTimeout(() => { st.textContent = prev; }, 4000);
+}
+
+document.getElementById("btnEdit").onclick = () => {
+  state.editMode = !state.editMode;
+  document.getElementById("btnEdit").classList.toggle("active", state.editMode);
+  if (!state.editMode) document.getElementById("editor").style.display = "none";
+  else if (state.mode === "walk") setMode("orbit");
+};
 
 // ------------------------------------------------------------------ modes
 
@@ -1080,5 +1348,6 @@ animate();
 // (backgrounded tab), and expose the scene graph for inspection.
 window.__w3d = {
   renderer, scene, camera, orbit, walk, state,
+  openEditor, rebuildStorage, rebuildAisleLabels,
   renderOnce: () => { orbit.update(); renderer.render(scene, camera); },
 };
