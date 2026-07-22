@@ -216,6 +216,95 @@ for c in STOCK:
     if dc in mm2.columns:
         mm2[dc] = grp[c].diff().fillna(0).round(1)
 mm2 = mm2.drop(columns="_o")
+
+# ── Reachable-PE + SKU month-wise view (for the Replit glide-path toggle) ────
+# Reach share differs sharply by type (bins/shelves ~100% reachable-occupied,
+# pallets often <50% — depth/stack positions), so reachable PE is computed per
+# type from the latest ACTUAL reach shares (user_breakdown), applied to each
+# month's projected type locs. Capacity PE assumes today's reachable type mix.
+from backend.build_normalized_canonical import PE_FACTOR  # PE-per-loc reciprocals
+
+model_mm = sheets["merchant_mom"]  # still the untouched model frame here
+
+_ub = pd.read_pickle(DATA / "cache" / "user_breakdown.pkl")
+_pkg = pd.read_pickle(DATA / ".gastank_v2_cache" / "dim_packagetype.pkl").set_index("TypeId")["TypeName"]
+_ub = _ub[_ub["weekstart"] == _ub["weekstart"].max()].copy()
+_ub["TypeName"] = _ub["TypeId"].map(_pkg)
+_sh = (_ub.groupby(["SiteName", "TypeName"])
+          .agg(locs=("loc_count", "sum"), reach=("reach_occ_loc_count", "sum")))
+_sh["share"] = (_sh["reach"] / _sh["locs"].replace(0, np.nan)).clip(0, 1).fillna(1.0)
+share = _sh["share"].unstack(fill_value=1.0)           # SiteName x TypeName
+# per-site PE per reachable-occupied loc (today's reachable type mix)
+_sh = _sh.reset_index()
+_sh["reach_pe"] = _sh["reach"] * _sh["TypeName"].map(PE_FACTOR).fillna(0.0)
+_ratio = (_sh.groupby("SiteName")["reach_pe"].sum()
+          / _sh.groupby("SiteName")["reach"].sum().replace(0, np.nan))
+
+REACH_TYPES = [t for t in PE_FACTOR if t != "N/A" and t in mm2.columns]
+
+def _reach_pe_frame(frame):
+    """Per-row reachable PE and reachable-occupied loc count."""
+    sh = share.reindex(frame["SiteName"]).fillna(1.0).reset_index(drop=True)
+    pe = pd.Series(0.0, index=frame.index)
+    locs = pd.Series(0.0, index=frame.index)
+    for t in REACH_TYPES:
+        s = sh[t].values if t in sh.columns else 1.0
+        v = pd.to_numeric(frame[t], errors="coerce").fillna(0.0).values * s
+        locs += v
+        pe += v * PE_FACTOR[t]
+    return pe, locs
+
+mm2["Reach PE"], _ = _reach_pe_frame(mm2)
+mm2["Reach PE"] = mm2["Reach PE"].round(1)
+
+def _site_series(frame, val_col_name):
+    pe, locs = _reach_pe_frame(frame)
+    tmp = frame[["SiteName", "Month"]].copy()
+    tmp[val_col_name] = pe
+    tmp["_reach_locs"] = locs
+    return tmp.groupby(["SiteName", "Month"]).sum(numeric_only=True)
+
+occ_model = _site_series(model_mm, "Reach_PE_Occupied_Model")
+occ_mom = _site_series(mm2, "Reach_PE_Occupied_Momentum")
+
+# live SKUs: count a merchant's SKUs only in months where they have presence
+_live = mm2[(pd.to_numeric(mm2["PE"], errors="coerce").fillna(0) > 0)
+            | (pd.to_numeric(mm2["Vol Cuft"], errors="coerce").fillna(0) > 0)]
+skus = (_live.groupby(["SiteName", "Month"])["SKUs"]
+             .apply(lambda s: pd.to_numeric(s, errors="coerce").fillna(0).sum()))
+
+rc = sheets["reach_capacity"].set_index("SiteName")["Total_reachable_locs"]
+srm = occ_mom.join(occ_model["Reach_PE_Occupied_Model"]).reset_index()
+srm["SKUs_Live"] = srm.set_index(["SiteName", "Month"]).index.map(skus).fillna(0).astype(int)
+srm["Total_Reachable_Locs"] = srm["SiteName"].map(rc)
+srm["Reach_PE_Capacity"] = (srm["SiteName"].map(rc) * srm["SiteName"].map(_ratio)).round(0)
+srm["Reach_PE_Available"] = (srm["Reach_PE_Capacity"] - srm["Reach_PE_Occupied_Momentum"]).clip(lower=0).round(0)
+srm["Reach_Fill_Pct"] = (srm["Reach_PE_Occupied_Momentum"] / srm["Reach_PE_Capacity"].replace(0, np.nan) * 100).round(1)
+region_map = model_mm.groupby("SiteName")["Region"].first() if "Region" in model_mm.columns else None
+if region_map is not None:
+    srm.insert(0, "Region", srm["SiteName"].map(region_map))
+srm["_o"] = srm["Month"].map(order)
+srm = (srm.sort_values(["SiteName", "_o"]).drop(columns="_o")
+          .rename(columns={"_reach_locs": "Reach_Locs_Occupied"}))
+srm["Reach_Locs_Occupied"] = srm["Reach_Locs_Occupied"].round(0)
+srm[["Reach_PE_Occupied_Model", "Reach_PE_Occupied_Momentum"]] = (
+    srm[["Reach_PE_Occupied_Model", "Reach_PE_Occupied_Momentum"]].round(0))
+sheets["site_reach_month"] = srm
+
+# Merchant-grain reach view (the Replit tool consumes merchant_mom directly):
+# per-row occupied Reach PE + MoM delta, and the site's reachable ceiling /
+# available repeated on every row of that (site, month) so fill can be
+# recomputed after move-layering.
+mm2["_o"] = mm2["Month"].map(order)
+mm2 = mm2.sort_values(["UserId", "SiteName", "_o"])
+mm2["Δ Reach PE"] = (mm2.groupby(["UserId", "SiteName"], dropna=False, sort=False)["Reach PE"]
+                        .diff().fillna(0).round(1))
+mm2 = mm2.drop(columns="_o")
+_cap = srm.set_index(["SiteName", "Month"])
+_k = pd.MultiIndex.from_frame(mm2[["SiteName", "Month"]])
+mm2["Site_Reach_PE_Capacity"] = _k.map(_cap["Reach_PE_Capacity"])
+mm2["Site_Reach_PE_Available"] = _k.map(_cap["Reach_PE_Available"])
+
 sheets["merchant_mom"] = mm2
 
 # site_mom: re-aggregate value columns from the adjusted merchant grain
@@ -268,10 +357,18 @@ readme = pd.DataFrame([
                 "capped at +12% MoM and 2.5x Now. Lift-only: max(model, momentum)."],
     ["lifted merchant-sites", len(res)],
     ["network Feb PE", f"{net_model_feb:,.0f} model -> {net_model_feb + res['lift_feb_pe'].sum():,.0f} momentum"],
-    ["adjusted sheets", "merchant_mom (+momentum_lifted/momentum_lift_pe cols), site_mom, "
-                        "site_summary + region_summary stock columns"],
+    ["adjusted sheets", "merchant_mom (+momentum_lifted, momentum_lift_pe, Reach PE, Δ Reach PE, "
+                        "Site_Reach_PE_Capacity, Site_Reach_PE_Available cols — reach view at "
+                        "merchant grain; SKUs already per row), site_mom, site_summary + "
+                        "region_summary stock columns"],
     ["NOT adjusted", "In/Out Units flows and the export sheet stay at model values — momentum "
                      "adjusts stock levels only; manual flats (CSE/EHPLabs) untouched"],
+    ["site_reach_month", "per (Site, Month): SKUs_Live (merchants with presence that month), "
+                         "Reach_Locs_Occupied, Total_Reachable_Locs, Reach_PE_Occupied_Model / "
+                         "_Momentum, Reach_PE_Capacity, Reach_PE_Available, Reach_Fill_Pct. "
+                         "Reachable PE = per-type projected locs x latest ACTUAL per-type reach "
+                         "share (user_breakdown) x PE-per-loc; capacity PE assumes today's "
+                         "reachable type mix. Fill % can exceed 100 (overflow signal)."],
 ], columns=["field", "value"])
 sheets = {"readme_momentum": readme, **sheets}
 
