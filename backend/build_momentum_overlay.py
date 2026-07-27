@@ -90,7 +90,9 @@ meta = mm.groupby(key).agg(CompanyName=("CompanyName", "first"), bucket=("bucket
 w = pd.read_pickle(MFW)
 w = w[w["IsPackagingMat"] == "No"].copy()
 w["WeekStart"] = pd.to_datetime(w["WeekStart"])
-wk = (w.groupby(["UserId", "SiteName", "WeekStart"])["OnHand_Cube"].sum()
+wk = (w.groupby(["UserId", "SiteName", "WeekStart"])
+        .agg(OnHand_Cube=("OnHand_Cube", "sum"),
+             Outbound_Cube_Total=("Outbound_Cube_Total", "sum"))
         .reset_index().sort_values("WeekStart"))
 
 rows = []
@@ -142,7 +144,75 @@ for (uid, site), grp in wk.groupby(["UserId", "SiteName"]):
         "months_lifted": int(sum(1 for a, b in zip(final_pe, model_pe) if a > b + 0.5)),
     })
 
+# ── new_lite WRO-wave lift ───────────────────────────────────────────────────
+# new_lite merchants are outside the trend rule (thin history), but BOOKED WROs
+# are observed commitments, not inference — e.g. Love in Faith @ FTW-1 with
+# 102K cuft of active WROs while the (broken, ~10x-actual) unit forecast drains
+# the engine path to the floor. Path: Now cube + WRO cube by arrival month −
+# ACTUAL trailing-13wk outbound run-rate (never the forecast), 2.5x ratio guard,
+# lift-only like everything else in this overlay. No MoM cap: physical booked
+# inbound may legitimately exceed 12%/mo (same treatment as pipeline lumps).
+_wro = pd.read_excel(DATA / "fallback.xlsx", sheet_name="inbound_wro")
+_wro["UserId"] = pd.to_numeric(_wro["UserId"], errors="coerce")
+_wro["mo"] = pd.to_datetime(_wro["Date"], errors="coerce").dt.to_period("M")
+_mo_of = {m: pd.Period(pd.to_datetime("01 " + m), freq="M") for m in FWD}
+_first_mo = min(_mo_of.values())
+_wro.loc[_wro["mo"] < _first_mo, "mo"] = _first_mo  # past-due open WROs land first month
+wro_cube = _wro.groupby(["UserId", "SiteName", "mo"])["Inbound_Cube"].sum()
+
+MIN_WRO_CUFT = 600.0   # ~10 PE of booked inbound to bother
+trend_keys = {(r["UserId"], r["SiteName"]) for r in rows}
+for (uid, site), grp in wk.groupby(["UserId", "SiteName"]):
+    k = (float(uid), site)
+    if k not in pe_p.index or (int(uid), site) in trend_keys:
+        continue
+    m = meta.loc[k]
+    if m["bucket"] != "new_lite" or bool(m.get("manual_flat", False)) or int(uid) in MANUAL_FLAT_UIDS:
+        continue
+    fut_wro = sum(wro_cube.get((uid, site, _mo_of[mo]), 0.0) for mo in FWD)
+    if fut_wro < MIN_WRO_CUFT:
+        continue
+    cube = grp.set_index("WeekStart")["OnHand_Cube"]
+    if len(cube) < 8:
+        continue
+    now_vol, now_pe = vol_p.loc[k, "Now"], pe_p.loc[k, "Now"]
+    if now_vol <= 0 or now_pe <= 0:
+        continue
+    out_rate = grp.sort_values("WeekStart").tail(13)["Outbound_Cube_Total"].sum() / 3.0
+    cuft_per_pe = now_vol / now_pe
+
+    mom_vol, run = [], now_vol
+    for mo in FWD:
+        run = min(max(run + wro_cube.get((uid, site, _mo_of[mo]), 0.0) - out_rate, 0.0),
+                  now_vol * RATIO_CAP)
+        mom_vol.append(run)
+    model_pe = [pe_p.loc[k, mo] for mo in FWD]
+    model_vol = [vol_p.loc[k, mo] for mo in FWD]
+    final_vol = [max(a, b) for a, b in zip(model_vol, mom_vol)]
+    final_pe = [max(mp, fv / cuft_per_pe) for mp, fv in zip(model_pe, final_vol)]
+    lift_feb = final_pe[-1] - model_pe[-1]
+    lift_peak = max(f - m_ for f, m_ in zip(final_pe, model_pe))
+    if lift_peak < 1.0:
+        continue
+    rows.append({
+        "UserId": int(uid), "SiteName": site, "CompanyName": m["CompanyName"],
+        "now_pe": round(now_pe, 1),
+        "slope_cuft_wk": 0.0,
+        "trend_26wk_pct": np.nan,
+        **{f"model_{mo}": round(p, 1) for mo, p in zip(FWD, model_pe)},
+        **{f"mom_{mo}": round(fp, 1) for mo, fp in zip(FWD, final_pe)},
+        "model_feb_pe": round(model_pe[-1], 1),
+        "momentum_feb_pe": round(final_pe[-1], 1),
+        "lift_feb_pe": round(lift_feb, 1),
+        "months_lifted": int(sum(1 for a, b in zip(final_pe, model_pe) if a > b + 0.5)),
+        "basis": "wro_wave",
+    })
+
 res = pd.DataFrame(rows).sort_values("lift_feb_pe", ascending=False)
+if "basis" in res.columns:
+    res["basis"] = res["basis"].fillna("trend")
+else:
+    res["basis"] = "trend"
 
 # sanity asserts: lift-only, no manual flats
 assert (res["momentum_feb_pe"] >= res["model_feb_pe"] - 0.01).all()
