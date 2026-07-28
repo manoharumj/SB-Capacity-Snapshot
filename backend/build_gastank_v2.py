@@ -1463,9 +1463,23 @@ def build_projections(
         # Trailing-actual outbound run-rate (mean of last 3 complete months,
         # excluding the partial current month). Used to clamp the Analytics
         # demand forecast so it can't over-drain — see OUTBOUND_FORECAST_MAX_MULT.
+        #
+        # Launch-aware (2026-07): out_pivot pads fill_value=0 for every month in
+        # the network window, and a mid-month go-live posts a sliver of a month.
+        # Both drag tail(3) for ramping merchants and understate the fcap
+        # ceiling — Reformed @ LTN-1 launched Mar '26 with 1,214 units vs
+        # 236-369K in the months after, so the cap landed ~33% under their real
+        # run-rate. Trim pre-launch zeros, then iteratively drop leading ramp
+        # months that are < 50% of the mean of what follows (keeping >= 1).
+        # Established merchants are untouched: tail(3) only reads the last 3
+        # months, so trimming the front changes nothing once history is deep.
         trailing_out_actual = 0.0
         if out_series is not None and len(out_series) > 0:
             _os_c = out_series[out_series.index < today_period].sort_index()
+            _os_c = _os_c[_os_c.cumsum() > 0]   # trim pre-launch zero padding
+            while (len(_os_c) >= 2
+                   and float(_os_c.iloc[0]) < 0.5 * float(_os_c.iloc[1:].mean())):
+                _os_c = _os_c.iloc[1:]
             if len(_os_c) > 0:
                 trailing_out_actual = float(_os_c.tail(3).mean())
                 if not np.isfinite(trailing_out_actual):

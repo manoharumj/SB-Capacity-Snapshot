@@ -343,9 +343,37 @@ _live = mm2[(pd.to_numeric(mm2["PE"], errors="coerce").fillna(0) > 0)
 skus = (_live.groupby(["SiteName", "Month"])["SKUs"]
              .apply(lambda s: pd.to_numeric(s, errors="coerce").fillna(0).sum()))
 
+# Pipeline SKU pick-face claim (2026-07-28): incoming pipeline merchants land
+# roughly one SKU per reachable pick face — demand the cube-derived reach math
+# can't see (a 5,000-SKU / 24-PE merchant books just 24 pallet locs). Claim =
+# SKUs of pipeline_only rows with presence that month, netted against the
+# site's reachable OPEN locs. Per-type (bin+shelf) availability isn't in local
+# data — user_breakdown is occupied-only and historical.sql aggregates
+# ReachableLocations across types — so the net is against TOTAL reachable open
+# (an upper bound for "bins+shelves open"); a location-master by-type query
+# can tighten this once DB access allows.
+_pl = _live[_live["bucket"] == "pipeline_only"].copy()
+_pl["SKUs"] = pd.to_numeric(_pl["SKUs"], errors="coerce").fillna(0)
+_pl["_vol"] = pd.to_numeric(_pl["Vol Cuft"], errors="coerce").fillna(0)
+# Pick-face pool routing (user, 2026-07-28): small reachable locations are
+# Bin / Shelf / RingBin / ShoeShelf / DrawerBin; reachable PALLET locations
+# serve high-velocity / bulky profiles. Route each pipeline merchant by
+# density — peak projected cube per SKU >= 20 (slotting's pallet-dominant
+# band) claims reachable pallet faces, below claims small-loc faces.
+_peak = _pl.groupby(["UserId", "SiteName"])["_vol"].transform("max")
+_pl["_pallet_face"] = (_peak / _pl["SKUs"].replace(0, np.nan)) >= 20.0
+pl_skus = _pl.groupby(["SiteName", "Month"])["SKUs"].sum()
+pl_small = _pl[~_pl["_pallet_face"]].groupby(["SiteName", "Month"])["SKUs"].sum()
+pl_pallet = _pl[_pl["_pallet_face"]].groupby(["SiteName", "Month"])["SKUs"].sum()
+
 rc = sheets["reach_capacity"].set_index("SiteName")["Total_reachable_locs"]
 srm = occ_mom.join(occ_model["Reach_PE_Occupied_Model"]).reset_index()
 srm["SKUs_Live"] = srm.set_index(["SiteName", "Month"]).index.map(skus).fillna(0).astype(int)
+srm["Pipeline_SKUs_Live"] = (srm.set_index(["SiteName", "Month"]).index.map(pl_skus)
+                                .fillna(0).astype(int))
+_srm_key = srm.set_index(["SiteName", "Month"]).index
+srm["Pipeline_SKUs_SmallLoc"] = _srm_key.map(pl_small).fillna(0).astype(int)
+srm["Pipeline_SKUs_PalletFace"] = _srm_key.map(pl_pallet).fillna(0).astype(int)
 srm["Total_Reachable_Locs"] = srm["SiteName"].map(rc)
 srm["Reach_PE_Capacity"] = (srm["SiteName"].map(rc) * srm["SiteName"].map(_ratio)).round(0)
 srm["Reach_PE_Available"] = (srm["Reach_PE_Capacity"] - srm["Reach_PE_Occupied_Momentum"]).clip(lower=0).round(0)
@@ -357,6 +385,16 @@ srm["_o"] = srm["Month"].map(order)
 srm = (srm.sort_values(["SiteName", "_o"]).drop(columns="_o")
           .rename(columns={"_reach_locs": "Reach_Locs_Occupied"}))
 srm["Reach_Locs_Occupied"] = srm["Reach_Locs_Occupied"].round(0)
+# SKU-claim view: open reachable locs minus the pipeline SKU pick-face claim.
+# Deliberately NOT floored at 0 — negative = the incoming SKU count alone
+# overflows the site's reachable open space (same overflow-signal convention
+# as Reach_Fill_Pct > 100).
+srm["Reach_Locs_Open"] = (srm["Total_Reachable_Locs"] - srm["Reach_Locs_Occupied"]).round(0)
+srm["Reach_Open_Net_of_Pipeline_SKUs"] = (
+    srm["Reach_Locs_Open"] - srm["Pipeline_SKUs_Live"]).round(0)
+srm["SKU_Claim_Fill_Pct"] = (
+    (srm["Reach_Locs_Occupied"] + srm["Pipeline_SKUs_Live"])
+    / srm["Total_Reachable_Locs"].replace(0, np.nan) * 100).round(1)
 srm[["Reach_PE_Occupied_Model", "Reach_PE_Occupied_Momentum"]] = (
     srm[["Reach_PE_Occupied_Model", "Reach_PE_Occupied_Momentum"]].round(0))
 sheets["site_reach_month"] = srm
@@ -439,6 +477,16 @@ readme = pd.DataFrame([
                          "Reachable PE = per-type projected locs x latest ACTUAL per-type reach "
                          "share (user_breakdown) x PE-per-loc; capacity PE assumes today's "
                          "reachable type mix. Fill % can exceed 100 (overflow signal)."],
+    ["SKU-claim view", "Pipeline_SKUs_Live = SKUs of pipeline_only merchants live that month "
+                       "(one SKU ~ one reachable pick face — demand the cube math can't see). "
+                       "Split by density (peak cuft/SKU >= 20 = pallet-dominant): "
+                       "Pipeline_SKUs_SmallLoc claims Bin/Shelf/RingBin/ShoeShelf/DrawerBin "
+                       "faces; Pipeline_SKUs_PalletFace claims reachable PALLET faces "
+                       "(high-velocity / bulky). Reach_Locs_Open = Total_Reachable_Locs - "
+                       "Reach_Locs_Occupied; Reach_Open_Net_of_Pipeline_SKUs = Open - "
+                       "Pipeline_SKUs_Live (negative = overflow); SKU_Claim_Fill_Pct = "
+                       "(Occupied + Pipeline SKUs) / Total. Nets are vs TOTAL reachable open "
+                       "until reachable_locs_by_type.sql lands per-pool open capacity."],
 ], columns=["field", "value"])
 sheets = {"readme_momentum": readme, **sheets}
 
