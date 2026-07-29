@@ -86,8 +86,17 @@ flag = piv[(piv["Now"] >= MIN_PE) & (piv["Ratio"] >= RATIO_THRESH)].copy()
 # Drop already-normalized merchants (AMOS)
 pre_excl_count = len(flag)
 flag = flag[~flag.index.get_level_values("UserId").isin(EXCLUDE_UIDS)]
+# Drop plan-pinned merchants (MerchForecast — backend/merchant_forecast.py):
+# the pin overwrites their rows after this cap anyway; capping first would
+# only pollute the audit with superseded numbers.
+from backend.merchant_forecast import apply_merchant_forecast, plan_covered_pairs
+_mf_pairs = plan_covered_pairs(mm)
+if _mf_pairs:
+    flag = flag[[(s, u) not in _mf_pairs
+                 for u, s in zip(flag.index.get_level_values("UserId"),
+                                 flag.index.get_level_values("SiteName"))]]
 flag = flag.sort_values("Peak", ascending=False)
-print(f"Flagged: {len(flag)} (UserId, SiteName) pairs  (excluded {pre_excl_count - len(flag)} hand-normalized)")
+print(f"Flagged: {len(flag)} (UserId, SiteName) pairs  (excluded {pre_excl_count - len(flag)} hand-normalized/plan-pinned)")
 
 # Build audit rows: before vs after per merchant
 audit_rows = []
@@ -150,6 +159,10 @@ from backend.manual_overrides import flatten_flagged, MANUAL_FLAT_UIDS
 mm, _n_flat = flatten_flagged(mm)
 if _n_flat:
     print(f"manual flat overrides: {_n_flat} rows pinned at Now (uids: {sorted(MANUAL_FLAT_UIDS)})", flush=True)
+
+# Merchant-supplied forecast pinning (Out Source = "MerchForecast") — stock
+# pinned to the merchant's own on-hand plan; see backend/merchant_forecast.py.
+mm, _n_mf = apply_merchant_forecast(mm, export=sheets.get("export"))
 
 sheets["merchant_mom"] = mm
 

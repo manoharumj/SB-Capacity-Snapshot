@@ -85,6 +85,10 @@ pe_p = g.pivot_table(index=key, columns="Month", values="pe", fill_value=0.0).re
 vol_p = g.pivot_table(index=key, columns="Month", values="vol", fill_value=0.0).reindex(columns=MONTHS, fill_value=0.0)
 meta = mm.groupby(key).agg(CompanyName=("CompanyName", "first"), bucket=("bucket", "first"),
                            manual_flat=("manual_flat", "max") if "manual_flat" in mm.columns else ("bucket", "size"))
+# Plan-pinned merchants (Out Source = "MerchForecast") are excluded from both
+# lift bases — the merchant's own plan supersedes model-derived momentum.
+meta["merch_forecast"] = (mm.groupby(key)["merch_forecast"].max()
+                          if "merch_forecast" in mm.columns else False)
 
 # ── actual side ──────────────────────────────────────────────────────────────
 w = pd.read_pickle(MFW)
@@ -102,7 +106,8 @@ for (uid, site), grp in wk.groupby(["UserId", "SiteName"]):
         continue
     m = meta.loc[k]
     # NOTE: np.bool_(True) is not `is True`; compare by value (manual-flat leak)
-    if m["bucket"] != "established" or bool(m.get("manual_flat", False)) or int(uid) in MANUAL_FLAT_UIDS:
+    if (m["bucket"] != "established" or bool(m.get("manual_flat", False))
+            or bool(m.get("merch_forecast", False)) or int(uid) in MANUAL_FLAT_UIDS):
         continue
     cube = grp.set_index("WeekStart")["OnHand_Cube"]
     if len(cube) < MIN_WKS or cube.iloc[-1] < MIN_CUFT:
@@ -167,7 +172,8 @@ for (uid, site), grp in wk.groupby(["UserId", "SiteName"]):
     if k not in pe_p.index or (int(uid), site) in trend_keys:
         continue
     m = meta.loc[k]
-    if m["bucket"] != "new_lite" or bool(m.get("manual_flat", False)) or int(uid) in MANUAL_FLAT_UIDS:
+    if (m["bucket"] != "new_lite" or bool(m.get("manual_flat", False))
+            or bool(m.get("merch_forecast", False)) or int(uid) in MANUAL_FLAT_UIDS):
         continue
     fut_wro = sum(wro_cube.get((uid, site, _mo_of[mo]), 0.0) for mo in FWD)
     if fut_wro < MIN_WRO_CUFT:
@@ -470,7 +476,9 @@ readme = pd.DataFrame([
                         "merchant grain; SKUs already per row), site_mom, site_summary + "
                         "region_summary stock columns"],
     ["NOT adjusted", "In/Out Units flows and the export sheet stay at model values — momentum "
-                     "adjusts stock levels only; manual flats (CSE/EHPLabs) untouched"],
+                     "adjusts stock levels only; manual flats (CSE/EHPLabs) untouched; "
+                     "plan-pinned merchants (Out Source = MerchForecast, e.g. AMOS H2 plan) "
+                     "excluded from both lift bases — the merchant's plan supersedes"],
     ["site_reach_month", "per (Site, Month): SKUs_Live (merchants with presence that month), "
                          "Reach_Locs_Occupied, Total_Reachable_Locs, Reach_PE_Occupied_Model / "
                          "_Momentum, Reach_PE_Capacity, Reach_PE_Available, Reach_Fill_Pct. "

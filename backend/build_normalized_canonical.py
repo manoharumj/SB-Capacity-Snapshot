@@ -145,6 +145,12 @@ def main() -> int:
         print(f"manual flat overrides: {n_flat} rows pinned at Now "
               f"(uids: {sorted(MANUAL_FLAT_UIDS)})")
 
+    # Merchant-supplied forecast pinning (Out Source = "MerchForecast" — see
+    # backend/merchant_forecast.py; AMOS H2 plan). After flatten, BEFORE the
+    # site_mom re-aggregation so site totals inherit the pinned stock.
+    from backend.merchant_forecast import apply_merchant_forecast
+    mm, n_mf = apply_merchant_forecast(mm, export=ex)
+
     # Rebuild site_mom's value columns from the SCALED merchant_mom (rather
     # than rescaling site_mom independently) so the two sheets stay coherent —
     # the known post-normalize staleness trap. Static id/meta cols pass through.
@@ -175,6 +181,8 @@ def main() -> int:
                    "(same tunables as normalize_over_projected.py), applied across the "
                    "full month axis"],
         ["Flagged merchants", str(len(flagged))],
+        ["MerchForecast pins", f"{n_mf} (site,uid) pairs pinned to a merchant-supplied "
+                               "on-hand plan (see backend/merchant_forecast.py)"],
     ], columns=["field", "value"])
 
     with pd.ExcelWriter(OUT, engine="openpyxl", mode="w") as xw:
