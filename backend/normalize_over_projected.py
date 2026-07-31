@@ -164,6 +164,13 @@ if _n_flat:
 # pinned to the merchant's own on-hand plan; see backend/merchant_forecast.py.
 mm, _n_mf = apply_merchant_forecast(mm, export=sheets.get("export"))
 
+# Dims-sanity flags (backend/data_quality.py — AMOS lesson): mark merchant-
+# sites whose stored cube physically can't fit their locations.
+from backend.data_quality import add_dims_flags, mirror_flag_to_mm
+if "export" in sheets:
+    sheets["export"], _n_dims = add_dims_flags(sheets["export"])
+    mm = mirror_flag_to_mm(mm, sheets["export"])
+
 sheets["merchant_mom"] = mm
 
 # ── Audit ──

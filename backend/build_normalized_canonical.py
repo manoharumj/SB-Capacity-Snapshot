@@ -151,6 +151,12 @@ def main() -> int:
     from backend.merchant_forecast import apply_merchant_forecast
     mm, n_mf = apply_merchant_forecast(mm, export=ex)
 
+    # Dims-sanity flags (see backend/data_quality.py — AMOS lesson): mark
+    # merchant-sites whose stored cube physically can't fit their locations.
+    from backend.data_quality import add_dims_flags, mirror_flag_to_mm
+    ex, _n_dims = add_dims_flags(ex)
+    mm = mirror_flag_to_mm(mm, ex)
+
     # Rebuild site_mom's value columns from the SCALED merchant_mom (rather
     # than rescaling site_mom independently) so the two sheets stay coherent —
     # the known post-normalize staleness trap. Static id/meta cols pass through.

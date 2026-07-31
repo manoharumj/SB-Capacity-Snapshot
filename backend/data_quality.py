@@ -1,0 +1,75 @@
+"""Data-quality flags for merchant-level cube accounting.
+
+Dims-sanity check (AMOS lesson, 2026-07-29): some merchants' item dims are
+inflated, so Product_cube (Quantity x L x W x H) wildly overstates physical
+volume — AMOS @ ONT-11 carried 1.46M "cuft" across ~4,200 pallet locations
+(347 cuft per 60-cuft pallet loc, ~5.8x physical). Every AMOS projection
+blow-up traced back to that: cube-based trajectories, cube-derived flows and
+cube-per-unit conversions all inherit the poison. Location counts (and PE
+derived from them) are the trustworthy lens.
+
+`add_dims_flags(export)` computes, per (SiteName, UserId) row:
+    dims_ratio   = VolumeStored / sum(current_<type> locs x physical cuft cap)
+    dims_suspect = ratio >= DIMS_SUSPECT_RATIO (default 2.5)
+
+Threshold rationale: legit overfill / dense stacking runs 1.2-1.5x (Product
+Cube % is allowed to exceed 100), so 2.5x separates real dims garbage from
+honest density. Rows with < MIN_LOC_CUFT of location capacity are skipped
+(dust / pure outside-map storage — a different problem, not a dims one).
+
+Consumers: build_normalized_canonical.py and normalize_over_projected.py call
+this on the export sheet and mirror the flag onto merchant_mom rows so pivots
+can filter on it. Downstream guidance: when dims_suspect, prefer PE /
+type-loc-based cube (locs x physical cap) over VolumeStored-derived numbers.
+"""
+import numpy as np
+import pandas as pd
+
+# Physical cuft per occupied location, by DIM_PackageType.Type name.
+# RingBin/ShoeShelf/DrawerBin use bin/shelf-class sizes (DIM_PackageType is
+# authoritative for names; historical.sql's 6=Tote/7=Cart comment is stale).
+TYPE_CUFT_CAP = {
+    "N/A": 0.0, "Bin": 0.91, "Pallette": 60.0, "Shelf": 6.71,
+    "HalfPallet": 30.0, "DoublePallet": 120.0, "RingBin": 0.91,
+    "ShoeShelf": 6.71, "TallPallet": 80.0, "BulkPallet": 120.0,
+    "DrawerBinS": 0.91, "DrawerBinL": 0.91,
+}
+DIMS_SUSPECT_RATIO = 2.5
+MIN_LOC_CUFT = 500.0   # need a meaningful location footprint to judge dims
+
+
+def add_dims_flags(export: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    """Add dims_ratio + dims_suspect to the export frame. Returns (df, n_flagged)."""
+    export = export.copy()
+    cap = pd.Series(0.0, index=export.index)
+    for t, c in TYPE_CUFT_CAP.items():
+        col = f"current_{t}"
+        if col in export.columns and c:
+            cap = cap + pd.to_numeric(export[col], errors="coerce").fillna(0.0) * c
+    vol = pd.to_numeric(export.get("VolumeStored"), errors="coerce").fillna(0.0)
+    ratio = np.where(cap >= MIN_LOC_CUFT, vol / cap.replace(0, np.nan), np.nan)
+    export["dims_ratio"] = np.round(ratio, 2)
+    export["dims_suspect"] = pd.Series(ratio, index=export.index) >= DIMS_SUSPECT_RATIO
+    n = int(export["dims_suspect"].sum())
+    if n:
+        worst = export[export["dims_suspect"]].nlargest(5, "dims_ratio")
+        print(f"[dims] {n} merchant-sites flagged dims_suspect (stored cube >= "
+              f"{DIMS_SUSPECT_RATIO}x physical loc capacity). Worst:")
+        for _, r in worst.iterrows():
+            print(f"  {str(r.get('SiteName'))[:30]:<30} uid={r.get('UserId')} "
+                  f"{str(r.get('CompanyName'))[:24]:<24} ratio={r['dims_ratio']:.1f}x "
+                  f"({r.get('VolumeStored'):,.0f} cuft stored)")
+    return export, n
+
+
+def mirror_flag_to_mm(mm: pd.DataFrame, export: pd.DataFrame) -> pd.DataFrame:
+    """Copy dims_suspect onto merchant_mom rows by (SiteName, UserId)."""
+    if "dims_suspect" not in export.columns:
+        return mm
+    # groupby-max: export can carry duplicate (site, uid) keys (e.g. NaN-uid
+    # pipeline rows) — any flagged duplicate marks the pair suspect
+    key = (export.groupby(["SiteName", "UserId"], dropna=False)["dims_suspect"].max())
+    idx = pd.MultiIndex.from_frame(mm[["SiteName", "UserId"]])
+    mm = mm.copy()
+    mm["dims_suspect"] = idx.map(key).fillna(False).astype(bool)
+    return mm

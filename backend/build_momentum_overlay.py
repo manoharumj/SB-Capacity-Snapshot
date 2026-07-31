@@ -405,6 +405,94 @@ srm[["Reach_PE_Occupied_Model", "Reach_PE_Occupied_Momentum"]] = (
     srm[["Reach_PE_Occupied_Model", "Reach_PE_Occupied_Momentum"]].round(0))
 sheets["site_reach_month"] = srm
 
+# ── dock_load: receiving-throughput view (AMOS lesson — flow != stock) ──────
+# Storage fill answers "how full is the floor"; this answers "how much is
+# hitting the docks". Committed inbound cube per (site, month) from the three
+# cube-native sources: booked WROs (fallback inbound_wro), pipeline
+# EstimatedCube by expected_arrival, and merchant-plan inbound flows (their
+# gross receiving, e.g. AMOS PA Dec = 13.4K plt — a dock/labor question even
+# though storage only reaches ~2.7K PE). Model In/Out Units are per-merchant
+# units and can't be cube-summed, so they are deliberately absent. Plan-covered
+# merchants' own WROs are excluded from WRO_In_Cuft (their committed inbound is
+# already in MerchFC_In_Cuft) — no double count. Past-due arrivals clamp into
+# the first forward month.
+from collections import defaultdict as _dd
+from os import environ as _environ
+_fwd = [m for m in order if m != "Now"]
+_mo_p = {m: pd.Period(pd.to_datetime("01 " + m), freq="M") for m in _fwd}
+_first_p = min(_mo_p.values())
+_lbl_of = {v: k for k, v in _mo_p.items()}
+_dock = _dd(lambda: {"wro": 0.0, "pipe": 0.0, "mf_in": 0.0, "mf_out": 0.0})
+
+def _pair_key(sites, uids):
+    """(SiteName, int uid) pairs robust to float/int dtype drift across sheets."""
+    u = pd.to_numeric(uids, errors="coerce")
+    return {(s, int(x)) for s, x in zip(sites, u) if pd.notna(x)}
+
+_cov_pairs = (_pair_key(mm2.loc[mm2["merch_forecast"] == True, "SiteName"],
+                        mm2.loc[mm2["merch_forecast"] == True, "UserId"])
+              if "merch_forecast" in mm2.columns else set())
+try:
+    _wro = pd.read_excel(DATA / "fallback.xlsx", sheet_name="inbound_wro")
+    _wro["Date"] = pd.to_datetime(_wro["Date"], errors="coerce")
+    _wro = _wro.dropna(subset=["Date"])
+    _wro_u = pd.to_numeric(_wro["UserId"], errors="coerce")
+    _wro_covered = [(s, int(x)) in _cov_pairs if pd.notna(x) else False
+                    for s, x in zip(_wro["SiteName"], _wro_u)]
+    _wro = _wro[~pd.Series(_wro_covered, index=_wro.index)]
+    _wro["_p"] = _wro["Date"].dt.to_period("M").map(lambda p: p if p >= _first_p else _first_p)
+    for (site, p), v in _wro.groupby(["SiteName", "_p"])["Inbound_Cube"].sum().items():
+        if p in _lbl_of:
+            _dock[(site, _lbl_of[p])]["wro"] += float(v)
+    _pipe = pd.read_excel(DATA / "fallback.xlsx", sheet_name="merchant_pipeline")
+    _pipe["expected_arrival"] = pd.to_datetime(_pipe["expected_arrival"], errors="coerce")
+    _pipe = _pipe.dropna(subset=["expected_arrival"])
+    _pipe = _pipe[pd.to_numeric(_pipe["EstimatedCube"], errors="coerce").fillna(0) > 0]
+    _pipe["_p"] = _pipe["expected_arrival"].dt.to_period("M").map(lambda p: p if p >= _first_p else _first_p)
+    for (site, p), v in _pipe.groupby(["SiteName", "_p"])["EstimatedCube"].sum().items():
+        if p in _lbl_of:
+            _dock[(site, _lbl_of[p])]["pipe"] += float(v)
+except Exception as _e:
+    print(f"dock_load: WRO/pipeline sources unavailable ({_e}) — partial sheet")
+
+from backend.merchant_forecast import load_plan as _load_plan
+_loaded = _load_plan()
+if _loaded and _cov_pairs:
+    _meta, _groups, _plan = _loaded
+    _scen = _environ.get("MERCH_FC_SCENARIO", str(_meta.get("scenario_default", "BASE"))).upper()
+    _plan = _plan[_plan["Scenario"] == _scen]
+    _cur_p = pd.Period(pd.Timestamp.today(), freq="M")
+    _cov_mm = mm2[(mm2["merch_forecast"] == True) & (mm2["Month"] == "Now")]
+    for _, g in _groups.iterrows():
+        _srx = g["SiteRegex"]
+        _gnow = _cov_mm[_cov_mm["SiteName"].astype(str).str.contains(_srx, na=False, regex=True)]
+        _pe_site = _gnow.groupby("SiteName")["PE"].sum()
+        _pe_site = _pe_site[_pe_site > 0]
+        if _pe_site.empty:
+            continue
+        _shares = _pe_site / _pe_site.sum()
+        _gp = _plan[_plan["Group"] == g["Group"]]
+        for flow, key in (("inbound", "mf_in"), ("outbound", "mf_out")):
+            for mo, cuft in _gp[_gp["Flow"] == flow].set_index("Month")["Cuft"].items():
+                if mo in _mo_p and _mo_p[mo] > _cur_p:
+                    for site, sh in _shares.items():
+                        _dock[(site, mo)][key] += float(cuft) * sh
+
+_dl = pd.DataFrame([{"SiteName": s, "Month": m, "WRO_In_Cuft": round(d["wro"], 0),
+                     "Pipeline_In_Cuft": round(d["pipe"], 0),
+                     "MerchFC_In_Cuft": round(d["mf_in"], 0),
+                     "Total_In_Cuft": round(d["wro"] + d["pipe"] + d["mf_in"], 0),
+                     "Total_In_PltEq": round((d["wro"] + d["pipe"] + d["mf_in"]) / 60.0, 0),
+                     "MerchFC_Out_Cuft": round(d["mf_out"], 0)}
+                    for (s, m), d in _dock.items()])
+if not _dl.empty:
+    _dl["_o"] = _dl["Month"].map(order)
+    _dl = _dl.sort_values(["SiteName", "_o"]).drop(columns="_o")
+    if region_map is not None:
+        _dl.insert(0, "Region", _dl["SiteName"].map(region_map))
+    sheets["dock_load"] = _dl
+    print(f"dock_load: {_dl.SiteName.nunique()} sites x {_dl.Month.nunique()} months")
+
 # Merchant-grain reach view (the Replit tool consumes merchant_mom directly):
 # per-row occupied Reach PE + MoM delta, and the site's reachable ceiling /
 # available repeated on every row of that (site, month) so fill can be
@@ -485,6 +573,13 @@ readme = pd.DataFrame([
                          "Reachable PE = per-type projected locs x latest ACTUAL per-type reach "
                          "share (user_breakdown) x PE-per-loc; capacity PE assumes today's "
                          "reachable type mix. Fill % can exceed 100 (overflow signal)."],
+    ["dock_load", "per (Site, Month) committed RECEIVING cube (flow, not stock): "
+                  "WRO_In_Cuft (booked WROs, plan-covered merchants excluded), "
+                  "Pipeline_In_Cuft (EstimatedCube @ expected_arrival), MerchFC_In_Cuft / "
+                  "_Out_Cuft (merchant-plan gross flows), Total_In_PltEq (=cuft/60). "
+                  "Past-due arrivals clamp into the first forward month. Use for dock/"
+                  "labor planning — a cross-dock merchant can hit receiving hard while "
+                  "storage barely moves (AMOS PA Dec: ~13.4K plt in, ~2.7K PE held)."],
     ["SKU-claim view", "Pipeline_SKUs_Live = SKUs of pipeline_only merchants live that month "
                        "(one SKU ~ one reachable pick face — demand the cube math can't see). "
                        "Split by density (peak cuft/SKU >= 20 = pallet-dominant): "
