@@ -43,8 +43,14 @@ RATIO_THRESH    = 2.5    # flag if peak / now >= 2.5×
 MIN_PE          = 50.0   # only consider merchants with Now PE >= 50 (avoid tiny baselines)
 MAX_MOM_GROWTH  = 0.12   # 12% MoM = ~2.5× over 8 months — the upper edge of "plausible"
 
-MONTHS = ["Now","Jul 2026","Aug 2026","Sep 2026","Oct 2026","Nov 2026",
-          "Dec 2026","Jan 2027","Feb 2027"]
+from backend.gastank_window import month_labels, describe
+# Derived from GASTANK_TODAY, not hardcoded — see backend/gastank_window.py.
+# This one matters most in the chain: line ~82 does
+# `piv.reindex(columns=MONTHS, fill_value=0)`, so a list that disagrees with the
+# build turns the stale month into an all-zero column AND drops the new
+# horizon-end month outright — an uncapped, silently truncated export.
+MONTHS = month_labels()
+print(describe(), flush=True)
 
 # Manual AMOS linear override (normalize_amos_pe.py) retired for the 2026-06-17+
 # builds — its hard-coded Oct anchor (10,193 PE) drifted to 17,366 in the fresh

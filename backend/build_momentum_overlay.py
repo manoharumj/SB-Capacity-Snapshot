@@ -54,9 +54,13 @@ MFW = DATA / ".gastank_v2_cache" / "merchant_fc_week.pkl"
 OUT = DATA / f"momentum_overlay_{BUILD_DATE}.xlsx"
 print(f"targeting build: {BUILD_DATE}")
 
-MONTHS = ["Now", "Jul 2026", "Aug 2026", "Sep 2026", "Oct 2026", "Nov 2026",
-          "Dec 2026", "Jan 2027", "Feb 2027"]
+from backend.gastank_window import month_labels, describe
+# Derived from GASTANK_TODAY, not hardcoded — see backend/gastank_window.py.
+# NOTE: the `*_feb_pe` column names below are historical; they always mean
+# HORIZON-END (MONTHS[-1]), which is Mar 2027 under the 2026-07-15 pin.
+MONTHS = month_labels()
 FWD = MONTHS[1:]
+print(describe(), flush=True)
 WKS_PER_MONTH = 4.33
 DAMP = 0.85           # monthly momentum decay
 MAX_MOM_GROWTH = 0.12  # same ceiling as normalize_over_projected
@@ -230,7 +234,7 @@ site_roll = res.groupby("SiteName").agg(
     momentum_feb_pe=("momentum_feb_pe", "sum"),
     lift_feb_pe=("lift_feb_pe", "sum")).round(0).sort_values("lift_feb_pe", ascending=False)
 
-net_model_feb = pe_p["Feb 2027"].sum()
+net_model_feb = pe_p[MONTHS[-1]].sum()   # horizon-end, whatever the pin says
 summary = pd.DataFrame([
     ("build", FN.name),
     ("eligible+lifted merchant-sites", len(res)),

@@ -32,8 +32,11 @@ PE_FACTOR = {
 PIPELINE_ZERO_TYPES = [t for t in PE_FACTOR if t != "Pallette"]
 LOC_TYPES = list(PE_FACTOR.keys())
 
-MONTH_ORDER = ["Now","Jul 2026","Aug 2026","Sep 2026","Oct 2026","Nov 2026",
-               "Dec 2026","Jan 2027","Feb 2027"]
+from backend.gastank_window import month_labels, describe
+# Derived from GASTANK_TODAY, not hardcoded — a literal list silently reindexes
+# to all-zero columns the moment the pin rolls. See backend/gastank_window.py.
+MONTH_ORDER = month_labels()
+print(describe(), flush=True)
 
 def _open(p):
     try: return pd.ExcelFile(p)

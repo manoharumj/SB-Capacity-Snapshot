@@ -47,18 +47,21 @@ def _get(fc, year, month):
     if len(row): return float(row["Outbound_Units"].iloc[0])
     return 0.0
 
-# Forward months (period objects to match build_gastank_v2's expectations)
-FORWARD = [(2026, m) for m in [7, 8, 9, 10, 11, 12]] + [(2027, 1), (2027, 2)]
+# Forward months (period objects to match build_gastank_v2's expectations).
+# Derived from GASTANK_TODAY so the overlay window can never drift out of step
+# with the build it is overlaying — see backend/gastank_window.py.
+from backend.gastank_window import forward_periods, describe
+print(describe(), flush=True)
+FORWARD = [(p.year, p.month) for p in forward_periods()]
 
 OVERRIDES = {}  # (uid, fc, month_period) -> units
 for fc, site_name in AMOS_FCS.items():
     print(f"\n[OVERLAY] AMOS @ {site_name} (FC {fc}):", flush=True)
     for (y, m) in FORWARD:
-        # Prior-year-same-month: Jul '26 → Jul '25; Jan '27 → Jan '26 (most recent)
-        if y == 2027:
-            src_y = 2026  # 2027 Jan = 2026 Jan (most recent actual)
-        else:
-            src_y = 2025
+        # Prior-year-same-month: Aug '26 <- Aug '25; Jan '27 <- Jan '26. The old
+        # code special-cased 2027 -> 2026; y-1 reproduces both branches exactly
+        # and keeps working as the window rolls.
+        src_y = y - 1
         val = _get(fc, src_y, m)
         period = pd.Period(f"{y}-{m:02d}", freq="M")
         OVERRIDES[(AMOS_UID, fc, period)] = val

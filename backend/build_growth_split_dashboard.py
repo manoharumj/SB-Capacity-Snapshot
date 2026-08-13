@@ -34,8 +34,10 @@ if not SRC.exists():
 FB = DATA / "fallback.xlsx"
 DST = DATA / f"growth_split_dashboard_{_TODAY}.html"
 
-MONTHS = ["Now", "Jul 2026", "Aug 2026", "Sep 2026", "Oct 2026", "Nov 2026",
-          "Dec 2026", "Jan 2027", "Feb 2027"]
+from backend.gastank_window import month_labels, describe
+# Derived from GASTANK_TODAY, not hardcoded — see backend/gastank_window.py.
+MONTHS = month_labels()
+print(describe(), flush=True)
 PE_FACTOR = {"Bin": 1/36, "Pallette": 1.0, "Shelf": 1/10.5, "HalfPallet": 0.5,
              "DoublePallet": 2.0, "RingBin": 1/36, "ShoeShelf": 1/10.5,
              "TallPallet": 2.0, "BulkPallet": 4.0, "DrawerBinS": 1/36, "DrawerBinL": 1/36}

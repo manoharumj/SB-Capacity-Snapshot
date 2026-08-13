@@ -1,4 +1,5 @@
 import logging
+import os
 import threading
 import pandas as pd
 from pathlib import Path
@@ -304,13 +305,39 @@ def read_big_sheet(name: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
+_PARTIAL_PULL_MIN_RATIO = 0.85   # live pull must retain >=85% of rows it replaces
+
+
+class PartialPullError(ValueError):
+    """A live pull looks truncated against what it would overwrite.
+
+    Raised by `write_big_sheet_merge` and deliberately re-raised past that
+    function's otherwise-non-fatal write handler: a swallowed partial-pull
+    warning is how bad forecast data reaches a dashboard while the refresh
+    still prints DONE. Callers should treat it as a failed refresh step.
+    """
+
+
 def write_big_sheet_merge(name: str, df_live: pd.DataFrame, key_cols: list,
-                          sort_cols: list | None = None, date_col: str | None = None) -> None:
+                          sort_cols: list | None = None, date_col: str | None = None,
+                          partial_pull_guard: bool = True) -> None:
     """Key-merge df_live into the pickle sidecar for `name` (atomic write).
 
     Replaces existing rows whose key matches df_live, retains other existing
     rows, appends new rows. No xlsx whole-workbook rewrite — writes only the
     one pickle. Mirrors the row-merge semantics the old xlsx upserts used.
+
+    PARTIAL-PULL GUARD (2026-08-06): the merge is faithful — it replaces every
+    key the live frame carries. That makes it a silent amplifier for a *partial*
+    source read: on 2026-08-06 the UFM refresh caught Analytics'
+    Upo_Forecast_table mid-load and returned 977,465 rows where a re-pull 50 min
+    later returned 1,131,895. The merge dutifully overwrote good keys with the
+    sparse ones, collapsing forward D2C forecast ~10x network-wide (Nov 29.6M ->
+    2.2M) with NO error raised — the kind of failure that reaches leadership as a
+    confidently wrong glide path. Sibling of the existing 0-row guard in
+    `_load_or_query`: a pull that shrinks sharply against what it is about to
+    replace is refused rather than cached. Set partial_pull_guard=False (or env
+    SIDECAR_ALLOW_PARTIAL=1) for a deliberate narrowing.
     """
     import shutil, tempfile
     if df_live is None or df_live.empty:
@@ -333,6 +360,25 @@ def write_big_sheet_merge(name: str, df_live: pd.DataFrame, key_cols: list,
             for c in kc:
                 if c not in df_existing.columns:
                     df_existing[c] = None
+            # Partial-pull guard: compare the live frame against the existing rows
+            # covering the SAME DATE WINDOW. Comparing against key-matched rows
+            # instead would be useless — a partial pull replaces exactly as many
+            # rows as it carries, so that ratio is always ~1.0 and never trips.
+            allow = os.environ.get("SIDECAR_ALLOW_PARTIAL") == "1"
+            if partial_pull_guard and not allow and date_col and date_col in df_live.columns:
+                lo, hi = df_live[date_col].min(), df_live[date_col].max()
+                in_window = int(((df_existing[date_col] >= lo)
+                                 & (df_existing[date_col] <= hi)).sum())
+                if in_window > 0 and len(df_live) < _PARTIAL_PULL_MIN_RATIO * in_window:
+                    raise PartialPullError(
+                        f"{name}: refusing to merge a likely PARTIAL pull — live frame has "
+                        f"{len(df_live):,} rows for {lo}..{hi} but the sidecar already holds "
+                        f"{in_window:,} rows in that window "
+                        f"({len(df_live)/in_window:.1%} < {_PARTIAL_PULL_MIN_RATIO:.0%}). The "
+                        f"source was probably mid-load; re-run once it settles. Existing "
+                        f"sidecar left UNTOUCHED. Set SIDECAR_ALLOW_PARTIAL=1 to force."
+                    )
+
             live_keys = df_live[kc].drop_duplicates()
             df_existing = df_existing.merge(live_keys.assign(_drop=True), on=kc, how="left")
             df_existing = df_existing[df_existing["_drop"].isna()].drop(columns=["_drop"])
@@ -351,6 +397,12 @@ def write_big_sheet_merge(name: str, df_live: pd.DataFrame, key_cols: list,
             df_merged.to_pickle(tmp.name)
             shutil.move(tmp.name, p)
         logger.info("sidecar %s updated: %d rows total", name, len(df_merged))
+    except PartialPullError:
+        # Must NOT be swallowed — a silently-skipped merge that still reports
+        # success is precisely how the 2026-08-06 partial UFM pull reached the
+        # sidecar. Let the caller fail loudly.
+        logger.error("sidecar %s: PARTIAL PULL REFUSED (see message) — sidecar unchanged", name)
+        raise
     except Exception as e:
         logger.error("sidecar %s write failed (non-fatal): %s", name, e)
 
