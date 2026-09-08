@@ -237,6 +237,89 @@ def smoketree_3d_views():
     return {"total": len(hits), "by_ip": by_ip, "recent": hits[-20:]}
 
 
+# ── MRO 3D model: fully parallel to the Smoketree block above ────────────────
+# Independent site (net-new prospect concept, not related to Smoketree) —
+# separate data dir, routes, and overrides file so neither pipeline can
+# affect the other. Served bundle at /mro-3d; edit-mode overrides at
+# /api/mro/overrides; view log at /api/mro-3d/views.
+_MRO_DIR = BASE_DIR / "data" / "mro"
+if _MRO_DIR.exists():
+    app.mount("/mro-data", StaticFiles(directory=str(_MRO_DIR)), name="mro-data")
+
+_MRO_3D_FILE = BASE_DIR / "data" / "reports" / "mro_3d.html"
+_MRO_3D_LOG = BASE_DIR / "data" / "reports" / "mro_3d_views.jsonl"
+
+
+@app.get("/mro-3d", include_in_schema=False)
+def serve_mro_3d(request: Request):
+    import json as _json
+    if not _MRO_3D_FILE.exists():
+        raise HTTPException(404, "mro_3d.html not found in data/reports/")
+    try:
+        with open(_MRO_3D_LOG, "a", encoding="utf-8") as f:
+            f.write(_json.dumps({
+                "ts": datetime.now().isoformat(timespec="seconds"),
+                "ip": request.client.host if request.client else None,
+                "ua": request.headers.get("user-agent", "")[:200],
+            }) + "\n")
+    except OSError as e:
+        logger.warning("mro-3d view log write failed: %s", e)
+    return FileResponse(_MRO_3D_FILE, media_type="text/html")
+
+
+_MRO_OVERRIDES = BASE_DIR / "data" / "mro" / "layout_overrides.json"
+
+
+class MROOverrides(BaseModel):
+    aisles: dict = {}
+    bays: dict = {}
+    meta: dict = {}
+
+
+@app.get("/api/mro/overrides")
+def get_mro_overrides():
+    import json as _json
+    if _MRO_OVERRIDES.exists():
+        with open(_MRO_OVERRIDES, encoding="utf-8") as f:
+            return _json.load(f)
+    return {"aisles": {}, "bays": {}, "meta": {}}
+
+
+@app.post("/api/mro/overrides")
+def save_mro_overrides(doc: MROOverrides):
+    import json as _json
+    import os as _os
+    import tempfile as _tempfile
+    _MRO_OVERRIDES.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"aisles": doc.aisles, "bays": doc.bays,
+               "meta": dict(doc.meta, saved=datetime.now().isoformat(timespec="seconds"))}
+    fd, tmp = _tempfile.mkstemp(suffix=".json", dir=str(_MRO_OVERRIDES.parent))
+    with _os.fdopen(fd, "w", encoding="utf-8") as f:
+        _json.dump(payload, f, indent=1)
+    _os.replace(tmp, _MRO_OVERRIDES)
+    return {"ok": True, "aisles": len(doc.aisles), "bays": len(doc.bays)}
+
+
+@app.get("/api/mro-3d/views")
+def mro_3d_views():
+    """View log for the served MRO 3D model: total hits + per-IP counts + recent opens."""
+    import json as _json
+    if not _MRO_3D_LOG.exists():
+        return {"total": 0, "by_ip": {}, "recent": []}
+    hits = []
+    with open(_MRO_3D_LOG, encoding="utf-8") as f:
+        for line in f:
+            try:
+                hits.append(_json.loads(line))
+            except ValueError:
+                continue
+    by_ip: dict[str, int] = {}
+    for h in hits:
+        ip = h.get("ip") or "unknown"
+        by_ip[ip] = by_ip.get(ip, 0) + 1
+    return {"total": len(hits), "by_ip": by_ip, "recent": hits[-20:]}
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # INTERNAL HELPERS
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2138,9 +2221,10 @@ def get_site_occupancy():
     """
     Per-site weekly/monthly occupancy trend with type tabs and merchant drill-in.
 
-    Sourced from data/gastank_v2.xlsx (built by build_gastank_v2.py). Reuses
-    /api/planning's per-site `total_cube` for the utilization-% denominator
-    so badges and thresholds stay consistent across views.
+    Sourced from data/gastank_v3.xlsx (built by build_gastank_v2.py — module
+    name kept, output now branded "v3"). Reuses /api/planning's per-site
+    `total_cube` for the utilization-% denominator so badges and thresholds
+    stay consistent across views.
 
     Shape:
       {
@@ -2179,7 +2263,7 @@ def get_gastank_pivot():
     """
     Hierarchical Region → Site → Top-15-Merchants occupancy pivot.
 
-    Sourced from data/gastank_v2.xlsx. Occupancy % is computed consistently
+    Sourced from data/gastank_v3.xlsx. Occupancy % is computed consistently
     with the dashboard's Loc Cube Util %:
         pct = Total_cube_capacity_occupied / Total_cube_capacity
     'Now' is anchored to the live universe value (matches the headline tile);
@@ -2237,12 +2321,12 @@ _CAPACITY_OUTLOOK_TTL_SEC  = 300   # 5 min — matches site_occupancy's window
 def _capacity_outlook_cache_key() -> tuple:
     """Cache key combines the upstream signals that invalidate the bundle.
     forecast_ts is in-memory (uses the planning cache) so we use payload
-    refresh-time as its proxy. Gastank V2 is file-backed."""
+    refresh-time as its proxy. Gastank is file-backed."""
     from backend.site_occupancy import _resolve_v2_path, _MFW_PATH
     payload = cache.get_mem_only(CACHE_KEY) or {}
     forecast_proxy = payload.get("refreshed_at")
     # Resolved source (normalized-preferred, 2026-07-13) so a fresh
-    # gastank_v2_normalized.xlsx invalidates the bundle like a canonical rebuild.
+    # gastank_v3_normalized.xlsx invalidates the bundle like a canonical rebuild.
     _, gv2_mtime = _resolve_v2_path()
     mfw_mtime = _MFW_PATH.stat().st_mtime if _MFW_PATH.exists() else 0
     return (forecast_proxy, gv2_mtime or 0, mfw_mtime)
@@ -2253,7 +2337,7 @@ def get_capacity_outlook(detail: bool = False):
     """Unified capacity outlook — Plan + Sandbox + Site Occupancy in one fetch.
 
     forecast_ts is the canonical projection. Per-merchant detail comes from
-    gastank_v2.xlsx (Site Occupancy) and is suppressed by default to keep
+    gastank_v3.xlsx (Site Occupancy) and is suppressed by default to keep
     the response small. Pass `?detail=true` to include it (large payload).
 
     Response shape:
@@ -2326,7 +2410,7 @@ def get_capacity_outlook(detail: bool = False):
 
 
 # ── Network Planner (Phase 1 baseline + Phase 2 scenarios) ──────────────────
-# Reuses the capacity-outlook invalidation signals (forecast proxy + gastank_v2
+# Reuses the capacity-outlook invalidation signals (forecast proxy + gastank
 # + merchant_fc_week mtimes) so the planner baseline stays in lock-step with
 # the Capacity panel. Auto-rebalance + action queue land in Phase 3.
 _network_planner_lock = _co_threading.Lock()
@@ -2364,7 +2448,7 @@ def get_planner_baseline():
 
     Pure reshape of the canonical stack (build_planning_data + build_site_occupancy)
     so the numbers reconcile with the Capacity panel. The month axis is whatever
-    gastank_v2 produced ("Now" + N future months).
+    gastank produced ("Now" + N future months).
     """
     from backend.network_planner import build_baseline
 
@@ -2470,7 +2554,7 @@ def get_planner_glidepath():
     loc-util% + pe-util%). Reconciles with the team's trusted PE view; loc-cube
     metric is carried alongside so the frontend can toggle."""
     from backend.network_planner import build_glidepath
-    from backend.site_occupancy import build_site_occupancy
+    from backend.site_occupancy import build_site_occupancy, load_live_pe_capacity
 
     cache_key = _capacity_outlook_cache_key()
     now_ts = _co_time.time()
@@ -2482,7 +2566,7 @@ def get_planner_glidepath():
 
     plan = _planner_plan_provider()
     occ = build_site_occupancy(planning_data=plan)
-    out = build_glidepath(occ, planning_data=plan)
+    out = build_glidepath(occ, planning_data=plan, live_pe_capacity=load_live_pe_capacity())
 
     with _glidepath_lock:
         _glidepath_cache["key"] = cache_key
@@ -2501,7 +2585,10 @@ def get_planner_glidepath_merchants(site: str):
 
 
 class ReliefRequest(BaseModel):
-    target_pct: float = 85.0
+    # None → build_relief_plan's own default (backend.status.AT_RISK_PCT, the
+    # single source of truth for capacity-status thresholds). Not hardcoded
+    # here so this can't silently drift from status.py — see CLAUDE.md.
+    target_pct: float | None = None
 
 
 @app.post("/api/planner/auto-rebalance", tags=["planning"])
@@ -2509,11 +2596,13 @@ def post_planner_auto_rebalance(req: ReliefRequest):
     """Expansion-first auto-rebalance over the PE glide-path. Returns a relief
     plan (scenario-ready proposals + dated action queue + unrelievable list)."""
     from backend.network_planner import build_glidepath, build_relief_plan
-    from backend.site_occupancy import build_site_occupancy
+    from backend.site_occupancy import build_site_occupancy, load_live_pe_capacity
     plan = _planner_plan_provider()
     occ = build_site_occupancy(planning_data=plan)
-    gp = build_glidepath(occ, planning_data=plan)
-    return build_relief_plan(gp, occ, target_pct=req.target_pct)
+    live_cap = load_live_pe_capacity()
+    gp = build_glidepath(occ, planning_data=plan, live_pe_capacity=live_cap)
+    kwargs = {"target_pct": req.target_pct} if req.target_pct is not None else {}
+    return build_relief_plan(gp, occ, **kwargs)
 
 
 import re as _re

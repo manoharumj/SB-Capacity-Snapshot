@@ -1,6 +1,6 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 // OCCUPANCY PIVOT — Region → Site → Top 15 Merchants
-// Sourced from /api/gastank-pivot (data/gastank_v2.xlsx + universe capacity).
+// Sourced from /api/gastank-pivot (data/gastank_v3.xlsx + universe capacity).
 // Tools → Occupancy Pivot.
 // ═══════════════════════════════════════════════════════════════════════════════
 
@@ -57,7 +57,7 @@ function _ensureGpContainer() {
           OCCUPANCY PIVOT
         </h2>
         <div style="font-size:11px;color:#8a8880;font-family:'IBM Plex Mono',monospace;">
-          Region → Site → Top 15 Merchants · monthly view · sourced from gastank_v2.xlsx
+          Region → Site → Top 15 Merchants · monthly view · sourced from gastank_v3.xlsx
         </div>
       </div>
       <button onclick="closeGastankPivot()" style="background:none;border:1px solid #2a2a27;color:#8a8880;padding:6px 14px;font-family:'IBM Plex Mono',monospace;font-size:11px;cursor:pointer;border-radius:3px;">× Close</button>
@@ -251,9 +251,9 @@ function _gpRender() {
   html += `</tbody></table></div>`;
   html += `<div style="margin-top:12px;font-size:10.5px;color:#666;font-family:'IBM Plex Mono',monospace;">
     Occupancy % = Total cube capacity occupied ÷ Total cube capacity (matches Loc Cube Util %).
-    'Now' is anchored to the live universe value; future months project growth from gastank_v2.
+    'Now' is anchored to the live universe value; future months project growth from gastank_v3.
     Δ Pallette shows change vs Now in pallet-type locations (merchant-growth lens).
-    Source built ${_gpData.generated_at?.slice(0, 19) || '—'} from gastank_v2.xlsx (mtime ${_gpData.source_mtime?.slice(0, 19) || '—'}).
+    Source built ${_gpData.generated_at?.slice(0, 19) || '—'} from gastank_v3.xlsx (mtime ${_gpData.source_mtime?.slice(0, 19) || '—'}).
   </div>`;
 
   table.innerHTML = html;

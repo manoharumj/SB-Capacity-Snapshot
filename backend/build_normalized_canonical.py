@@ -1,8 +1,8 @@
-"""Build data/gastank_v2_normalized.xlsx — the FULL-HORIZON (Now + 12 mo)
+"""Build data/gastank_v3_normalized.xlsx — the FULL-HORIZON (Now + 12 mo)
 normalized planner source.
 
 The export chain's `normalize_over_projected.py` produces the trusted
-`gastank_v2_<date>_fully_normalized.xlsx`, but only on the trimmed Jul→Feb
+`gastank_v3_<date>_fully_normalized.xlsx`, but only on the trimmed Jul→Feb
 window — while the Network Planner / Site Occupancy / capacity-outlook stack
 reads the 12-month canonical RAW, so over-projected merchants (e.g. AMOS @
 ONT-11: 4,198 → 94,969 PE) blow out the dashboard even though every export
@@ -18,12 +18,18 @@ Methodology (mirrors normalize_over_projected.py):
   The engine-level floor (INVENTORY_FLOOR_AT_CURRENT) is already baked into
   the canonical, so floor + cap here == "floored, fully normalized".
 
-In:  data/gastank_v2.xlsx (or data/gv2_snap.xlsx when the canonical is
+In:  data/gastank_v3.xlsx (or data/gv3_snap.xlsx when the canonical is
      locked/missing/mid-rebuild)
-Out: data/gastank_v2_normalized.xlsx (sheets: readme, site_summary,
+Out: data/gastank_v3_normalized.xlsx (sheets: readme, site_summary,
      merchant_mom, export — exactly what site_occupancy reads)
 
 Run after every canonical rebuild:  python -m backend.build_normalized_canonical
+
+NOTE (2026-08-19): this engine is build_gastank_v2.py on disk (module name
+kept to avoid an import-rename cascade across ~5 consumers) but its output is
+now branded "v3" everywhere — the seasonal-floor fix from the v3 experiment
+was promoted into it and the v3 fork files were deleted. See
+docs/gastank_v3_investigation_log.md.
 """
 import sys
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -34,7 +40,7 @@ from pathlib import Path
 import pandas as pd
 
 DATA = Path(__file__).resolve().parent.parent / "data"
-OUT  = DATA / "gastank_v2_normalized.xlsx"
+OUT  = DATA / "gastank_v3_normalized.xlsx"
 
 # Tunables — keep identical to normalize_over_projected.py
 RATIO_THRESH   = 2.5
@@ -55,8 +61,8 @@ SCALE_COLS_BASE = ["In Units", "Out Units", "Vol Cuft", "Reach Locs"] + list(PE_
 
 def _source() -> Path:
     """Canonical if it's a readable real workbook, else the snapshot."""
-    main = DATA / "gastank_v2.xlsx"
-    snap = DATA / "gv2_snap.xlsx"
+    main = DATA / "gastank_v3.xlsx"
+    snap = DATA / "gv3_snap.xlsx"
     try:
         if main.exists() and main.stat().st_size > 1_000_000:
             with open(main, "rb") as fh:
@@ -66,7 +72,7 @@ def _source() -> Path:
         pass
     if snap.exists():
         return snap
-    raise SystemExit("neither gastank_v2.xlsx nor gv2_snap.xlsx is readable")
+    raise SystemExit("neither gastank_v3.xlsx nor gv3_snap.xlsx is readable")
 
 
 def main() -> int:
@@ -91,8 +97,31 @@ def main() -> int:
     now = piv.get("Now")
     peak = piv[[m for m in fut if m in piv.columns]].max(axis=1)
     flagged = piv[(now >= MIN_PE) & (peak >= RATIO_THRESH * now)].index
+
+    # Drop actively-ramped merchants (NEW_LITE_PIPELINE_RAMP, build_gastank_v2.py)
+    # from the flagged set — a verified SF/JIRA commitment should stay visible
+    # at its full committed size for the ramp's own RAMP_LOOKBACK_DAYS window,
+    # not be throttled like unverified organic over-projection. Mirrors the
+    # same exclusion added to normalize_over_projected.py (2026-09-08, user
+    # directive, Truvani case) — this script re-implements the same 12% cap
+    # independently, so it needs the same exemption or the live dashboard
+    # (this file's consumer) would still throttle what the GlidePath export
+    # (normalize_over_projected.py's consumer) now correctly holds at full
+    # commitment. Once `ramp_expired_unmaterialized` flips True past the
+    # 120-day deadline, this exclusion lifts automatically (upstream ramp
+    # floor stops applying, so `now`/`peak` here just reflect an ordinary
+    # organic/forecast row, correctly subject to this cap like anyone else).
+    n_flagged_pre_ramp_excl = len(flagged)
+    if {"pipeline_ramped", "ramp_expired_unmaterialized"} <= set(ex.columns):
+        _ramp_active = ex[ex["pipeline_ramped"].fillna(False)
+                          & ~ex["ramp_expired_unmaterialized"].fillna(False)]
+        _ramp_active_pairs = set(zip(_ramp_active["SiteName"], _ramp_active["UserId"]))
+        if _ramp_active_pairs:
+            flagged = flagged[[k not in _ramp_active_pairs for k in flagged]]
+
     print(f"months: {len(months)} ({months[1] if len(months)>1 else ''}…{months[-1]}) | "
-          f"merchant-site rows: {len(piv):,} | flagged for cap: {len(flagged):,}")
+          f"merchant-site rows: {len(piv):,} | flagged for cap: {len(flagged):,} "
+          f"(excluded {n_flagged_pre_ramp_excl - len(flagged)} actively-ramped)")
 
     # per-(site,uid,month) scale factor from the 12% walk
     factors: dict[tuple, dict[str, float]] = {}

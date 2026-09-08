@@ -20,7 +20,7 @@ Three ideas, two from the MDW-11 capacity brief and one from build_gastank_v2:
      Chronos = 98% of incoming" surfaces single-merchant fragility risk that a
      status-only view (At Risk / On Track) can't show.
 
-  3. GASTANK V2 BUCKET OVERLAY (added later — see _load_v2_lookups)
+  3. GASTANK BUCKET OVERLAY (added later — see _load_v2_lookups)
      Each (site, UserId) is bucketed by build_gastank_v2.py as Established /
      New_lite / Pipeline_only / Deadwood. We surface that classification two
      ways:
@@ -67,11 +67,12 @@ VERDICT_ORDER = {
     "NO USER ID":       4,
 }
 
-# ── Gastank V2 bucket lookup ────────────────────────────────────────────────
-# Sourced from data/gastank_v2.xlsx 'export' sheet (built by
-# build_gastank_v2.py). The lookup is cached in this module and invalidated
-# by file mtime — no need to re-read on every request.
-_V2_PATH = Path(__file__).resolve().parent.parent / "data" / "gastank_v2.xlsx"
+# ── Gastank bucket lookup ────────────────────────────────────────────────
+# Sourced from data/gastank_v3.xlsx 'export' sheet (built by
+# build_gastank_v2.py — module name kept, output branded "v3"). The lookup is
+# cached in this module and invalidated by file mtime — no need to re-read on
+# every request.
+_V2_PATH = Path(__file__).resolve().parent.parent / "data" / "gastank_v3.xlsx"
 _v2_cache_lock = threading.Lock()
 _v2_cache: dict = {"mtime": None, "buckets": {}, "stored": {}, "missing": True,
                     "path": str(_V2_PATH), "error": None}
@@ -125,7 +126,7 @@ def _load_v2_lookups() -> dict:
                               "missing": False, "error": None})
             return _v2_cache.copy()
     except Exception as e:
-        logger.warning("gastank_v2 lookup load failed: %s", e)
+        logger.warning("gastank_v3 lookup load failed: %s", e)
         with _v2_cache_lock:
             _v2_cache.update({"missing": True, "error": str(e)})
             return _v2_cache.copy()
@@ -217,8 +218,8 @@ def build_reconciliation(merchant_pipeline: list, user_site_history: list,
 
         cube = float(row.get("EstimatedCube") or 0)
         pes  = float(row.get("PEs") or 0)
-        # Look up the V2 bucket for this (site, UserId). Empty string when the
-        # gastank_v2 file is missing or the row isn't in its export sheet —
+        # Look up the gastank bucket for this (site, UserId). Empty string when
+        # the gastank_v3 file is missing or the row isn't in its export sheet —
         # the UI shows "—" for those.
         try:
             uid_int = int(row.get("UserId") or 0)

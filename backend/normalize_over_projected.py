@@ -18,8 +18,8 @@ Per (UserId, SiteName) row group:
   Then scale_factor = new_PE / original_PE applied to all loc-type / Vol Cuft
   / In/Out Units / Net Units columns to preserve type mix.
 
-Source: data/gastank_v2_2026-06-09_amos_normalized.xlsx
-Output: data/gastank_v2_2026-06-09_fully_normalized.xlsx
+Source: data/gastank_v3_2026-06-09_amos_normalized.xlsx
+Output: data/gastank_v3_2026-06-09_fully_normalized.xlsx
         + data/over_projected_audit_<today>.xlsx (before/after per merchant)
 """
 import sys, shutil
@@ -29,13 +29,13 @@ import pandas as pd
 
 DATA = Path(r"C:\Users\ManoharU\OneDrive - ShipBob Inc\Desktop\Capacity\data")
 _TODAY = pd.Timestamp.today().date().isoformat()
-SRC  = DATA / f"gastank_v2_{_TODAY}_amos_normalized.xlsx"
+SRC  = DATA / f"gastank_v3_{_TODAY}_amos_normalized.xlsx"
 if not SRC.exists():
     # The manual AMOS linear-override step (normalize_amos_pe.py) is retired for
     # builds where its hard-coded Oct anchor (10,193 PE) has drifted; read the
     # PE-added overlay directly and let the generic cap below handle AMOS too.
-    SRC = DATA / f"gastank_v2_{_TODAY}_amos_all_sites_pe.xlsx"
-DST  = DATA / f"gastank_v2_{_TODAY}_fully_normalized.xlsx"
+    SRC = DATA / f"gastank_v3_{_TODAY}_amos_all_sites_pe.xlsx"
+DST  = DATA / f"gastank_v3_{_TODAY}_fully_normalized.xlsx"
 AUDIT = DATA / f"over_projected_audit_{_TODAY}.xlsx"
 
 # Tunables
@@ -101,8 +101,32 @@ if _mf_pairs:
     flag = flag[[(s, u) not in _mf_pairs
                  for u, s in zip(flag.index.get_level_values("UserId"),
                                  flag.index.get_level_values("SiteName"))]]
+
+# Drop actively-ramped merchants (NEW_LITE_PIPELINE_RAMP, build_gastank_v2.py):
+# an explicit SF/JIRA commitment should stay visible at its full committed
+# size for the ramp's own RAMP_LOOKBACK_DAYS (120-day) window, not be treated
+# like an unverified organic-trend over-projection and throttled to 12%/mo —
+# that's a real, sourced number, not a guess (2026-09-07 user directive,
+# triggered by Truvani/MDW-14: a verified 6,001-PE commitment was being
+# capped down to 630 PE by Feb 2027, the same as noisy trend extrapolation
+# would be). Once the ramp itself gives up — `ramp_expired_unmaterialized`,
+# past the 120-day deadline — the floor stops applying upstream and this
+# merchant's row reverts to an ordinary organic/forecast projection, which
+# is then correctly subject to this same generic cap like anyone else. So
+# the fall-through to "established client, reasonable cap" already happens
+# on its own; this exclusion only needs to cover the STILL-ACTIVE window.
+if "export" in sheets and {"pipeline_ramped", "ramp_expired_unmaterialized"} <= set(sheets["export"].columns):
+    _exp = sheets["export"]
+    _ramp_active = _exp[_exp["pipeline_ramped"].fillna(False)
+                         & ~_exp["ramp_expired_unmaterialized"].fillna(False)]
+    _ramp_active_pairs = set(zip(_ramp_active["UserId"], _ramp_active["SiteName"]))
+    if _ramp_active_pairs:
+        flag = flag[[(u, s) not in _ramp_active_pairs
+                     for u, s in zip(flag.index.get_level_values("UserId"),
+                                     flag.index.get_level_values("SiteName"))]]
+
 flag = flag.sort_values("Peak", ascending=False)
-print(f"Flagged: {len(flag)} (UserId, SiteName) pairs  (excluded {pre_excl_count - len(flag)} hand-normalized/plan-pinned)")
+print(f"Flagged: {len(flag)} (UserId, SiteName) pairs  (excluded {pre_excl_count - len(flag)} hand-normalized/plan-pinned/actively-ramped)")
 
 # Build audit rows: before vs after per merchant
 audit_rows = []

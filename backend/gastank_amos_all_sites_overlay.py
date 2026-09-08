@@ -82,7 +82,7 @@ build.load_unit_forecast_merchant = _patched_load
 # Redirect output to a fresh filename
 TS = datetime.now().strftime("%H%M%S")
 TEMP_OUT  = ROOT / "data" / f".gastank_writing_amos_all_{TS}.xlsx"
-FINAL_OUT = ROOT / "data" / f"gastank_v2_{date.today().isoformat()}_amos_all_sites.xlsx"
+FINAL_OUT = ROOT / "data" / f"gastank_v3_{date.today().isoformat()}_amos_all_sites.xlsx"
 print(f"\n[wrapper] OUTPUT_PATH override:", flush=True)
 print(f"[wrapper]   temp:  {TEMP_OUT}", flush=True)
 print(f"[wrapper]   final: {FINAL_OUT}", flush=True)

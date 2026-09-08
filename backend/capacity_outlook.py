@@ -6,7 +6,7 @@ Planning Sandbox + Site Occupancy under one roof.
 
 Design commitment:
     forecast_ts (planning.build_planning_data) is the CANONICAL projection.
-    gastank_v2.xlsx (site_occupancy) provides per-merchant detail ONLY —
+    gastank_v3.xlsx (site_occupancy) provides per-merchant detail ONLY —
     it is never surfaced as a competing site-level projection.
 
 The response always carries one `current_pct` / `w13_pct` / `w26_pct` per
@@ -205,7 +205,7 @@ def build_capacity_outlook(
             "projection_method":      "explicit_inbound_minus_outbound",
             "projection_method_note": "running[t+1] = max(0, running[t] + (pipeline+wro)[t+1] - outbound[t+1]). Regression baseline ('organic') intentionally excluded — it double-counts when explicit forecast is present. Original regression-based projections preserved under sites[*].plan.st.w13_pct_regression and .mt.w26_pct_regression for reference.",
             "horizon_weeks":          26,
-            "merchant_detail_source": "gastank_v2",
+            "merchant_detail_source": "gastank_v3",
             "occupancy_horizon_months": 8,
             "gastank_status":         sb_top.get("gastank_status") or {
                 "missing": occupancy.get("missing") if occupancy else True,

@@ -20,7 +20,7 @@ This overlay re-projects those merchants from their OWN observed build rate:
   PE conversion: merchant's own current cuft/PE ratio; per-type detail is out
                  of scope (engine convention would put growth into Pallette).
 
-In : data/gastank_v2_<date>_fully_normalized.xlsx  (model, capped+floored)
+In : data/gastank_v3_<date>_fully_normalized.xlsx  (model, capped+floored)
      data/.gastank_v2_cache/merchant_fc_week.pkl   (actual weekly on-hand)
 Out: data/momentum_overlay_<date>.xlsx  (merchant grain, site rollup, summary)
 
@@ -44,12 +44,12 @@ _arg = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--date=")
 if _arg:
     BUILD_DATE = _arg
 else:
-    _builds = sorted(m.group(1) for p in DATA.glob("gastank_v2_*_fully_normalized.xlsx")
-                     if (m := _re.search(r"gastank_v2_(\d{4}-\d{2}-\d{2})_fully_normalized", p.name)))
+    _builds = sorted(m.group(1) for p in DATA.glob("gastank_v3_*_fully_normalized.xlsx")
+                     if (m := _re.search(r"gastank_v3_(\d{4}-\d{2}-\d{2})_fully_normalized", p.name)))
     if not _builds:
-        raise SystemExit("no gastank_v2_<date>_fully_normalized.xlsx found in data/")
+        raise SystemExit("no gastank_v3_<date>_fully_normalized.xlsx found in data/")
     BUILD_DATE = _builds[-1]
-FN = DATA / f"gastank_v2_{BUILD_DATE}_fully_normalized.xlsx"
+FN = DATA / f"gastank_v3_{BUILD_DATE}_fully_normalized.xlsx"
 MFW = DATA / ".gastank_v2_cache" / "merchant_fc_week.pkl"
 OUT = DATA / f"momentum_overlay_{BUILD_DATE}.xlsx"
 print(f"targeting build: {BUILD_DATE}")
@@ -252,11 +252,11 @@ print(f"wrote {OUT.name}")
 
 # ═════════════════════════════════════════════════════════════════════════════
 # Phase 2 — momentum TWIN of the fully_normalized workbook (same schema), so
-# it can be loaded side-by-side with gastank_v2_<date>_fully_normalized.xlsx.
+# it can be loaded side-by-side with gastank_v3_<date>_fully_normalized.xlsx.
 # merchant_mom + site_mom fully adjusted; site/region summary stock columns
 # recomputed; export sheet passed through unchanged (flows stay model-valued).
 # ═════════════════════════════════════════════════════════════════════════════
-TWIN = DATA / f"gastank_v2_{BUILD_DATE}_momentum_normalized.xlsx"
+TWIN = DATA / f"gastank_v3_{BUILD_DATE}_momentum_normalized.xlsx"
 xl = pd.ExcelFile(FN)
 sheets = {sn: pd.read_excel(xl, sheet_name=sn) for sn in xl.sheet_names}
 xl.close()
@@ -319,6 +319,11 @@ _sh = _sh.reset_index()
 _sh["reach_pe"] = _sh["reach"] * _sh["TypeName"].map(PE_FACTOR).fillna(0.0)
 _ratio = (_sh.groupby("SiteName")["reach_pe"].sum()
           / _sh.groupby("SiteName")["reach"].sum().replace(0, np.nan))
+# Same ratio, over ALL occupied locations (not just reachable) — feeds
+# Total_PE_Capacity below (2026-09-01, live capacity cross-validation).
+_sh["total_pe"] = _sh["locs"] * _sh["TypeName"].map(PE_FACTOR).fillna(0.0)
+_ratio_total = (_sh.groupby("SiteName")["total_pe"].sum()
+                / _sh.groupby("SiteName")["locs"].sum().replace(0, np.nan))
 
 REACH_TYPES = [t for t in PE_FACTOR if t != "N/A" and t in mm2.columns]
 
@@ -377,6 +382,7 @@ pl_small = _pl[~_pl["_pallet_face"]].groupby(["SiteName", "Month"])["SKUs"].sum(
 pl_pallet = _pl[_pl["_pallet_face"]].groupby(["SiteName", "Month"])["SKUs"].sum()
 
 rc = sheets["reach_capacity"].set_index("SiteName")["Total_reachable_locs"]
+tc = sheets["reach_capacity"].set_index("SiteName")["CreatedLocations"]
 srm = occ_mom.join(occ_model["Reach_PE_Occupied_Model"]).reset_index()
 srm["SKUs_Live"] = srm.set_index(["SiteName", "Month"]).index.map(skus).fillna(0).astype(int)
 srm["Pipeline_SKUs_Live"] = (srm.set_index(["SiteName", "Month"]).index.map(pl_skus)
@@ -386,6 +392,14 @@ srm["Pipeline_SKUs_SmallLoc"] = _srm_key.map(pl_small).fillna(0).astype(int)
 srm["Pipeline_SKUs_PalletFace"] = _srm_key.map(pl_pallet).fillna(0).astype(int)
 srm["Total_Reachable_Locs"] = srm["SiteName"].map(rc)
 srm["Reach_PE_Capacity"] = (srm["SiteName"].map(rc) * srm["SiteName"].map(_ratio)).round(0)
+# Total (all-locations) live capacity — same extrapolate-today's-mix method as
+# Reach_PE_Capacity above, just over CreatedLocations instead of reachable-only.
+# Feeds build_glidepath_export.py's Total Fullness sheet (2026-09-01) so BOTH
+# Fullness sheets are live-computed; data/site_pe_capacity.csv is retired as a
+# capacity source (it was found stale — understated at several sites, causing
+# false >100%-fullness readings that live capacity resolves).
+srm["Total_Created_Locs"] = srm["SiteName"].map(tc)
+srm["Total_PE_Capacity"] = (srm["SiteName"].map(tc) * srm["SiteName"].map(_ratio_total)).round(0)
 srm["Reach_PE_Available"] = (srm["Reach_PE_Capacity"] - srm["Reach_PE_Occupied_Momentum"]).clip(lower=0).round(0)
 srm["Reach_Fill_Pct"] = (srm["Reach_PE_Occupied_Momentum"] / srm["Reach_PE_Capacity"].replace(0, np.nan) * 100).round(1)
 region_map = model_mm.groupby("SiteName")["Region"].first() if "Region" in model_mm.columns else None
@@ -576,7 +590,10 @@ readme = pd.DataFrame([
                          "_Momentum, Reach_PE_Capacity, Reach_PE_Available, Reach_Fill_Pct. "
                          "Reachable PE = per-type projected locs x latest ACTUAL per-type reach "
                          "share (user_breakdown) x PE-per-loc; capacity PE assumes today's "
-                         "reachable type mix. Fill % can exceed 100 (overflow signal)."],
+                         "reachable type mix. Fill % can exceed 100 (overflow signal). "
+                         "Total_Created_Locs / Total_PE_Capacity (added 2026-09-01): same method "
+                         "over ALL occupied locations (not just reachable) x CreatedLocations — "
+                         "live replacement for data/site_pe_capacity.csv, which was found stale."],
     ["dock_load", "per (Site, Month) committed RECEIVING cube (flow, not stock): "
                   "WRO_In_Cuft (booked WROs, plan-covered merchants excluded), "
                   "Pipeline_In_Cuft (EstimatedCube @ expected_arrival), MerchFC_In_Cuft / "

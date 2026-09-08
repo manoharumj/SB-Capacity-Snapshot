@@ -1,6 +1,9 @@
 """
 Site Occupancy view — per-site weekly/monthly utilization trend + per-merchant
-drill-down, sourced from gastank_v2.xlsx (built by build_gastank_v2.py).
+drill-down, sourced from gastank_v3.xlsx (built by build_gastank_v2.py — module
+name kept as build_gastank_v2.py to avoid an import-rename cascade; its output
+is branded "v3" since the seasonal-floor fix was promoted into it 2026-08-19,
+see docs/gastank_v3_investigation_log.md).
 
 Story:
   1. List every site with current util %, status badge, and a sparkline of the
@@ -11,16 +14,16 @@ Story:
   4. Click a merchant → see their per-month In/Out/Vol/loc-by-type at the site.
 
 Data sources:
-  - data/gastank_v2.xlsx
+  - data/gastank_v3.xlsx
       * site_summary  — current snapshot per site (StoredUnits, VolumeStored, ACU)
       * merchant_mom  — per (Site × UserId × Month) future projection
         (Vol Cuft + per-type loc counts: Bin, Pallette, Shelf, ...)
       * export        — full per-merchant snapshot (bucket, tenure, parent, etc.)
   - planning_data  — provides per-site total_cube (capacity ceiling) so we can
-                     compute utilization % against gastank V2's projected cube.
+                     compute utilization % against gastank's projected cube.
                      Reused from build_planning_data() in backend/planning.py.
 
-Type tabs: gastank V2 stores per-type loc counts only at MONTHLY grain, so the
+Type tabs: gastank stores per-type loc counts only at MONTHLY grain, so the
 type-specific tabs use monthly data. The "All" tab can use the same monthly
 series (for consistency) — the frontend can still upgrade "All" to weekly via
 forecast_ts if richer history is needed there.
@@ -43,11 +46,13 @@ from backend.status import (
 )
 
 
-_V2_PATH = Path(__file__).resolve().parent.parent / "data" / "gastank_v2.xlsx"
+_V2_PATH = Path(__file__).resolve().parent.parent / "data" / "gastank_v3.xlsx"
 _MFW_PATH = Path(__file__).resolve().parent.parent / "data" / ".gastank_v2_cache" / "merchant_fc_week.pkl"
+_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 _cache_lock = threading.Lock()
 _cache: dict = {"mtime": None, "payload": None}
 _mfw_cache: dict = {"mtime": None, "df": None}
+_live_cap_cache: dict = {"mtime": None, "cap": None}
 # Per-site historical aggregation cache. Key = pickle mtime. Value =
 # {site_name: [history_pt, history_pt, ...]}. Aggregating 392K rows
 # via groupby + per-site iteration costs ~2-3s per request — caching
@@ -63,7 +68,7 @@ RESPONSE_TTL_SECONDS = 300       # 5 minutes — gastank refreshes hourly at
                                   # that window so cache is safe.
 _response_cache: dict = {"key": None, "payload": None, "expires_at": 0}
 
-# Type names that exist in gastank V2 merchant_mom — kept as a stable set so
+# Type names that exist in gastank merchant_mom — kept as a stable set so
 # the frontend can rely on these tab names. Any extra types in the data still
 # get summed into "All" but won't get their own tab.
 TYPE_TABS = ["Bin", "Pallette", "Shelf", "HalfPallet", "DoublePallet"]
@@ -241,7 +246,44 @@ def _load_merchant_fc_week():
         return None
 
 
-_NORM_PATH = Path(__file__).resolve().parent.parent / "data" / "gastank_v2_normalized.xlsx"
+def load_live_pe_capacity() -> dict:
+    """Live per-site Total_PE_Capacity, from the newest momentum-normalized
+    workbook's site_reach_month sheet (build_momentum_overlay.py — see
+    docs/gastank_v3_investigation_log.md Investigation 6). Used by
+    network_planner.py's build_glidepath() so its Total PE figure matches the
+    live-capacity fix already applied to build_glidepath_export.py, instead
+    of the total_cube/60 approximation (self-admitted ~3% error) it used to
+    fall back to unconditionally.
+
+    Cached by file mtime. Returns {} (caller falls back to the /60
+    approximation) if no momentum-normalized build exists yet or the read
+    fails — this is a live-data upgrade, not a hard requirement.
+    """
+    cands = sorted(_DATA_DIR.glob("gastank_v3_*_momentum_normalized.xlsx"))
+    if not cands:
+        return {}
+    src = cands[-1]
+    try:
+        mtime = src.stat().st_mtime
+        with _cache_lock:
+            if _live_cap_cache["mtime"] == mtime and _live_cap_cache["cap"] is not None:
+                return _live_cap_cache["cap"]
+        import pandas as pd
+        srm = pd.read_excel(src, sheet_name="site_reach_month",
+                            usecols=["SiteName", "Total_PE_Capacity"])
+        cap = srm.groupby("SiteName")["Total_PE_Capacity"].first()
+        cap = {k: float(v) for k, v in cap.items() if pd.notna(v) and v > 0}
+        with _cache_lock:
+            _live_cap_cache["mtime"] = mtime
+            _live_cap_cache["cap"] = cap
+        return cap
+    except Exception as e:
+        logger.warning("site_occupancy: live PE capacity load failed (falling back "
+                       "to total_cube/60 in network_planner): %s", e)
+        return {}
+
+
+_NORM_PATH = Path(__file__).resolve().parent.parent / "data" / "gastank_v3_normalized.xlsx"
 
 
 def _readable(p: Path) -> bool:
@@ -257,22 +299,23 @@ def _readable(p: Path) -> bool:
 
 
 def _resolve_v2_path() -> tuple[Path | None, float | None]:
-    """Pick which gastank_v2 file to read.
+    """Pick which gastank file to read (function name kept as _resolve_v2_path
+    for historical reasons — it now resolves the v3-branded files).
 
     Preference order (2026-07-13, user ask — dashboards must show the FLOORED,
     NORMALIZED projection, not the raw canonical):
-      1. `data/gastank_v2_normalized.xlsx` — full-horizon normalized planner
+      1. `data/gastank_v3_normalized.xlsx` — full-horizon normalized planner
          source (engine floor + 12% MoM over-projection cap). Regenerated by
          `python -m backend.build_normalized_canonical` after every canonical
          rebuild. If it's older than the canonical we still prefer it (capped
          but slightly stale beats raw spikes) and log a nudge to regenerate.
-      2. `data/gastank_v2.xlsx` — raw canonical (Excel may lock it).
-      3. `data/gv2_snap.xlsx` — snapshot fallback, refreshed on every
+      2. `data/gastank_v3.xlsx` — raw canonical (Excel may lock it).
+      3. `data/gv3_snap.xlsx` — snapshot fallback, refreshed on every
          successful canonical read so the dashboard survives Excel locks.
 
     Returns (path, mtime). path is None if nothing is readable.
     """
-    snap = _V2_PATH.parent / "gv2_snap.xlsx"
+    snap = _V2_PATH.parent / "gv3_snap.xlsx"
     if _readable(_NORM_PATH):
         if _readable(_V2_PATH) and _V2_PATH.stat().st_mtime > _NORM_PATH.stat().st_mtime + 60:
             logger.warning(
@@ -297,10 +340,10 @@ def _resolve_v2_path() -> tuple[Path | None, float | None]:
 
 
 def _refresh_snapshot() -> None:
-    """Copy gastank_v2.xlsx → gv2_snap.xlsx so the next request can fall back
+    """Copy gastank_v3.xlsx → gv3_snap.xlsx so the next request can fall back
     to it when Excel locks the main file. Best-effort — silently skips if
     the main file is locked at copy time too."""
-    snap = _V2_PATH.parent / "gv2_snap.xlsx"
+    snap = _V2_PATH.parent / "gv3_snap.xlsx"
     if not _V2_PATH.exists():
         return
     try:
@@ -314,7 +357,7 @@ def _refresh_snapshot() -> None:
 
 
 def _load_v2() -> dict:
-    """Read gastank_v2.xlsx and produce the static-shaped payload. Cached by
+    """Read gastank_v3.xlsx and produce the static-shaped payload. Cached by
     file mtime so repeated requests don't re-parse the workbook.
     """
     path, mtime = _resolve_v2_path()
@@ -539,24 +582,24 @@ def build_site_occupancy(planning_data: dict | None = None,
 
     `planning_data` (from /api/planning) provides the canonical per-site
     `current_pct` (Loc Cube Util %, matching the Power BI source-of-truth) and
-    `total_cube` (capacity ceiling). Gastank V2 only stores Product cube
+    `total_cube` (capacity ceiling). Gastank only stores Product cube
     (`VolumeStored`), which under-counts the empty space inside partially-
     filled locations and would read ~20-25pp lower than Power BI.
 
-    To bridge: anchor "Now" to planning's occupied_now, then scale gastank
-    V2's forward Product-cube projections by the per-site overhead ratio
+    To bridge: anchor "Now" to planning's occupied_now, then scale gastank's
+    forward Product-cube projections by the per-site overhead ratio
     (occupied_now / VolumeStored) so future-month utilizations match the
     same metric. Empty-location overhead is approximately fixed per site
     over an 8-month horizon, so this scaling holds.
 
     Full response is cached for RESPONSE_TTL_SECONDS keyed on
-    (gastank_v2 mtime, merchant_fc_week mtime). When the cache hits,
+    (gastank mtime, merchant_fc_week mtime). When the cache hits,
     planning_provider is NOT called — that's the whole point of the
     cache (avoid re-running build_planning_data for every request).
     """
     import time
     # Key on the RESOLVED source (normalized-preferred), so swapping in a fresh
-    # gastank_v2_normalized.xlsx invalidates the cache like a canonical rebuild.
+    # gastank_v3_normalized.xlsx invalidates the cache like a canonical rebuild.
     _, gastank_mtime = _resolve_v2_path()
     gastank_mtime = gastank_mtime or 0
     mfw_mtime     = _MFW_PATH.stat().st_mtime if _MFW_PATH.exists() else 0
@@ -609,7 +652,7 @@ def build_site_occupancy(planning_data: dict | None = None,
             site["current_cube"] = round(occupied_now, 1) if occupied_now > 0 else v2_now_cube
 
             # Build trend in loc-cube terms. The "Now" point is planning's
-            # occupied_now; future points are gastank V2's product cube
+            # occupied_now; future points are gastank's product cube
             # multiplied by the overhead ratio. util_pct is loc cube / total.
             for pt in site["trend"]:
                 if pt.get("month") == "Now":

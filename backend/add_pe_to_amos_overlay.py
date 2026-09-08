@@ -2,8 +2,8 @@
 (and Current_PE on the export sheet). Also fix the pipeline_only inflation
 (zero non-Pallette types for pipeline_only rows) in one pass.
 
-In:  data/gastank_v2_2026-06-09_amos_all_sites.xlsx
-Out: data/gastank_v2_2026-06-09_amos_all_sites_pe.xlsx
+In:  data/gastank_v3_2026-06-09_amos_all_sites.xlsx
+Out: data/gastank_v3_2026-06-09_amos_all_sites_pe.xlsx
 """
 import sys, shutil
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -12,8 +12,8 @@ import pandas as pd
 
 DATA = Path(r"C:\Users\ManoharU\OneDrive - ShipBob Inc\Desktop\Capacity\data")
 _TODAY = pd.Timestamp.today().date().isoformat()
-SRC  = DATA / f"gastank_v2_{_TODAY}_amos_all_sites.xlsx"
-DST  = DATA / f"gastank_v2_{_TODAY}_amos_all_sites_pe.xlsx"
+SRC  = DATA / f"gastank_v3_{_TODAY}_amos_all_sites.xlsx"
+DST  = DATA / f"gastank_v3_{_TODAY}_amos_all_sites_pe.xlsx"
 
 PE_FACTOR = {
     "N/A":          0.0,

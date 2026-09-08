@@ -13,7 +13,7 @@ Band mapping (gastank_v2 bucket -> band):
 PE is a LOCATION-FOOTPRINT measure (sum loc_count x PEConversionFactor), NOT
 cube/60 — do not convert to cu ft with a 60 constant (densities vary 28-60+).
 
-In:  data/gastank_v2_<today>_fully_normalized.xlsx (merchant_mom, site_summary)
+In:  data/gastank_v3_<today>_fully_normalized.xlsx (merchant_mom, site_summary)
      data/fallback.xlsx (universe: SB_Sq_ft, CloseOrContractEndDate, WC_B2B_flag)
 Out: data/growth_split_dashboard_<today>.html  (self-contained, Chart.js via CDN)
 """
@@ -24,9 +24,9 @@ import pandas as pd
 
 DATA = Path(r"C:\Users\ManoharU\OneDrive - ShipBob Inc\Desktop\Capacity\data")
 _TODAY = pd.Timestamp.today().date().isoformat()
-SRC = DATA / f"gastank_v2_{_TODAY}_fully_normalized.xlsx"
+SRC = DATA / f"gastank_v3_{_TODAY}_fully_normalized.xlsx"
 if not SRC.exists():
-    cands = sorted(DATA.glob("gastank_v2_*_fully_normalized.xlsx"))
+    cands = sorted(DATA.glob("gastank_v3_*_fully_normalized.xlsx"))
     if not cands:
         raise SystemExit(f"No fully_normalized xlsx in {DATA}")
     SRC = cands[-1]

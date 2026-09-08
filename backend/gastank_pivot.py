@@ -2,7 +2,7 @@
 gastank_pivot.py
 ────────────────
 Hierarchical Region → Site → Top-15-Merchants pivot view sourced from
-data/gastank_v2.xlsx (the per-(Site, UserId) 8-month projection).
+data/gastank_v3.xlsx (the per-(Site, UserId) 8-month projection).
 
 The headline metric is **Occupancy %** computed consistently with the
 dashboard's `Loc Cube Util %`:
@@ -26,7 +26,7 @@ Top-15 merchants per (site, month) are ranked by absolute Vol Cuft at that
 month — the biggest cube consumers — and each row carries share_pct = the
 merchant's Vol Cuft divided by the site's total Vol Cuft that month.
 
-Cache: 5-minute TTL keyed on (gastank_v2.xlsx mtime, fallback.xlsx mtime).
+Cache: 5-minute TTL keyed on (gastank_v3.xlsx mtime, fallback.xlsx mtime).
 """
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ import pandas as pd
 logger = logging.getLogger(__name__)
 
 DATA_DIR      = Path(__file__).resolve().parent.parent / "data"
-GASTANK_FILE  = DATA_DIR / "gastank_v2.xlsx"
+GASTANK_FILE  = DATA_DIR / "gastank_v3.xlsx"
 FALLBACK_FILE = DATA_DIR / "fallback.xlsx"
 
 _lock = threading.Lock()
@@ -184,7 +184,7 @@ def _build_payload(sites_payload: list[dict] | None = None) -> dict:
     src = _gastank_file()
     if not src.exists():
         raise FileNotFoundError(
-            f"gastank_v2.xlsx not found at {src}. "
+            f"gastank_v3.xlsx not found at {src}. "
             "Run `python -m backend.build_gastank_v2` first."
         )
 

@@ -68,7 +68,7 @@ from backend.db import EXCEL_FILE, load_sql, run_query, read_sheet_cached
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
-OUTPUT_PATH = Path(__file__).resolve().parent.parent / "data" / "gastank_v2.xlsx"
+OUTPUT_PATH = Path(__file__).resolve().parent.parent / "data" / "gastank_v3.xlsx"
 
 # Query cache — saves SQL results to disk so iterating on model logic doesn't
 # require an MFA roundtrip every time. Set REFRESH_QUERIES=True (or pass
@@ -129,29 +129,66 @@ STEADY_STATE_MERCHANT_OVERRIDES: set = {
 # overlays / admin notes, not the organic trend. See project_gastank_refresh_chain.
 INVENTORY_FLOOR_AT_CURRENT = True
 
-# New_lite partial-arrival pipeline ramp (2026-07). A merchant who has STARTED
-# receiving (in current_state, so bucketed new_lite) but whose committed pipeline
-# arrival is RECENT — within [today − RAMP_LOOKBACK_DAYS, today + RAMP_WINDOW_
-# FUTURE_DAYS] — is genuinely arriving, yet the standard future-month pipeline
-# layer drops the commitment when the arrival month is the current/just-past
-# period (or EstimatedCube is unpopulated). Result: a merchant committed to e.g.
-# 200 PE who has only received 10 sits stuck at 10. When on, we raise that
-# merchant's inventory floor (and volume-cap basis) to the committed cube so the
-# projection reflects what's inbound. The recency window is the phantom filter —
-# stale rows (arrival months old, nothing landed) are excluded, matching the
-# ~98%-phantom finding in the pipeline audit. Committed cube = max(EstimatedCube,
-# PEs × 60); commitments above RAMP_MAX_PE are treated as implausible and skipped
-# (they'd need a manual look — e.g. a 6,001-PE row on a merchant who received 117).
+# SEASONAL FLOOR (2026-08-19, promoted from the v3 experiment). For established
+# merchants only, INVENTORY_FLOOR_AT_CURRENT's level is multiplied by
+# clip(seas_in[month], SEASONAL_FLOOR_MIN_RATIO, 1.0) instead of staying flat
+# at 1.0 — lets the floor decay toward the merchant's own historical trough
+# during a real seasonal dip (e.g. post-holiday-peak sell-through), instead of
+# blocking ALL post-peak drawdown, while still protecting against the
+# melting-merchant failure mode INVENTORY_FLOOR_AT_CURRENT was built to fix.
+# Set to 1.0 to fully recover the old flat-floor behaviour for established
+# merchants (equivalent to disabling this). See
+# docs/gastank_v3_investigation_log.md for the validation and known limitation.
+SEASONAL_FLOOR_MIN_RATIO = 0.5
+
+# New_lite partial-arrival pipeline ramp (2026-07, overhauled 2026-08-31). A
+# merchant who has STARTED receiving (in current_state, so bucketed new_lite)
+# but whose committed pipeline arrival is RECENT is genuinely arriving, yet the
+# standard future-month pipeline layer drops the commitment when the arrival
+# month is the current/just-past period. Result: a merchant committed to e.g.
+# 1,500 PE who has only received 10 pallets sits stuck at 10. When on, we raise
+# that merchant's inventory floor (and volume-cap basis) to the committed cube
+# so the projection reflects what's inbound.
+#
+# 2026-08-31 FIX: the ramp used to read ONLY merchant_pipeline (via
+# pipeline_full), but merchant_pipeline.sql's #liveAtSite exclusion drops a
+# merchant from that table the instant they have ANY inventory — no minimum
+# quantity — which is exactly when this ramp is supposed to kick in. Found via
+# Baerskin/DIV Brand (UserId 421758): committed 1,500-3,500 PE, went live at
+# EWR-9 with ~10 pallets, and the commitment had ALREADY vanished from
+# merchant_pipeline by the next refresh, so the ramp never saw it and the
+# merchant projected at ~5 PE instead. Fix: load_pipeline_recent_commitments()
+# (queries/pipeline_recent_commitments.sql) reproduces the same SF/JIRA figures
+# WITHOUT that exclusion, feeding the ramp specifically — see build_projections'
+# combined per-UserId ramp construction. The old pipeline_full-sourced path
+# (for commitments not yet excluded, e.g. region-level rows) is kept as an
+# additional candidate source, merged via max().
+#
+# RAMP_MAX_PE (a flat 550-PE cutoff) is RETIRED (2026-08-31, user decision) —
+# it blocked legitimate large onboards (DIV Brand's 1,500 PE) exactly as hard
+# as genuine data-entry garbage. Replaced with a self-correcting mechanism:
+# RAMP_MATERIALIZED_PCT — once actual on-hand reaches this share of the
+# committed cube, the merchant has effectively arrived and the ramp steps
+# aside (graduated) rather than continuing to force the full committed number.
+# If RAMP_LOOKBACK_DAYS pass without reaching that share, the ramp ALSO steps
+# aside (an size-uncapped floor held open forever would be its own hazard) —
+# but the merchant is flagged `ramp_expired_unmaterialized` on the export
+# sheet and logged at build time, so ops can see "committed 6,001 PE, still at
+# 2% after 120 days" instead of it silently disappearing. This correctly
+# resolves the exact tension a flat cap couldn't: a 6,001-PE commitment stuck
+# at 117 actual (the case RAMP_MAX_PE was originally built to catch) still
+# gets caught — just by outcome (never materializes) rather than by size alone.
+#
 # This reuses INVENTORY_FLOOR_AT_CURRENT's LEVEL clamp, so it never double-counts
 # the existing pipeline-inbound layer (that layer is additive; this is max()).
 # Stale SF destinations are corrected up front by resolve_pipeline_sites() —
 # applied once in main() over the raw pipeline frame, so every consumer
 # (pipeline_only extraction, committed-inbound aggregation, ramp targets) sees
-# the same corrected FC — and the ramp itself is a plain exact (uid, fc) match.
+# the same corrected FC.
 NEW_LITE_PIPELINE_RAMP    = True
-RAMP_LOOKBACK_DAYS        = 60     # arrival up to 60d past still counts as "arriving now"
-RAMP_WINDOW_FUTURE_DAYS   = 60     # ...and up to 60d ahead
-RAMP_MAX_PE               = 550    # skip implausibly large commitments (matches pipeline SQL cap)
+RAMP_LOOKBACK_DAYS        = 120    # deadline to materialize before the ramp gives up and flags it
+RAMP_WINDOW_FUTURE_DAYS   = 60     # future-dated commitments still count as "arriving now" up to this far out
+RAMP_MATERIALIZED_PCT     = 0.80   # actual/committed ratio at which the ramp graduates early
 RAMP_CUFT_PER_PE          = 60.0   # PEs → cube when EstimatedCube is unpopulated
 
 # Outlier guard on the LEVEL fit (raw historical mean): caps baseline_in at
@@ -485,6 +522,24 @@ def load_dim_user_names() -> pd.DataFrame:
         return df
     df = _load_or_query("dim_user_names", "dim_user_names.sql", post_load=_norm)
     logger.info("  dim_user_names: %d rows", len(df))
+    return df
+
+
+def load_pipeline_recent_commitments() -> pd.DataFrame:
+    """Per-UserId SF/JIRA pipeline commitment, WITHOUT the live-inventory
+    exclusion merchant_pipeline.sql applies (see
+    queries/pipeline_recent_commitments.sql for why). Feeds
+    NEW_LITE_PIPELINE_RAMP only — every other consumer of pipeline data
+    correctly keeps using the live-filtered merchant_pipeline sheet.
+    """
+    def _norm(df):
+        df = df.copy()
+        df["UserId"] = pd.to_numeric(df["UserId"], errors="coerce").astype("Int64")
+        df["committed_PEs"] = pd.to_numeric(df["committed_PEs"], errors="coerce").fillna(0.0)
+        df["committed_arrival_date"] = pd.to_datetime(df["committed_arrival_date"], errors="coerce")
+        return df[df["UserId"].notna() & (df["committed_PEs"] > 0)]
+    df = _load_or_query("pipeline_recent_commitments", "pipeline_recent_commitments.sql", post_load=_norm)
+    logger.info("  pipeline_recent_commitments: %d rows", len(df))
     return df
 
 
@@ -838,9 +893,10 @@ def resolve_pipeline_sites(pipeline: pd.DataFrame, cur: pd.DataFrame) -> pd.Data
       - expected_arrival within [today − RAMP_LOOKBACK_DAYS, today +
         RAMP_WINDOW_FUTURE_DAYS] — the "arriving now" window; stale rows
         outside it stay put (they're phantom-filtered downstream),
-      - committed cube = max(EstimatedCube, PEs × RAMP_CUFT_PER_PE) in
-        (0, RAMP_MAX_PE × RAMP_CUFT_PER_PE] — implausibly large commitments
-        need a manual look, don't relocate them onto a real site,
+      - committed cube = max(EstimatedCube, PEs × RAMP_CUFT_PER_PE) > 0
+        (no upper bound — RAMP_MAX_PE was retired 2026-08-31; a flat size cap
+        blocked legitimate large onboards as hard as bad data, see
+        NEW_LITE_PIPELINE_RAMP for the self-correcting replacement),
       - the merchant stores (VolumeStored > 0) at EXACTLY ONE site, and
       - NONE of the merchant's in-window pipeline FCs match that site
         (multi-site merchants / any exact match = ambiguous, could be a
@@ -872,7 +928,7 @@ def resolve_pipeline_sites(pipeline: pd.DataFrame, cur: pd.DataFrame) -> pd.Data
     hi = pd.Timestamp(datetime.today().date()) + pd.Timedelta(days=RAMP_WINDOW_FUTURE_DAYS)
     commit = np.maximum(est, pes * RAMP_CUFT_PER_PE)
     eligible = (arrival.notna() & (arrival >= lo) & (arrival <= hi)
-                & (commit > 0) & (commit <= RAMP_MAX_PE * RAMP_CUFT_PER_PE)
+                & (commit > 0)
                 & uid_n.notna() & (uid_n > 0) & fc_n.notna())
     if not eligible.any():
         return out
@@ -1046,24 +1102,36 @@ def cap_outlier_baseline(
     return baseline_in
 
 
-def load_reach_capacity() -> dict[str, float]:
-    """Per-site reachable-locations capacity: Total_reachable_locs at the latest
-    weekstart in fallback.xlsx's historical sheet, summed over TypeId — the same
-    denominator the dashboard's Loc Fill Rate % uses. Sites absent from the
-    sheet (new launches) are simply missing from the dict. Uses read_sheet_cached
-    so an Excel/OneDrive lock on the workbook falls back to a byte-buffer copy
-    instead of failing the read."""
+def load_reach_capacity() -> pd.DataFrame:
+    """Per-site location capacity — BOTH reachable-only (`Total_reachable_locs`)
+    and all-created (`CreatedLocations`) — at the latest weekstart in
+    fallback.xlsx's historical sheet, summed over TypeId. `Total_reachable_locs`
+    is the same denominator the dashboard's Loc Fill Rate % uses;
+    `CreatedLocations` feeds the live Total_PE_Capacity cross-validation added
+    2026-09-01 (see build_momentum_overlay.py) so the GlidePath export no
+    longer depends on the static, hand-maintained data/site_pe_capacity.csv —
+    confirmed that file was understating capacity at several sites (5 already
+    over 100% at "Now" using the static figure, 0 using this live one).
+
+    Returns a DataFrame with columns [SiteName, Total_reachable_locs,
+    CreatedLocations]. Sites absent from historical (new launches) are simply
+    missing. Uses read_sheet_cached so an Excel/OneDrive lock on the workbook
+    falls back to a byte-buffer copy instead of failing the read."""
+    cols = ["SiteName", "Total_reachable_locs", "CreatedLocations"]
     try:
         h = read_sheet_cached(EXCEL_FILE, "historical",
-                              usecols=["weekstart", "SiteName", "Total_reachable_locs"])
+                              usecols=["weekstart", "SiteName", "Total_reachable_locs",
+                                       "CreatedLocations"])
         h["weekstart"] = pd.to_datetime(h["weekstart"], errors="coerce")
         h = h.dropna(subset=["weekstart"])
         mask = h.groupby("SiteName")["weekstart"].transform("max") == h["weekstart"]
-        cap = h[mask].groupby("SiteName")["Total_reachable_locs"].sum()
-        return {k: float(v) for k, v in cap.items() if pd.notna(v) and v > 0}
+        cap = (h[mask].groupby("SiteName")[["Total_reachable_locs", "CreatedLocations"]]
+                      .sum(min_count=1))
+        cap = cap[(cap["Total_reachable_locs"] > 0) | (cap["CreatedLocations"] > 0)]
+        return cap.reset_index()[cols]
     except Exception as e:
         logger.warning("reachable-capacity load failed (Reach Fill %% omitted): %s", e)
-        return {}
+        return pd.DataFrame(columns=cols)
 
 
 def _loc_val(v) -> float:
@@ -1300,6 +1368,7 @@ def build_projections(
     dim_pkg: pd.DataFrame,
     future_months: list[pd.Period],
     unit_forecast_lookup: dict[tuple, float] | None = None,
+    recent_commitments: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Per-merchant projection. One row per (Site, UserId), columns include:
         - bucket
@@ -1372,41 +1441,150 @@ def build_projections(
         for _, r in wro_by_month.iterrows()
     }
 
-    # New_lite partial-arrival ramp target (see NEW_LITE_PIPELINE_RAMP): committed
-    # cube per (UserId, FC) for pipeline rows arriving in the recent window. Robust
-    # committed = max(EstimatedCube, PEs × RAMP_CUFT_PER_PE); implausibly large
-    # commitments (> RAMP_MAX_PE) are dropped. Applied later as a level FLOOR, so
-    # it's disjoint-safe with the additive pipeline_lookup above. Stale SF FCs
-    # were already corrected by resolve_pipeline_sites() in main() (rows carry a
-    # `rerouted` flag), so a plain exact (uid, fc) match lands the target at the
-    # site actually receiving.
+    # New_lite partial-arrival ramp target (see NEW_LITE_PIPELINE_RAMP for the
+    # full history). Two candidate sources, merged per (UserId, Region) — max
+    # cube wins:
+    #   1. pipeline_full (still-live-filtered merchant_pipeline) — catches
+    #      commitments that haven't been excluded yet, e.g. region-level rows.
+    #   2. recent_commitments (queries/pipeline_recent_commitments.sql) — the
+    #      SAME SF/JIRA figures WITHOUT the live-exclusion, so a commitment
+    #      doesn't vanish the instant the merchant receives their first pallet.
+    # Then, per (UserId, Region): compare actual on-hand — summed only across
+    # the merchant's sites IN THAT REGION, from `cur` — against the region's
+    # committed cube, and apply the floor only to that region's FC(s).
+    #   - actual/committed >= RAMP_MATERIALIZED_PCT  -> graduated, no floor
+    #   - still short after RAMP_LOOKBACK_DAYS        -> expired, no floor,
+    #                                                    flagged (see below)
+    #   - otherwise                                   -> floor applied to the
+    #                                                    merchant's current-
+    #                                                    state FC(s) in THAT
+    #                                                    region only
+    #
+    # REGION GRAIN (fixed 2026-09-04, see pipeline_recent_commitments.sql):
+    # this used to collapse straight to a single per-UserId number (both
+    # sources), then apply it to EVERY FC the merchant has stock at — which
+    # let one region's commitment leak onto an unrelated site. Baerskin/DIV
+    # Brand (UserId 421758) has two real, independent tickets — a Midwest
+    # one (1,500 pallets) and the actual Northeast/EWR-9 one (2,000 pallets,
+    # SCO-41947) — and the old uid-collapse summed them to 3,500 and floored
+    # the whole amount onto EWR-9 alone. Region-scoping fixes it at the root:
+    # the Midwest commitment has no FC to apply to (Baerskin has no Midwest
+    # inventory) and is correctly ignored; only the Northeast 2,000 lands on
+    # EWR-9.
     ramp_target_lookup: dict[tuple, float] = {}   # (uid, fc) -> committed cube at that fc
     ramp_rerouted_pairs: set[tuple] = set()       # (uid, fc) pairs fed by re-routed rows
-    if NEW_LITE_PIPELINE_RAMP and pipeline_full is not None and not pipeline_full.empty:
-        pf = pipeline_full.copy()
-        pf["UserId"] = pd.to_numeric(pf["UserId"], errors="coerce").astype("Int64")
-        pf["FulfillmentCenterId"] = pd.to_numeric(
-            pf["FulfillmentCenterId"], errors="coerce").astype("Int64")
-        pf["EstimatedCube"] = pd.to_numeric(pf["EstimatedCube"], errors="coerce").fillna(0.0)
-        pf["_pes"] = (pd.to_numeric(pf["PEs"], errors="coerce").fillna(0.0)
-                      if "PEs" in pf.columns else 0.0)
-        pf["expected_arrival"] = pd.to_datetime(pf["expected_arrival"], errors="coerce")
-        _lo = pd.Timestamp(datetime.today().date()) - pd.Timedelta(days=RAMP_LOOKBACK_DAYS)
-        _hi = pd.Timestamp(datetime.today().date()) + pd.Timedelta(days=RAMP_WINDOW_FUTURE_DAYS)
-        pf["_commit_cube"] = np.maximum(pf["EstimatedCube"], pf["_pes"] * RAMP_CUFT_PER_PE)
-        pf = pf[pf["expected_arrival"].notna()
-                & (pf["expected_arrival"] >= _lo) & (pf["expected_arrival"] <= _hi)
-                & (pf["_commit_cube"] > 0)
-                & (pf["_commit_cube"] <= RAMP_MAX_PE * RAMP_CUFT_PER_PE)
-                & pf["UserId"].notna() & (pf["UserId"] > 0)
-                & pf["FulfillmentCenterId"].notna()]
-        for (u, f), grp in pf.groupby(["UserId", "FulfillmentCenterId"]):
-            ui, fi = int(u), int(f)
-            ramp_target_lookup[(ui, fi)] = float(grp["_commit_cube"].sum())
-            if "rerouted" in grp.columns and bool(grp["rerouted"].fillna(False).any()):
-                ramp_rerouted_pairs.add((ui, fi))
-        logger.info("new_lite ramp: %d (uid,fc) targets, %d fed by re-routed pipeline rows",
-                    len(ramp_target_lookup), len(ramp_rerouted_pairs))
+    ramp_expired_by_uid: dict[int, float] = {}    # uid -> pct materialized at expiry (0-1)
+    if NEW_LITE_PIPELINE_RAMP:
+        _today_ts = pd.Timestamp(datetime.today().date())
+        _lo = _today_ts - pd.Timedelta(days=RAMP_LOOKBACK_DAYS)
+        _hi = _today_ts + pd.Timedelta(days=RAMP_WINDOW_FUTURE_DAYS)
+
+        # Source 1: pipeline_full, per (uid, Region) — also tracks (uid, fc)
+        # pairs fed by re-routed rows for ramp_rerouted_pairs (FC-exact, since
+        # resolve_pipeline_sites() already corrected stale FCs up front).
+        pf_by_region: dict[tuple, tuple[float, pd.Timestamp | None]] = {}
+        if pipeline_full is not None and not pipeline_full.empty:
+            pf = pipeline_full.copy()
+            pf["UserId"] = pd.to_numeric(pf["UserId"], errors="coerce").astype("Int64")
+            pf["FulfillmentCenterId"] = pd.to_numeric(
+                pf["FulfillmentCenterId"], errors="coerce").astype("Int64")
+            pf["EstimatedCube"] = pd.to_numeric(pf["EstimatedCube"], errors="coerce").fillna(0.0)
+            pf["_pes"] = (pd.to_numeric(pf["PEs"], errors="coerce").fillna(0.0)
+                          if "PEs" in pf.columns else 0.0)
+            pf["expected_arrival"] = pd.to_datetime(pf["expected_arrival"], errors="coerce")
+            pf["_commit_cube"] = np.maximum(pf["EstimatedCube"], pf["_pes"] * RAMP_CUFT_PER_PE)
+            pf = pf[pf["expected_arrival"].notna()
+                    & (pf["expected_arrival"] >= _lo) & (pf["expected_arrival"] <= _hi)
+                    & (pf["_commit_cube"] > 0)
+                    & pf["UserId"].notna() & (pf["UserId"] > 0)
+                    & pf["FulfillmentCenterId"].notna()]
+            if "Region" not in pf.columns:
+                pf["Region"] = None
+            for (u, fc_group_key), grp in pf.groupby(["UserId", "Region"]):
+                ui = int(u)
+                cube = float(grp["_commit_cube"].sum())
+                arrival = grp["expected_arrival"].max()
+                key = (ui, fc_group_key)
+                if cube > pf_by_region.get(key, (0.0, None))[0]:
+                    pf_by_region[key] = (cube, arrival)
+            for (u, f), grp in pf.groupby(["UserId", "FulfillmentCenterId"]):
+                if "rerouted" in grp.columns and bool(grp["rerouted"].fillna(False).any()):
+                    ramp_rerouted_pairs.add((int(u), int(f)))
+
+        # Source 2: recent_commitments, per (uid, Region) since the fix above.
+        rc_by_region: dict[tuple, tuple[float, pd.Timestamp | None]] = {}
+        if recent_commitments is not None and not recent_commitments.empty:
+            rc = recent_commitments.copy()
+            rc["UserId"] = pd.to_numeric(rc["UserId"], errors="coerce").astype("Int64")
+            rc["committed_PEs"] = pd.to_numeric(rc["committed_PEs"], errors="coerce").fillna(0.0)
+            rc["_commit_cube"] = rc["committed_PEs"] * RAMP_CUFT_PER_PE
+            rc["committed_arrival_date"] = pd.to_datetime(rc["committed_arrival_date"], errors="coerce")
+            if "Region" not in rc.columns:
+                rc["Region"] = None
+            rc = rc[rc["UserId"].notna() & (rc["_commit_cube"] > 0)
+                    & (rc["committed_arrival_date"].isna() | (rc["committed_arrival_date"] <= _hi))]
+            for _, r in rc.iterrows():
+                rc_by_region[(int(r["UserId"]), r["Region"])] = (
+                    float(r["_commit_cube"]), r["committed_arrival_date"])
+
+        # Merge: max cube wins, keep that source's date.
+        combined_by_region: dict[tuple, tuple[float, pd.Timestamp | None]] = dict(pf_by_region)
+        for key, (cube, date) in rc_by_region.items():
+            if cube > combined_by_region.get(key, (0.0, None))[0]:
+                combined_by_region[key] = (cube, date)
+
+        if combined_by_region:
+            if "Region" in cur.columns:
+                actual_by_region = cur.groupby(["UserId", "Region"])["VolumeStored"].sum()
+                actual_by_region_fc = (
+                    cur.dropna(subset=["UserId", "FulfillmentCenterId"])
+                       .groupby(["UserId", "Region", "FulfillmentCenterId"])["VolumeStored"].sum()
+                )
+                uid_region_to_fcs: dict[tuple, list[int]] = (
+                    cur.dropna(subset=["UserId", "FulfillmentCenterId"])
+                       .groupby(["UserId", "Region"])["FulfillmentCenterId"].apply(list).to_dict()
+                )
+            else:
+                actual_by_region = pd.Series(dtype=float)
+                actual_by_region_fc = pd.Series(dtype=float)
+                uid_region_to_fcs = {}
+            for (ui, region), (cube, date) in combined_by_region.items():
+                actual = float(actual_by_region.get((ui, region), 0.0))
+                pct = actual / cube if cube > 0 else 1.0
+                days_since = (_today_ts - date).days if pd.notna(date) else None
+                if pct >= RAMP_MATERIALIZED_PCT:
+                    continue   # graduated — actual has essentially caught up, no floor needed
+                if days_since is not None and days_since > RAMP_LOOKBACK_DAYS:
+                    # A UserId can have more than one expired region; keep the
+                    # WORST (lowest) pct so the flag surfaces the least-
+                    # materialized commitment, not the least-bad one.
+                    prior = ramp_expired_by_uid.get(ui)
+                    ramp_expired_by_uid[ui] = pct if prior is None else min(pct, prior)
+                    continue   # deadline passed, still short — flag, no floor
+                # Split the region's committed cube across its FC(s) by each
+                # FC's share of the merchant's CURRENT actual within the
+                # region, instead of flooring every FC at the full commitment
+                # independently. A region with only one FC (the common case,
+                # e.g. Baerskin @ EWR-9) gets 100% of the cube there, same as
+                # before. A region with more than one — found 2026-09-04 via
+                # Truvani, who has a trace 99 cuft at MDW-10 alongside their
+                # real 11,567 cuft at MDW-14 — used to floor EACH FC at the
+                # FULL committed cube, projecting the merchant toward roughly
+                # 2x their actual total commitment (6,001 PE at MDW-10 AND
+                # 6,001 PE at MDW-14, vs a real 6,001-PE commitment, period).
+                fcs = uid_region_to_fcs.get((ui, region), [])
+                fc_actuals = {int(fi): float(actual_by_region_fc.get((ui, region, int(fi)), 0.0))
+                              for fi in fcs}
+                total_fc_actual = sum(fc_actuals.values())
+                for fi, fc_actual in fc_actuals.items():
+                    share = (fc_actual / total_fc_actual if total_fc_actual > 0
+                             else (1.0 / len(fc_actuals) if fc_actuals else 0.0))
+                    fc_cube = cube * share
+                    if fc_cube > ramp_target_lookup.get((ui, fi), 0.0):
+                        ramp_target_lookup[(ui, fi)] = fc_cube
+        logger.info("new_lite ramp: %d (uid,fc) targets, %d fed by re-routed pipeline rows, "
+                    "%d expired unmaterialized",
+                    len(ramp_target_lookup), len(ramp_rerouted_pairs), len(ramp_expired_by_uid))
 
     type_names = list(dim_pkg["TypeName"])
     pallette_typename = next(
@@ -1771,11 +1949,31 @@ def build_projections(
         # Recent-baseline inventory floor (see INVENTORY_FLOOR_AT_CURRENT):
         # an existing merchant's projected cube never drops below today's stored
         # cube. pipeline_only is exempt (start_vol == 0, ramps up via arrival).
-        inv_floor_vol = (start_vol if (INVENTORY_FLOOR_AT_CURRENT
+        #
+        # SEASONAL FLOOR (2026-08-19, promoted from the v3 experiment — see
+        # SEASONAL_FLOOR_MIN_RATIO + docs/gastank_v3_investigation_log.md):
+        # for established merchants, the floor level itself decays per-month
+        # toward the merchant's own seas_in index instead of staying pinned at
+        # 1.0x Now for the whole horizon. Clipped at BOTH ends: never above
+        # 1.0x Now (a floor must stay a lower bound — upward movement still
+        # comes from the natural trajectory exceeding it, unchanged) and never
+        # below SEASONAL_FLOOR_MIN_RATIO (protects against a bad seasonal read
+        # reintroducing the melting-merchant failure mode this floor exists
+        # to prevent). All other buckets keep the flat scalar floor.
+        base_floor_vol = (start_vol if (INVENTORY_FLOOR_AT_CURRENT
                                        and bucket != "pipeline_only"
                                        and start_vol > 0) else 0.0)
+        if bucket == "established" and base_floor_vol > 0:
+            inv_floor_vol_by_month = {
+                fm: base_floor_vol * min(max(seas_in.get(fm, 1.0), SEASONAL_FLOOR_MIN_RATIO), 1.0)
+                for fm in future_months
+            }
+        else:
+            inv_floor_vol_by_month = {fm: base_floor_vol for fm in future_months}
+        inv_floor_vol = base_floor_vol
         if ramp_cube > inv_floor_vol:  # hold new_lite up to its committed pipeline cube
             inv_floor_vol = ramp_cube
+            inv_floor_vol_by_month = {fm: inv_floor_vol for fm in future_months}
         # Floor-binding audit trackers: how often / how hard the floor propped
         # this merchant up above what the organic model projected. Surfaced as
         # export-sheet flag columns so we can see who is being held flat (and by
@@ -1814,12 +2012,13 @@ def build_projections(
             # one (e.g. AMOS 2.25M → 3.45M) — inflation, not a floor.
             # inv_floor_vol ≤ vol_cap by construction (cap = max(start_vol × 3,
             # 1000) ≥ start_vol), so the floor never fights the cap.
-            if running_vol < inv_floor_vol:
-                lift = inv_floor_vol - running_vol   # cube the floor holds up
+            _floor_this_month = inv_floor_vol_by_month[fm]   # per-month seasonal floor
+            if running_vol < _floor_this_month:
+                lift = _floor_this_month - running_vol   # cube the floor holds up
                 floor_bound_months += 1
                 floor_lift_max = max(floor_lift_max, lift)
                 floor_lift_end = lift                # prop at the last bound month
-                running_vol = inv_floor_vol
+                running_vol = _floor_this_month
             else:
                 floor_lift_end = 0.0                 # natural caught up this month
             vol_series[fm] = running_vol
@@ -1983,6 +2182,12 @@ def build_projections(
             "pipeline_ramped":      bool(ramp_cube > 0),
             "ramp_committed_cuft":  round(ramp_cube, 1),
             "ramp_rerouted":        bool(ramp_rerouted),
+            # Ramp deadline passed without reaching RAMP_MATERIALIZED_PCT (see
+            # NEW_LITE_PIPELINE_RAMP) — the commitment likely won't materialize
+            # as stated; worth a manual look rather than trusting it further.
+            "ramp_expired_unmaterialized": bool(uid in ramp_expired_by_uid) if pd.notna(uid) else False,
+            "ramp_pct_at_expiry":   round(ramp_expired_by_uid.get(int(uid), 0.0) * 100, 1)
+                                    if pd.notna(uid) and int(uid) in ramp_expired_by_uid else None,
         }
         for t in type_names:
             rec[f"current_{t}"] = round(cur_locs.get(t, 0.0), 1)
@@ -2136,9 +2341,10 @@ def write_xlsx(
     type_names: list[str],
     future_months: list[pd.Period],
     snapshot_date: str,
-    reach_cap: dict[str, float] | None = None,
+    reach_cap: pd.DataFrame | None = None,
 ) -> None:
-    reach_cap = reach_cap or {}
+    reach_cap = (reach_cap if reach_cap is not None
+                 else pd.DataFrame(columns=["SiteName", "Total_reachable_locs", "CreatedLocations"]))
     OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     meta = pd.DataFrame([
@@ -2230,8 +2436,9 @@ def write_xlsx(
     # normalize step rescales merchant_mom without touching site_mom, so on the
     # post-chain workbook recompute it as Σ merchant_mom["Reach Locs"] ÷ the
     # reach_capacity sheet (same rule as the GlidePath-Pivot staleness lesson).
-    if reach_cap and "Reach Locs" in site_mom.columns:
-        _capser = site_mom["SiteName"].map(reach_cap)
+    if not reach_cap.empty and "Reach Locs" in site_mom.columns:
+        _cap_lookup = reach_cap.set_index("SiteName")["Total_reachable_locs"]
+        _capser = site_mom["SiteName"].map(_cap_lookup)
         site_mom["Reach Fill %"] = (100.0 * site_mom["Reach Locs"] / _capser).round(1)
 
     # Preserve any user-added sheets (e.g. a hand-built pivot on "Sheet1") by
@@ -2242,8 +2449,7 @@ def write_xlsx(
     # Tiny reference sheet so downstream consumers (normalize/overlay scripts,
     # Network Planner) can RECOMPUTE Reach Fill % after rescaling merchant_mom
     # instead of trusting the build-time site_mom column.
-    reach_cap_df = pd.DataFrame(sorted(reach_cap.items()),
-                                columns=["SiteName", "Total_reachable_locs"])
+    reach_cap_df = reach_cap.sort_values("SiteName").reset_index(drop=True)
 
     GENERATED_SHEETS = [
         "readme", "bucket_counts", "acu_per_site",
@@ -2286,9 +2492,234 @@ def write_xlsx(
 
 # ─── Main ───────────────────────────────────────────────────────────────────
 
+def detect_relocations(weeks: int = 8, min_pe: float = 50.0,
+                        net_balance_max: float = 0.35,
+                        out: str | None = None) -> int:
+    """Detect merchants MOVING between sites, before the model mis-allocates
+    them (folded in from the former standalone detect_merchant_relocation.py,
+    2026-08-19 — same script, alternate mode: `--detect-relocations`).
+
+    WHY THIS EXISTS (2026-08-18). Scoring the July drops against August
+    actuals surfaced a mechanism none of the existing guardrails address:
+    RYZE was projected 609 PE at ARR-1 (actual 1) while simultaneously
+    projected 0 PE at MKE-2 (actual 557) — in every drop. The merchant had
+    relocated ARR-1 -> MKE-2. RYZE's TOTAL was fine (3,229 projected vs 2,892
+    actual, +11.7%); the engine simply had them in the wrong place. That
+    pattern accounted for ~24% of the gross over-projection across 10
+    merchants (True Classic Tees ONT-12/YYZ-5 -> YYZ-7/DFW-14 offset 1,008 PE
+    with a net miss of only +62; Bondi Boost SYD-2 -> SYD-3 offset 422 PE
+    with a net of +11).
+
+    Two reasons it is invisible to everything else:
+      * It nets out at merchant level, so no network or region total moves.
+      * `resolve_pipeline_sites()` re-routes stale *pipeline* rows to the
+        receiving site, but there is no equivalent for an ESTABLISHED
+        merchant physically moving between two live sites. The steady-state
+        floor then faithfully holds the old site flat — exactly wrong for a
+        departure.
+
+    DETECTION. Uses merchant_fc_week.pkl (weekly on-hand at UserId x FC x
+    week) — actual observed inventory, not projections. For each merchant
+    with activity at 2+ sites, compare a recent window against a prior
+    window and look for cube LEAVING one site while ARRIVING at another in
+    the same merchant. Emits a confidence-ranked list so a reviewer can
+    confirm before anything is re-pointed.
+
+    Deliberately report-only. It writes a spreadsheet; it does not touch the
+    engine. A relocation is a business fact that wants confirming (a
+    merchant can legitimately run two sites, or be mid-split), so this is a
+    queue for review, not an auto-fix.
+
+    Rows are CLASSIFIED, not all called relocations — growth and reduction
+    are real patterns worth seeing, but they are not moves:
+        relocation  — origin empties, destination gains, same region, net ~ 0
+        growth      — destination gained materially more than origin lost
+        reduction   — origin lost materially more than destination gained
+        cross-region— origin/destination share no region; implausible as a
+                       move (catches e.g. SBLY "moving" Sydney -> California,
+                       which was really unrelated growth at each site)
+
+    Gates that prevent false positives (learned from a real user-caught
+    false positive, 2026-08-18): origin and destination must share a REGION,
+    and |net change| must be small relative to the offsetting movement (a
+    genuine move roughly CANCELS — what leaves one site shows up at the
+    other, so the merchant's own total barely changes). Confidence weights
+    net-balance most heavily (0.40) because it is the single most diagnostic
+    signal, ahead of origin-emptied (0.30), footprint-share (0.20), and
+    absolute size (0.10).
+    """
+    mfw = pd.read_pickle(CACHE_DIR / "merchant_fc_week.pkl")
+    if "OnHand_PalletEqs" in mfw.columns:
+        vol, divisor = "OnHand_PalletEqs", 1.0
+    else:
+        cand = [c for c in mfw.columns if "hand" in c.lower() and "cube" in c.lower()]
+        if not cand:
+            raise SystemExit(f"no on-hand column in merchant_fc_week; have {list(mfw.columns)}")
+        vol, divisor = cand[0], 60.0
+
+    wk = "WeekStart" if "WeekStart" in mfw.columns else "weekstart"
+    mfw[wk] = pd.to_datetime(mfw[wk], errors="coerce")
+    mfw = mfw.dropna(subset=[wk])
+    if "IsPackagingMat" in mfw.columns:
+        mfw = mfw[mfw["IsPackagingMat"].astype(str).str.strip().str.lower() != "yes"]
+
+    latest = mfw[wk].max()
+    recent_lo = latest - pd.Timedelta(weeks=weeks)
+    prior_lo = recent_lo - pd.Timedelta(weeks=weeks)
+    logger.info("relocation detect: on-hand=%s latest=%s recent=%s..%s prior=%s..%s",
+                vol, latest.date(), recent_lo.date(), latest.date(), prior_lo.date(), recent_lo.date())
+
+    site_col = "SiteName" if "SiteName" in mfw.columns else "FulfillmentCenterId"
+
+    def win(lo, hi):
+        s = mfw[(mfw[wk] > lo) & (mfw[wk] <= hi)]
+        return (s.groupby(["UserId", site_col])[vol].mean() / divisor).rename("pe")
+
+    rec = win(recent_lo, latest).reset_index().rename(columns={"pe": "recent_pe"})
+    pri = win(prior_lo, recent_lo).reset_index().rename(columns={"pe": "prior_pe"})
+    j = rec.merge(pri, on=["UserId", site_col], how="outer").fillna({"recent_pe": 0.0, "prior_pe": 0.0})
+    j["delta_pe"] = j["recent_pe"] - j["prior_pe"]
+
+    reg_col = "RegionName" if "RegionName" in mfw.columns else None
+    site_region = (mfw.drop_duplicates(site_col).set_index(site_col)[reg_col]
+                   if reg_col else pd.Series(dtype=object))
+
+    rows = []
+    for uid, g in j.groupby("UserId"):
+        if g[site_col].nunique() < 2:
+            continue
+        out_ = g[g["delta_pe"] <= -min_pe]
+        inn = g[g["delta_pe"] >= min_pe]
+        if out_.empty or inn.empty:
+            continue
+        left = float(-out_["delta_pe"].sum())
+        gained = float(inn["delta_pe"].sum())
+        offset = min(left, gained)
+        if offset < min_pe:
+            continue
+        origin_resid = float(out_["recent_pe"].sum())
+        origin_prior = float(out_["prior_pe"].sum())
+        emptied = 1 - (origin_resid / origin_prior) if origin_prior > 0 else 0.0
+
+        net = float(g["delta_pe"].sum())
+        balance = abs(net) / offset if offset > 0 else np.inf
+
+        left_regs = {site_region.get(s) for s in out_[site_col]} - {None}
+        arr_regs = {site_region.get(s) for s in inn[site_col]} - {None}
+        same_region = bool(left_regs & arr_regs) if (left_regs and arr_regs) else False
+
+        footprint = float(g["prior_pe"].sum())
+        share = offset / footprint if footprint > 0 else 0.0
+
+        if not same_region:
+            cls = "cross-region"
+        elif balance <= net_balance_max:
+            cls = "relocation"
+        elif net > 0:
+            cls = "growth"
+        else:
+            cls = "reduction"
+
+        rows.append({
+            "UserId": uid,
+            "classification": cls,
+            "left_sites": ", ".join(f"{r[site_col]} ({r['prior_pe']:.0f}->{r['recent_pe']:.0f})"
+                                    for _, r in out_.sort_values("delta_pe").iterrows()),
+            "arrived_sites": ", ".join(f"{r[site_col]} ({r['prior_pe']:.0f}->{r['recent_pe']:.0f})"
+                                       for _, r in inn.sort_values("delta_pe", ascending=False).iterrows()),
+            "left_regions": ", ".join(sorted(str(x) for x in left_regs)),
+            "arrived_regions": ", ".join(sorted(str(x) for x in arr_regs)),
+            "same_region": same_region,
+            "pe_left": round(left, 1),
+            "pe_arrived": round(gained, 1),
+            "offsetting_pe": round(offset, 1),
+            "origin_pct_emptied": round(emptied * 100, 1),
+            "net_change_pe": round(net, 1),
+            "net_balance_ratio": round(balance, 2) if np.isfinite(balance) else None,
+            "pct_of_footprint": round(share * 100, 1),
+            "sites_active": int(g[site_col].nunique()),
+        })
+
+    if not rows:
+        logger.info("relocation detect: no candidates found at these thresholds")
+        return 0
+
+    res = pd.DataFrame(rows)
+    bal_term = 1 - np.clip(res["net_change_pe"].abs() / res["offsetting_pe"].clip(lower=1), 0, 1)
+    res["move_confidence"] = (
+        bal_term * 0.40
+        + np.clip(res["origin_pct_emptied"] / 100, 0, 1) * 0.30
+        + np.clip(res["pct_of_footprint"] / 100, 0, 1) * 0.20
+        + np.clip(res["offsetting_pe"] / max(res["offsetting_pe"].max(), 1), 0, 1) * 0.10
+    ).round(3)
+    res.loc[res["classification"] != "relocation", "move_confidence"] = np.nan
+
+    names = None
+    try:
+        dn = pd.read_pickle(CACHE_DIR / "dim_user_names.pkl")
+        ncol = next((c for c in dn.columns if "name" in c.lower()), None)
+        if ncol:
+            names = dn.set_index("UserId")[ncol]
+    except Exception:
+        pass
+    if names is not None:
+        res.insert(1, "merchant", res["UserId"].map(names))
+
+    _order = {"relocation": 0, "reduction": 1, "growth": 2, "cross-region": 3}
+    res["_k"] = res["classification"].map(_order).fillna(9)
+    res = (res.sort_values(["_k", "move_confidence", "offsetting_pe"],
+                           ascending=[True, False, False])
+              .drop(columns="_k").reset_index(drop=True))
+    dst = Path(out) if out else OUTPUT_PATH.parent / f"merchant_relocation_candidates_{datetime.today().date().isoformat()}.xlsx"
+    with pd.ExcelWriter(dst, engine="openpyxl", mode="w") as xw:
+        res.to_excel(xw, sheet_name="candidates", index=False)
+        pd.DataFrame([
+            ["Generated", pd.Timestamp.now().isoformat(timespec="seconds")],
+            ["On-hand column", vol],
+            ["Latest week", str(latest.date())],
+            ["Window (weeks each half)", weeks],
+            ["Min movement (PE)", min_pe],
+            ["Net-balance max (relocation gate)", net_balance_max],
+            ["Rows total", len(res)],
+            ["...of which relocation", int((res["classification"] == "relocation").sum())],
+            ["...growth (NOT a move)", int((res["classification"] == "growth").sum())],
+            ["...reduction (NOT a move)", int((res["classification"] == "reduction").sum())],
+            ["...cross-region (implausible)", int((res["classification"] == "cross-region").sum())],
+            ["What this is", "Merchants whose ACTUAL on-hand PE is leaving one site and "
+                             "arriving at another. The engine has no relocation signal for "
+                             "established merchants, so it holds the origin flat and carries "
+                             "~0 at the destination."],
+            ["ONLY act on classification=relocation",
+             "growth = destination gained more than origin lost (merchant expanding, nothing "
+             "moved). reduction = origin lost more than destination gained (churn/destock). "
+             "cross-region = origin and destination share no region, so a physical move is "
+             "implausible."],
+            ["Deliberate limitation", "Report-only. A merchant can legitimately run two sites or "
+                                       "be mid-split, so confirm before re-pointing anything."],
+        ], columns=["field", "value"]).to_excel(xw, sheet_name="readme", index=False)
+
+    counts = res["classification"].value_counts().to_dict()
+    logger.info("relocation detect: %d row(s) -> %s | %s", len(res), dst.name, counts)
+    return 0
+
+
 def main() -> int:
     # CLI flag handling — `--refresh-queries` forces a fresh DB pull.
+    # `--detect-relocations` runs the relocation-candidate report instead of
+    # the full build (folded in from detect_merchant_relocation.py, see
+    # detect_relocations() above; --reloc-weeks/--reloc-min-pe/
+    # --reloc-net-balance-max/--reloc-out mirror its old CLI flags).
     global REFRESH_QUERIES
+    if "--detect-relocations" in sys.argv:
+        def _opt(flag, cast, default):
+            v = next((a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith(flag + "=")), None)
+            return cast(v) if v is not None else default
+        return detect_relocations(
+            weeks=_opt("--reloc-weeks", int, 8),
+            min_pe=_opt("--reloc-min-pe", float, 50.0),
+            net_balance_max=_opt("--reloc-net-balance-max", float, 0.35),
+            out=_opt("--reloc-out", str, None),
+        )
     if "--refresh-queries" in sys.argv:
         REFRESH_QUERIES = True
         logger.info("--refresh-queries: invalidating query cache, will hit DB")
@@ -2309,6 +2740,16 @@ def main() -> int:
         # outbound estimates where a real forecast exists; months past the
         # forecast horizon fall back to organic.
         unit_forecast_lookup = load_unit_forecast_merchant()
+        # New_lite partial-arrival ramp source (see NEW_LITE_PIPELINE_RAMP) —
+        # SF/JIRA commitments WITHOUT merchant_pipeline.sql's live-inventory
+        # exclusion, so a commitment doesn't vanish the instant the merchant
+        # receives their first pallet. Non-fatal: the ramp just falls back to
+        # its older (live-filtered) source if this can't be loaded.
+        try:
+            recent_commitments = load_pipeline_recent_commitments()
+        except Exception as e:
+            logger.warning("pipeline_recent_commitments load failed (non-fatal): %s", e)
+            recent_commitments = None
         # Pre-warm the merchant×FC×week cache for the Site Occupancy view —
         # not used by the projection itself, just cached for the dashboard.
         try:
@@ -2353,12 +2794,23 @@ def main() -> int:
         pipeline, sheets["inbound_wro"],
         dim_pkg, future_months,
         unit_forecast_lookup=unit_forecast_lookup,
+        recent_commitments=recent_commitments,
     )
     logger.info("Projection rows: %d", len(proj))
     if not proj.empty:
         bsum = proj["bucket"].value_counts().reset_index()
         bsum.columns = ["bucket", "merchant_count"]
         logger.info("Bucket distribution:\n%s", bsum.to_string(index=False))
+        # Ramp expiries (see NEW_LITE_PIPELINE_RAMP): merchants whose SF/JIRA
+        # commitment passed its RAMP_LOOKBACK_DAYS deadline without reaching
+        # RAMP_MATERIALIZED_PCT of actual on-hand — flagged for ops review
+        # rather than silently dropped or held forever.
+        expired = (proj[proj["ramp_expired_unmaterialized"]]
+                   [["UserId", "CompanyName", "SiteName", "ramp_pct_at_expiry"]]
+                   .drop_duplicates(subset=["UserId"]))
+        if len(expired):
+            logger.info("Ramp expired unmaterialized (%d merchant(s)):\n%s",
+                        len(expired), expired.to_string(index=False))
     else:
         bsum = pd.DataFrame(columns=["bucket", "merchant_count"])
 
@@ -2367,6 +2819,35 @@ def main() -> int:
     site_df   = site_rollup(proj, type_names, future_months)
     region_df = region_rollup(site_df, type_names, future_months)
     logger.info("Rollups: %d sites, %d regions", len(site_df), len(region_df))
+
+    # 4.5 Relocation awareness (2026-08-19). The engine has no re-routing
+    # mechanism for an established merchant physically moving between two
+    # live sites (see detect_relocations() above) — it holds the origin flat
+    # and carries ~0 at the destination. We don't reroute cube here (that's a
+    # bigger, riskier change), but we DO tag the export sheet with any
+    # already-confirmed relocation candidates so a reader can see a merchant
+    # is known to be mid-move instead of mistaking it for two unrelated
+    # anomalies. Picks up the newest merchant_relocation_candidates_*.xlsx in
+    # data/, if any — silently skips if none exists yet.
+    proj["known_relocation"] = False
+    proj["relocation_note"] = ""
+    try:
+        cands = sorted(OUTPUT_PATH.parent.glob("merchant_relocation_candidates_*.xlsx"))
+        if cands:
+            reloc = pd.read_excel(cands[-1], sheet_name="candidates")
+            reloc = reloc[reloc["classification"] == "relocation"]
+            if len(reloc):
+                note_by_uid = {
+                    int(r["UserId"]): f"relocating {r['left_sites']} -> {r['arrived_sites']}"
+                    for _, r in reloc.iterrows()
+                }
+                mask = proj["UserId"].isin(note_by_uid)
+                proj.loc[mask, "known_relocation"] = True
+                proj.loc[mask, "relocation_note"] = proj.loc[mask, "UserId"].map(note_by_uid)
+                logger.info("Relocation awareness: tagged %d row(s) from %s (%d known relocation(s))",
+                            int(mask.sum()), cands[-1].name, len(note_by_uid))
+    except Exception as e:
+        logger.warning("Relocation awareness tagging skipped: %s", e)
 
     # 5. Write
     write_xlsx(proj, site_df, region_df, bsum, type_names, future_months,

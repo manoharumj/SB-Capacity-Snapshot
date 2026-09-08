@@ -23,7 +23,7 @@ Keeping the baseline a pure reshape means later phases (scenario interventions
 scenario is just the baseline with some site-month loc-cube values moved,
 added, or removed, then re-rolled-up through the same helpers here.
 
-The month axis is whatever gastank_v2 produced ("Now" + N future months), so
+The month axis is whatever gastank produced ("Now" + N future months), so
 extending the horizon from 8 → 12 months is a build_gastank_v2 rebuild, not a
 code change here.
 """
@@ -504,8 +504,12 @@ def simulate(occupancy_provider, interventions: list[dict]) -> dict:
 #
 #   1. PE metric — occupied PE = Σ(location_count × PE_factor) from the gastank
 #      projected per-type location counts (NOT the overhead-scaled product cube
-#      the loc-cube metric uses, which reads hotter). Total PE = total_cube / 60
-#      (empirically matches the team's per-site Total PE within ~3%).
+#      the loc-cube metric uses, which reads hotter). Total PE now prefers the
+#      LIVE Total_PE_Capacity (site_occupancy.load_live_pe_capacity(), sourced
+#      from build_momentum_overlay.py's site_reach_month — see
+#      docs/gastank_v3_investigation_log.md Investigation 6) and falls back to
+#      total_cube / 60 (self-admittedly ~3% off) only for a site missing from
+#      that live source (e.g. a brand-new launch not yet in `historical`).
 #   2. A per-site table with Total PE / Free Space / Contract + an expandable
 #      per-merchant PE drill-down grouped Pipeline / Existing (From-exits is
 #      layered on the frontend from the active scenario's moves).
@@ -534,13 +538,18 @@ def _pe_from_types(d) -> float:
     return tot
 
 
-def build_glidepath(occ_payload: dict, planning_data: dict | None = None) -> dict:
+def build_glidepath(occ_payload: dict, planning_data: dict | None = None,
+                    live_pe_capacity: dict | None = None) -> dict:
     """Per-site PE glide-path table. `occ_payload` = build_site_occupancy output;
-    `planning_data` supplies contract (close) dates. Returns per-site monthly
-    loc-util% AND pe-util% (frontend toggles), Total PE, Free Space, plus
-    capacity-weighted region/network rollups for both metrics."""
+    `planning_data` supplies contract (close) dates; `live_pe_capacity` (from
+    site_occupancy.load_live_pe_capacity(), keyed by SiteName) supplies the
+    live Total PE capacity — falls back to total_cube/60 for a site missing
+    from it. Returns per-site monthly loc-util% AND pe-util% (frontend
+    toggles), Total PE, Free Space, plus capacity-weighted region/network
+    rollups for both metrics."""
     occ_sites = occ_payload.get("sites", {}) or {}
     plan_sites = (planning_data or {}).get("sites", {}) or {}
+    live_pe_capacity = live_pe_capacity or {}
 
     month_set: set[str] = set()
     for s in occ_sites.values():
@@ -553,7 +562,9 @@ def build_glidepath(occ_payload: dict, planning_data: dict | None = None) -> dic
     region_members: dict[str, list] = {}
     for nm, s in occ_sites.items():
         total_cube = _f(s.get("total_cube"))
-        total_pe = total_cube / CUFT_PER_PE if total_cube > 0 else 0.0
+        _live_cap = live_pe_capacity.get(nm)
+        total_pe = (_live_cap if _live_cap and _live_cap > 0
+                    else (total_cube / CUFT_PER_PE if total_cube > 0 else 0.0))
         ps = plan_sites.get(nm) or {}
         contract = str(ps.get("close_date") or ps.get("contractual_end_date") or "")[:10]
         by_month = {pt["month"]: pt for pt in (s.get("trend") or []) if pt.get("month")}
@@ -712,7 +723,7 @@ def _ym(contract_date: str):
         return None
 
 
-def build_relief_plan(glidepath: dict, occ_payload: dict, target_pct: float = 85.0) -> dict:
+def build_relief_plan(glidepath: dict, occ_payload: dict, target_pct: float = AT_RISK_PCT) -> dict:
     """Expansion-first auto-rebalance over the PE glide-path. Returns
     {proposals, actions, unrelievable, summary} — proposals are intervention
     dicts ready to run through simulate()."""

@@ -86,7 +86,7 @@
     if (!months.length) {
       root.innerHTML = `<div class="np-wrap">${_head()}
         <div class="np-card"><div style="padding:40px;text-align:center;color:#8a8880;">
-        No projection data. gastank_v2.xlsx is missing or empty — run
+        No projection data. gastank_v3.xlsx is missing or empty — run
         <code>python -m backend.build_gastank_v2</code> to populate it.</div></div></div>${_styles()}`;
       return;
     }

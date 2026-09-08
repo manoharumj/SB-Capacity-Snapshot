@@ -1,5 +1,5 @@
 // Site Occupancy — per-site monthly utilization trend with storage-type tabs
-// and merchant drill-down. Data: /api/site-occupancy (built from gastank_v2.xlsx).
+// and merchant drill-down. Data: /api/site-occupancy (built from gastank_v3.xlsx).
 //
 // Story per the user's vision: "site by site, month/week over week occupancy
 // rates % different tabs for different storage types Bins/Pallets/Shelves etc.
@@ -57,7 +57,7 @@ function _renderSiteOcc() {
 
   if (d.missing) {
     root.innerHTML = `<div style="padding:32px;color:var(--amber);font-family:'IBM Plex Mono',monospace;font-size:12px;">
-      ⚠ Gastank V2 file missing — run <code style="color:var(--text);">python -m backend.build_gastank_v2</code> to populate this view.
+      ⚠ Gastank V3 file missing — run <code style="color:var(--text);">python -m backend.build_gastank_v2</code> to populate this view.
       ${d.error ? `<div style="margin-top:6px;color:var(--muted);font-size:10px;">Last error: ${(d.error||'').replace(/</g,'&lt;')}</div>` : ''}
     </div>`;
     return;

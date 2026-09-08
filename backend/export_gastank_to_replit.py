@@ -20,8 +20,24 @@ Row grain (flat, discriminated by `level`):
 
 PE = location footprint (sum loc_count x PEConversionFactor), NOT cube/60.
 
-In:  data/gastank_v2_<today>_fully_normalized.xlsx (merchant_mom, site_summary)
-     data/fallback.xlsx (universe: ceiling inputs, CloseOrContractEndDate, WC_B2B_flag, SB_Sq_ft)
+CEILING (fixed 2026-09-02 — was a known, previously-punted bug). `_ceiling()`
+used to compute TotalLocations x (occ_pe/occ_loc), but TotalLocations is
+actually the sum of CURRENTLY-OCCUPIED locations (a naming trap — see
+CLAUDE.md), not a capacity figure. That made ceiling collapse to roughly
+today's own occupied PE, self-referentially relabeled as capacity, so
+util_pct read ~100% for "Now" by construction and exceeded 100% for any
+growth month. Now reads the live Total_PE_Capacity from site_reach_month
+(build_momentum_overlay.py) — the same live-capacity fix already applied to
+build_glidepath_export.py (see docs/gastank_v3_investigation_log.md,
+Investigation 6). Also fixed: SRC pointed at the retired "gastank_v2_*"
+naming (broken since the 2026-08/09 rename to "gastank_v3" — this script,
+being off the standard chain, was missed at the time and would have found
+zero files), and MONTHS was a hardcoded, calendar-roll-prone list — the
+exact staleness bug already fixed elsewhere via gastank_window.
+
+In:  data/gastank_v3_<today>_momentum_normalized.xlsx (merchant_mom,
+     site_summary, site_reach_month)
+     data/fallback.xlsx (universe: CloseOrContractEndDate, WC_B2B_flag, SB_Sq_ft)
 Out: data/gastank_projection_export_<today>.json   (ingest envelope)
      data/gastank_projection_export_<today>.csv     (flat, for inspection)
 """
@@ -30,13 +46,15 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 from pathlib import Path
 import pandas as pd
 
+from backend.gastank_window import month_labels
+
 DATA = Path(r"C:\Users\ManoharU\OneDrive - ShipBob Inc\Desktop\Capacity\data")
 _TODAY = pd.Timestamp.today().date().isoformat()
-SRC = DATA / f"gastank_v2_{_TODAY}_fully_normalized.xlsx"
+SRC = DATA / f"gastank_v3_{_TODAY}_momentum_normalized.xlsx"
 if not SRC.exists():
-    cands = sorted(DATA.glob("gastank_v2_*_fully_normalized.xlsx"))
+    cands = sorted(DATA.glob("gastank_v3_*_momentum_normalized.xlsx"))
     if not cands:
-        raise SystemExit(f"No fully_normalized xlsx in {DATA}")
+        raise SystemExit(f"No momentum_normalized xlsx in {DATA} — run the refresh chain first")
     SRC = cands[-1]
     print(f"Today's file not found — using {SRC.name}", flush=True)
 FB = DATA / "fallback.xlsx"
@@ -44,11 +62,7 @@ OUT_JSON = DATA / f"gastank_projection_export_{_TODAY}.json"
 OUT_CSV = DATA / f"gastank_projection_export_{_TODAY}.csv"
 
 TOP_N = 5
-MONTHS = ["Now", "Jul 2026", "Aug 2026", "Sep 2026", "Oct 2026", "Nov 2026",
-          "Dec 2026", "Jan 2027", "Feb 2027"]
-PE_FACTOR = {"Bin": 1/36, "Pallette": 1.0, "Shelf": 1/10.5, "HalfPallet": 0.5,
-             "DoublePallet": 2.0, "RingBin": 1/36, "ShoeShelf": 1/10.5,
-             "TallPallet": 2.0, "BulkPallet": 4.0, "DrawerBinS": 1/36, "DrawerBinL": 1/36}
+MONTHS = month_labels()
 BUCKET_TO_BAND = {"established": "existing", "new_lite": "new",
                   "pipeline_only": "new", "deadwood": "dormant"}
 
@@ -64,6 +78,7 @@ print(f"Loading {SRC.name}...", flush=True)
 xl = _open(SRC)
 mm = pd.read_excel(xl, sheet_name="merchant_mom")
 ss = pd.read_excel(xl, sheet_name="site_summary")
+srm = pd.read_excel(xl, sheet_name="site_reach_month")
 uni = pd.read_excel(_open(FB), sheet_name="universe")
 
 def _code(s): return str(s).split(" ")[0].strip().upper()
@@ -78,12 +93,10 @@ for _, r in uni.iterrows():
         "partner": str(r["PartnerName"]) if pd.notna(r.get("PartnerName")) else None,
     }
 
-def _ceiling(row):
-    occ_pe = sum(float(row.get(f"current_{t}", 0) or 0) * PE_FACTOR.get(t, 0) for t in PE_FACTOR)
-    occ_loc = sum(float(row.get(f"current_{t}", 0) or 0) for t in PE_FACTOR)
-    if occ_loc <= 0: return None
-    return round(float(row["TotalLocations"]) * (occ_pe / occ_loc), 0)
-CEIL = {r["SiteName"]: _ceiling(r) for _, r in ss.iterrows()}
+# Live capacity ceiling (see module docstring) — Total_PE_Capacity is constant
+# per site across months (a location-count snapshot), so .first() is safe.
+_ceil_series = srm.groupby("SiteName")["Total_PE_Capacity"].first()
+CEIL = {site: (float(v) if pd.notna(v) and v > 0 else None) for site, v in _ceil_series.items()}
 SITE_CODE = {r["SiteName"]: _code(r["SiteName"]) for _, r in ss.iterrows()}
 SITE_REGION = {r["SiteName"]: (str(r["Region"]) if pd.notna(r["Region"]) else "Unknown") for _, r in ss.iterrows()}
 

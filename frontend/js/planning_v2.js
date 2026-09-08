@@ -14,7 +14,7 @@ const VERDICT_COLOR_VAR = {
   'NO USER ID':       'var(--muted)',
 };
 
-// Gastank V2 bucket vocabulary — see build_gastank_v2.classify_bucket
+// Gastank bucket vocabulary — see build_gastank_v2.classify_bucket
 const BUCKET_LABEL = {
   'pipeline_only': 'PIPELINE',
   'deadwood':      'DEADWOOD',
@@ -38,7 +38,7 @@ function _gastankStatusBanner(gs) {
   if (!gs) return '';
   if (gs.missing) {
     return `<div style="font-family:'IBM Plex Mono',monospace;font-size:10.5px;color:var(--amber);background:rgba(255,176,32,0.08);border:1px solid rgba(255,176,32,0.3);border-radius:3px;padding:8px 12px;margin-bottom:10px;">
-      ⚠ Gastank V2 file missing — bucket badges and Deadwood callout disabled. Run <code style="color:var(--text);">python -m backend.build_gastank_v2</code> to populate.
+      ⚠ Gastank V3 file missing — bucket badges and Deadwood callout disabled. Run <code style="color:var(--text);">python -m backend.build_gastank_v2</code> to populate.
       ${gs.error ? `<div style="margin-top:4px;color:var(--muted);font-size:9.5px;">Last error: ${(gs.error||'').replace(/</g,'&lt;')}</div>` : ''}
     </div>`;
   }

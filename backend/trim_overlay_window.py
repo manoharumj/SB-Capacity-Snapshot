@@ -22,7 +22,7 @@ Window comes from backend.gastank_window (GASTANK_TODAY-derived), so this can
 never disagree with the build it is trimming.
 
 Run:  python -m backend.trim_overlay_window <workbook.xlsx> [--dry-run]
-      (defaults to data/gastank_v2_<today>_amos_all_sites.xlsx)
+      (defaults to data/gastank_v3_<today>_amos_all_sites.xlsx)
 """
 import re
 import sys
@@ -119,5 +119,5 @@ if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     dry = "--dry-run" in sys.argv
     target = (Path(args[0]) if args
-              else DATA / f"gastank_v2_{date.today().isoformat()}_amos_all_sites.xlsx")
+              else DATA / f"gastank_v3_{date.today().isoformat()}_amos_all_sites.xlsx")
     raise SystemExit(trim(target, dry_run=dry))
