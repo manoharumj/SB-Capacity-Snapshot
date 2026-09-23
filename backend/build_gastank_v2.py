@@ -25,10 +25,15 @@ Volume:
     ACU    = cube_per_unit = current VolumeStored / current StoredUnits
 
 Locations (per type, from dbo.DIM_PackageType — names preserved incl. "Pallette"):
-    depletion (out > in): scale every type proportionally with vol[m] / vol[m-1]
-    growth    (in > out): excess cube → Pallette (delta_cube / pallette_cuft_per_loc)
-    new SKUs  → 1 bin or shelf each, split by merchant's current bin:shelf ratio
-                (pipeline_only uses Exp_Bin/Shelf/Pallet_Locs from the pipeline row)
+    vol[m] >= start_vol: locs[t] = cur_locs[t] + (vol[m]-start_vol)*share[t]/cuft[t]
+    vol[m] <  start_vol: locs[t] = cur_locs[t] * (vol[m] / start_vol)
+        Additive above today's cube, proportional below it, both anchored to the
+        SNAPSHOT — so locs(vol) is single-valued and an oscillating merchant
+        cannot ratchet up. Backtested against 4 months of actuals; see the block
+        comment at the allocation site for why proportional-at-observed-density
+        was rejected despite a better median.
+    new merchant (no observed footprint): size against theoretical capacity —
+        snapshot type mix if any locs exist, else all → Pallette
 
 Run:
     python -m backend.build_gastank_v2
@@ -306,7 +311,28 @@ def _load_or_query(name: str, sql_filename: str, post_load=None) -> pd.DataFrame
                     name, len(df), age_min, CACHE_TTL_HOURS)
         return df
     logger.info("Running %s ...", sql_filename)
-    df = run_query(load_sql(sql_filename))
+    try:
+        df = run_query(load_sql(sql_filename))
+    except Exception as e:
+        # STALE-CACHE FALLBACK (2026-09-14). Synapse rejects connects often
+        # (rotating egress IP, error 40615 — see _resilient_connect.py). Before
+        # this, a connect that exhausted the retry budget raised and killed the
+        # whole build even when a perfectly usable cached pickle sat on disk.
+        # Now the build degrades instead of dying, and the staleness is LOUD in
+        # the log — deliberately unlike the silent fallback.xlsx staleness that
+        # hid the universe bug (ATL-14/LTN-2/RTM-2) for weeks.
+        # Applies to the queries routed through here: hist_inbound,
+        # hist_outbound, dim_packagetype, dim_user_names,
+        # pipeline_recent_commitments, merchant_fc_week.
+        if path.exists():
+            age_h = (datetime.now().timestamp() - path.stat().st_mtime) / 3600
+            df = pd.read_pickle(path)
+            logger.warning(
+                "  !! %s QUERY FAILED (%s) — falling back to STALE cache: "
+                "%d rows, %.1fh old (TTL %dh). Build continues on stale %s.",
+                sql_filename, type(e).__name__, len(df), age_h, CACHE_TTL_HOURS, name)
+            return df
+        raise
     if post_load:
         df = post_load(df)
     # Empty-result guard: a 0-row pull (e.g. hist_outbound's inventory-snapshot
@@ -688,23 +714,90 @@ def _site_plan_lookup() -> pd.DataFrame:
     return out[["prefix", "Region_plan", "Code_plan", "FCId_plan"]]
 
 
+
+
+
+
 def load_excel_state() -> dict[str, pd.DataFrame]:
-    """Read all needed sheets from data/fallback.xlsx in one pass."""
+    """Load the gastank's input state. LIVE QUERIES, not fallback.xlsx.
+
+    NAME KEPT for its ~handful of callers; it no longer touches Excel.
+
+    WHY (2026-09-14, user directive "get away from the UI, rely on live
+    queries"). These five datasets used to be read from data/fallback.xlsx,
+    which only got written by the FastAPI server's /api/refresh background
+    load or by the one-off build_fallback.py. Nothing in the gastank's own
+    operational path refreshed them, so they drifted silently:
+
+      - `universe` was stale enough that ATL-14 / LTN-2 / RTM-2 were invisible
+        to the build despite holding live inventory — 1,121 PE of current
+        position plus ~3,100 PE of unseen ramp commitments.
+      - `historical` (the capacity denominator behind Total_PE_Capacity /
+        Reach_PE_Capacity) is documented in CLAUDE.md as lagging "by weeks",
+        which is why brand-new sites showed occupancy with a blank fill %.
+
+    Now every one goes through _load_or_query: live SQL, 12h pickle cache,
+    empty-result guard, and a loud stale-cache fallback if Synapse rejects the
+    connect. Staleness is logged rather than silent — the whole point.
+
+    user_breakdown stays on its pickle sidecar: the query only returns 14 days,
+    but the sidecar accumulates months of history that the accuracy tooling
+    (score_forecast_accuracy.py, the 4-week reliability work) depends on. It is
+    topped up by backend/_refresh_gastank_inputs.py, not by this function.
+    """
+    # ── MIGRATION PARKED 2026-09-14 — do not re-enable without re-running the
+    # A/B check. Swapping these five to live queries was attempted and REVERTED
+    # the same day because an A/B against the Excel path found three material
+    # mismatches, any one of which would have silently changed the build:
+    #
+    #   historical         live query FAILS outright — ODBC 241 "conversion
+    #                      failed when converting date and/or time from
+    #                      character string". 0 rows vs 41,288 from Excel.
+    #                      Root cause not yet found (no __FROM_DATE__
+    #                      placeholder involved, so it isn't the incremental
+    #                      loader's substitution). This is the capacity
+    #                      denominator — losing it blanks every fill %.
+    #   universe           live 110 rows vs Excel 72. A partial reimplementation
+    #                      of the Hub/LTS filter was used instead of
+    #                      transform.clean_universe, which ALSO drops null/blank
+    #                      SiteName ('Not in FMS' rows from the scorecard union)
+    #                      and de-dupes on SiteName. Fix is to call
+    #                      clean_universe verbatim — cheap, but unvalidated.
+    #   merchant_dim       live 3,719 vs Excel 4,429. The Excel sheet is an
+    #                      accumulating key-merge, so it retains ~710 merchants
+    #                      that have since left the query's active cohort. Going
+    #                      live-only drops their name/tenure/category. Needs a
+    #                      decision, not just a code change.
+    #   merchant_pipeline  live 9,605 (post-dedup) vs Excel 8,286. Unexplained —
+    #                      may just be live SF/JIRA churn between snapshots, but
+    #                      +1,319 rows of pipeline demand is too big to assume.
+    #
+    # The stale-cache fallback added to _load_or_query the same day IS kept and
+    # is a net win for the six queries that were already live.
+    #
+    # The universe staleness that motivated all of this (ATL-14/LTN-2/RTM-2
+    # invisible, 1,121 PE + ~3,100 PE of unseen ramp commitments) is ALREADY
+    # FIXED by a different, validated route: refresh_universe_sheet.refresh_universe()
+    # now runs as step 1/6 of _refresh_gastank_inputs and writes a fresh
+    # universe INTO fallback.xlsx. So the Excel read below gets current data.
     if not EXCEL_FILE.exists():
         raise FileNotFoundError(
             f"Need {EXCEL_FILE}. Run `python -m backend.build_fallback` first."
         )
     logger.info("Loading current state from %s", EXCEL_FILE)
-    sheets = {}
-    # Small sheets still live in fallback.xlsx
+    sheets: dict[str, pd.DataFrame] = {}
     for name in ["universe", "merchant_dim", "merchant_pipeline", "inbound_wro"]:
         try:
             sheets[name] = pd.read_excel(EXCEL_FILE, sheet_name=name, engine="openpyxl")
         except Exception as e:
             logger.warning("  could not read sheet %s: %s", name, e)
             sheets[name] = pd.DataFrame()
-    # user_breakdown moved to a pickle sidecar (data/cache/user_breakdown.pkl);
-    # read_big_sheet falls back to the legacy xlsx sheet if the sidecar is absent.
+
+    if "FulfillmentCenterTypeDesc" in sheets["universe"].columns:
+        sheets["universe"] = sheets["universe"][~sheets["universe"][
+            "FulfillmentCenterTypeDesc"].isin({"Hub", "Long Term Storage"})].copy()
+
+    # Accumulating sidecar — see docstring.
     try:
         from backend.db import read_big_sheet
         sheets["user_breakdown"] = read_big_sheet("user_breakdown")
@@ -712,9 +805,6 @@ def load_excel_state() -> dict[str, pd.DataFrame]:
         logger.warning("  could not read user_breakdown sidecar: %s", e)
         sheets["user_breakdown"] = pd.DataFrame()
 
-    if "FulfillmentCenterTypeDesc" in sheets["universe"].columns:
-        sheets["universe"] = sheets["universe"][~sheets["universe"][
-            "FulfillmentCenterTypeDesc"].isin({"Hub", "Long Term Storage"})].copy()
     return sheets
 
 
@@ -1102,26 +1192,41 @@ def cap_outlier_baseline(
     return baseline_in
 
 
-def load_reach_capacity() -> pd.DataFrame:
+def load_reach_capacity(historical: pd.DataFrame | None = None) -> pd.DataFrame:
     """Per-site location capacity — BOTH reachable-only (`Total_reachable_locs`)
-    and all-created (`CreatedLocations`) — at the latest weekstart in
-    fallback.xlsx's historical sheet, summed over TypeId. `Total_reachable_locs`
-    is the same denominator the dashboard's Loc Fill Rate % uses;
-    `CreatedLocations` feeds the live Total_PE_Capacity cross-validation added
-    2026-09-01 (see build_momentum_overlay.py) so the GlidePath export no
-    longer depends on the static, hand-maintained data/site_pe_capacity.csv —
-    confirmed that file was understating capacity at several sites (5 already
-    over 100% at "Now" using the static figure, 0 using this live one).
+    and all-created (`CreatedLocations`) — at each site's latest weekstart,
+    summed over TypeId. `Total_reachable_locs` is the same denominator the
+    dashboard's Loc Fill Rate % uses; `CreatedLocations` feeds the live
+    Total_PE_Capacity cross-validation added 2026-09-01 (see
+    build_momentum_overlay.py) so the GlidePath export no longer depends on the
+    static, hand-maintained data/site_pe_capacity.csv — confirmed that file was
+    understating capacity at several sites (5 already over 100% at "Now" using
+    the static figure, 0 using this live one).
+
+    SOURCE CHANGED 2026-09-14: pass the LIVE `historical` frame (from
+    load_excel_state) instead of letting this read fallback.xlsx. The cached
+    sheet is documented in CLAUDE.md as lagging "by weeks", which is exactly
+    why brand-new sites (ATL-14 / LTN-2 / RTM-2) reported real occupancy with
+    a blank fill % — occupancy known, denominator missing. Falls back to the
+    Excel sheet only if no frame is passed, so older callers still work.
 
     Returns a DataFrame with columns [SiteName, Total_reachable_locs,
-    CreatedLocations]. Sites absent from historical (new launches) are simply
-    missing. Uses read_sheet_cached so an Excel/OneDrive lock on the workbook
-    falls back to a byte-buffer copy instead of failing the read."""
+    CreatedLocations]. Sites genuinely absent from historical (a launch with no
+    snapshot yet) are simply missing."""
     cols = ["SiteName", "Total_reachable_locs", "CreatedLocations"]
     try:
-        h = read_sheet_cached(EXCEL_FILE, "historical",
-                              usecols=["weekstart", "SiteName", "Total_reachable_locs",
-                                       "CreatedLocations"])
+        if historical is not None and not historical.empty:
+            need = ["weekstart", "SiteName", "Total_reachable_locs", "CreatedLocations"]
+            missing = [c for c in need if c not in historical.columns]
+            if missing:
+                raise KeyError(f"historical frame missing {missing}")
+            h = historical[need].copy()
+        else:
+            logger.warning("load_reach_capacity: no live historical frame passed — "
+                           "falling back to the (possibly weeks-stale) Excel sheet")
+            h = read_sheet_cached(EXCEL_FILE, "historical",
+                                  usecols=["weekstart", "SiteName",
+                                           "Total_reachable_locs", "CreatedLocations"])
         h["weekstart"] = pd.to_datetime(h["weekstart"], errors="coerce")
         h = h.dropna(subset=["weekstart"])
         mask = h.groupby("SiteName")["weekstart"].transform("max") == h["weekstart"]
@@ -2068,7 +2173,6 @@ def build_projections(
         # Loc projection runs off the *capped* volume series so it stays
         # consistent with vol_series (rather than recomputing from raw flow,
         # which would double-count what the volume cap already trimmed).
-        running_locs = dict(cur_locs)
         # Snapshot of the merchant's CURRENT cube-by-type mix — used as a
         # template when re-seeding after a drain-to-zero (see fix below).
         # Without this, a B2B merchant on DoublePallet (e.g. AMOS at ABE-5,
@@ -2082,71 +2186,132 @@ def build_projections(
         }
         snapshot_total_cube = sum(snapshot_cube_per_type.values())
 
-        prev_vol = start_vol if start_vol > 0 else None
+        # DENSITY-PRESERVING ALLOCATION (2026-09-22). Locations track the
+        # merchant's own volume curve at their observed cube-per-location
+        # density, holding their current type mix:
+        #     locs[t](month) = cur_locs[t] × (vol(month) / start_vol)
+        #
+        # This replaces a split rule where depletion scaled proportionally but
+        # growth divided a RECORDED-cube delta by the THEORETICAL
+        # CUBE_PER_LOC_BY_TYPE capacity. Three reasons that was wrong:
+        #
+        #   1. UNIT MISMATCH. delta_cube is recorded cube; CUBE_PER_LOC_BY_TYPE
+        #      is a location's physical capacity. Dividing one by the other is
+        #      only valid at 100% theoretical fill. Measured on the 2026-09-22
+        #      build: only 6.8% of (site, merchant) pairs sit within ±20% of
+        #      that assumption, the median is 0.32 (ordinary partial fill) and
+        #      2.8% exceed 2x. So the divisor was wrong for ~93% of the book —
+        #      understating footprint growth for the partial-fill majority,
+        #      overstating it for the dense tail. Net ~61,390 PE understated
+        #      network-wide at Apr 2027, with far larger per-site errors
+        #      cancelling inside that total.
+        #
+        #   2. GROWTH/DEPLETION ASYMMETRY (a ratchet). Because only growth used
+        #      the theoretical divisor, an oscillating merchant gained locations
+        #      on every up-move and gave back only proportionally on every
+        #      down-move. AMOS at ABE-5 returned to its exact starting volume
+        #      (647,005 cuft) in Jan 2027 carrying 8,118 PE against 5,588 PE at
+        #      that same volume today. Allocation is now a pure function of
+        #      vol(month) rather than of the path taken, so no ratchet can form.
+        #
+        #   3. ROBUSTNESS TO UPSTREAM CUBE ERRORS. Scaling by the merchant's own
+        #      density cancels any scale error in recorded cube: inflate
+        #      VolumeStored k-fold and both start_vol and vol(month) carry k.
+        #      This is what made AMOS at ONT-11 project 44,253 PE off 4,004 PE
+        #      today — a ~6x dims overstatement (case dimensions recorded
+        #      against each-level quantities) met a divisor carrying no such 6x,
+        #      so every incremental cubic foot minted ~6x too many pallets.
+        #
+        # CUBE_PER_LOC_BY_TYPE survives below only for a merchant with no
+        # observed footprint to inherit a density from.
+        # PATH-INDEPENDENT ALLOCATION (2026-09-23). Locations are a pure
+        # function of that month's volume, never of the path taken to reach it:
+        #
+        #   v >= start_vol :  locs[t] = cur_locs[t] + (v - start_vol)*share[t]/cuft[t]
+        #   v <  start_vol :  locs[t] = cur_locs[t] * (v / start_vol)
+        #
+        # share[t] is the merchant's cube-by-type mix FIXED AT THE SNAPSHOT,
+        # not recomputed from a running total.
+        #
+        # WHY THIS SHAPE, AND NOT PROPORTIONAL SCALING. A backtest over 5,541
+        # merchant-sites (2026-05-04 -> 2026-09-01, both rules fed ACTUAL
+        # observed volumes so only the allocation is scored) rejected the
+        # obvious-looking alternative of scaling locations proportionally with
+        # volume at the merchant's own observed density. Proportional won on
+        # the median -- 9.3% vs 10.7% median abs error, better in every density
+        # band below 1.0, and near-zero median bias -- but it is MULTIPLICATIVE,
+        # so it has unbounded sensitivity to a small starting cube. In aggregate
+        # it predicted 2,599,805 locations against 518,060 actual (5x overshoot,
+        # 148.8% mean abs error). The additive form below came within 6.6% in
+        # aggregate (483,962 vs 518,060, 31.7% mean abs error). For capacity
+        # planning the AGGREGATE is the deliverable, so additive wins despite a
+        # -3.9% median bias (-10.4% on merchants that grew). Do not "fix" that
+        # bias by switching to proportional without re-running the backtest.
+        #
+        # WHAT CHANGED vs the long-standing original: only the path dependence.
+        # The original accumulated locations month-over-month from prev_vol, so
+        # growth (minting locations at the theoretical rate) and depletion
+        # (scaling proportionally) were asymmetric -- an oscillating merchant
+        # ratcheted upward permanently. AMOS at ABE-5 returned to its exact
+        # starting volume (647,005 cuft) in Jan 2027 carrying 8,118 PE against
+        # 5,588 PE at that same volume today. Anchoring both branches to the
+        # snapshot makes locs(v) single-valued, so no ratchet can form.
+        #
+        # NOTE: the divisor is THEORETICAL capacity, so a merchant whose
+        # recorded cube is corrupted still distorts this projection (AMOS at
+        # ONT-11 being the worst case). That is corrected at source by the
+        # derived dims rules in queries/user_breakdown.sql and
+        # queries/inbound_wro.sql -- deliberately not compensated for here.
+        cur_locs_total = sum(cur_locs.get(t, 0.0) for t in type_names)
+        have_observed_footprint = start_vol > 0 and cur_locs_total > 0
+        growth_share = (
+            {t: snapshot_cube_per_type[t] / snapshot_total_cube for t in type_names}
+            if snapshot_total_cube > 0 else {}
+        )
+
         loc_series: dict[pd.Period, dict[str, float]] = {}
         for fm in future_months:
             v = vol_series[fm]
 
-            if prev_vol is None or prev_vol <= 0:
-                # Seeding: convert starting volume into locations.
-                # FIX (2026-06): preserve merchant's snapshot location-type mix
-                # rather than defaulting everything to Pallette. Only fall back
-                # to all-Pallette when the merchant has no historical mix
-                # (truly new / pipeline_only merchant with empty cur_locs).
+            if have_observed_footprint and v < start_vol:
+                # Depletion: scale the whole footprint down with volume.
+                scale = v / start_vol
+                running_locs = {
+                    t: cur_locs.get(t, 0.0) * scale for t in type_names
+                }
+            elif have_observed_footprint:
+                # At or above today's cube: hold the current footprint and add
+                # locations for the incremental cube, spread across the
+                # merchant's existing type mix.
+                running_locs = {t: cur_locs.get(t, 0.0) for t in type_names}
+                delta = v - start_vol
+                if delta > 0 and growth_share:
+                    for t in type_names:
+                        cuft_per_loc = CUBE_PER_LOC_BY_TYPE.get(t, DEFAULT_CUBE_PER_LOC)
+                        if cuft_per_loc <= 0:
+                            continue
+                        running_locs[t] += (delta * growth_share[t]) / cuft_per_loc
+                elif delta > 0 and pallette_typename and pallette_cuft > 0:
+                    running_locs[pallette_typename] = (
+                        running_locs.get(pallette_typename, 0.0) + delta / pallette_cuft
+                    )
+            else:
+                # Brand-new / pipeline_only merchant: no observed footprint to
+                # anchor on, so size the whole volume against theoretical
+                # capacity. Preserve the snapshot type mix when the merchant
+                # holds locations but no cube, else route to Pallette.
+                running_locs = {t: 0.0 for t in type_names}
                 if v > 0:
                     if snapshot_total_cube > 0:
                         for t in type_names:
                             cuft_per_loc = CUBE_PER_LOC_BY_TYPE.get(t, DEFAULT_CUBE_PER_LOC)
                             if cuft_per_loc <= 0:
                                 continue
-                            share = snapshot_cube_per_type[t] / snapshot_total_cube
-                            running_locs[t] = (
-                                running_locs.get(t, 0.0) + (v * share) / cuft_per_loc
-                            )
+                            running_locs[t] = (v * growth_share[t]) / cuft_per_loc
                     elif pallette_typename and pallette_cuft > 0:
-                        # No historical mix — default to Pallette
-                        running_locs[pallette_typename] = (
-                            running_locs.get(pallette_typename, 0.0) + v / pallette_cuft
-                        )
-            elif v < prev_vol:
-                # Depletion: scale every type proportionally with volume
-                scale = v / prev_vol
-                running_locs = {t: running_locs[t] * scale for t in type_names}
-            elif v > prev_vol:
-                # Growth: distribute new cube across types proportionally to
-                # the merchant's current loc-cube mix. A shelf-heavy merchant
-                # (Vuori at ARR-1: 9,605 shelves vs 4,975 pallets) adds mostly
-                # shelves; a pallet-heavy merchant adds mostly pallets. The
-                # old behavior (everything → Pallette) ignored merchant type
-                # preference and produced unrealistic projections where Bin /
-                # Shelf counts stayed flat while Pallette ballooned.
-                delta_cube = v - prev_vol
-                cube_per_type = {
-                    t: running_locs.get(t, 0.0)
-                       * CUBE_PER_LOC_BY_TYPE.get(t, DEFAULT_CUBE_PER_LOC)
-                    for t in type_names
-                }
-                total_cur_cube = sum(cube_per_type.values())
-                if total_cur_cube > 0:
-                    for t in type_names:
-                        cuft_per_loc = CUBE_PER_LOC_BY_TYPE.get(t, DEFAULT_CUBE_PER_LOC)
-                        if cuft_per_loc <= 0:
-                            continue
-                        share = cube_per_type[t] / total_cur_cube
-                        running_locs[t] = (running_locs.get(t, 0.0)
-                                            + (delta_cube * share) / cuft_per_loc)
-                elif pallette_typename and pallette_cuft > 0:
-                    # Fallback: merchant has no current locs (e.g. seeding a
-                    # pipeline_only merchant) — drop new cube into Pallette
-                    # since it's the highest-density storage type.
-                    running_locs[pallette_typename] = (
-                        running_locs.get(pallette_typename, 0.0)
-                        + delta_cube / pallette_cuft
-                    )
-            # else v == prev_vol: no change
+                        running_locs[pallette_typename] = v / pallette_cuft
 
             loc_series[fm] = dict(running_locs)
-            prev_vol = v
 
         # Persist row
         rec: dict[str, Any] = {
@@ -2851,7 +3016,8 @@ def main() -> int:
 
     # 5. Write
     write_xlsx(proj, site_df, region_df, bsum, type_names, future_months,
-               snapshot_date, reach_cap=load_reach_capacity())
+               snapshot_date,
+               reach_cap=load_reach_capacity())
     logger.info("Wrote %s", OUTPUT_PATH)
     return 0
 

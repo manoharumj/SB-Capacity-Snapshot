@@ -23,6 +23,65 @@
 
 SET NOCOUNT ON;
 
+-- DIMENSION-GRAIN CORRECTION (case dims recorded against each-level quantity).
+-- DERIVED, NOT HARDCODED (rewritten 2026-09-22): the divisor comes from each
+-- SKU's own pack configuration in Hist_InventoryManagement.dbo_PackDescription,
+-- gated on a physical-plausibility precondition. No merchant or InventoryId is
+-- named anywhere, so the rule picks up new offenders automatically and drops
+-- ones whose source dims get corrected. It replaces a 90-InventoryId AMOS list
+-- that covered only ~3,034 PE of a validated ~26,436 PE and, in particular,
+-- missed that merchant's own largest SKUs (21603586, 21603584).
+--
+-- THE BUG: FACT_Item.LengthDec/WidthDec/HeightDec sometimes holds the MASTER
+-- CASE dimensions while Fact_InventoryDailySnapshot.Quantity counts individual
+-- eaches, so Quantity x L*W*H overstates cube by ~the case-pack multiplier.
+-- Corroborating tell: affected SKUs are often typed "TallPallet" in FACT_Item
+-- despite being small retail units (a 3oz candy bag, etc).
+--
+-- THE PRECONDITION IS THE VALIDATION, not a statistical guard. A row is only
+-- corrected when the UNDIVIDED cube is too large to be a single retail unit
+-- (> 0.05 cuft) AND dividing by that SKU's own case quantity lands in a
+-- physically sane per-unit range (0.001-0.05 cuft). That two-sided test is what
+-- rejects bad pack-qty data rather than propagating it -- e.g. InventoryId
+-- 20315739 (stored qty 4800) and 19237479 (qty 120) both imply near-zero
+-- per-unit volumes and are correctly skipped. Checked against a hand-validated
+-- AMOS sample: divisors reconciled 23/23.
+--
+-- SELF-HEALING: keyed on live PackDescription + live dims, so once Item
+-- Management corrects a SKU's L/W/H at source, its undivided cube drops below
+-- the 0.05 threshold and the row stops being corrected on its own. There is no
+-- list to maintain and nothing to remove by hand.
+--
+-- NOT COVERED -- different root causes, do not force them through this rule:
+-- packaging material where the dims describe the assembled box but the stock is
+-- nesting blanks (poly mailers, sleeves, decals), and outright garbage records
+-- such as Dadman LLC InventoryId 23250241 "Donation placeholder" recorded at
+-- 576 x 480 x 480 in. Those need source correction, not a divisor.
+--
+-- NOTE: Synapse dedicated SQL pool does not support a multi-row VALUES table
+-- constructor, which is why this is a CTAS rather than an INSERT ... VALUES.
+IF OBJECT_ID('tempdb..#dims_case_fix') IS NOT NULL DROP TABLE #dims_case_fix;
+CREATE TABLE #dims_case_fix
+WITH (DISTRIBUTION = HASH(InventoryId), HEAP)
+AS
+SELECT  fi.InventoryId,
+        CAST(COALESCE(p.mc_qty, p.case_qty) AS DECIMAL(18,4)) AS CaseDivisor
+FROM dbo.fact_item fi
+JOIN (
+        SELECT InventoryId,
+               MAX(CASE WHEN PackName = 'Master Case' THEN PackTotalQuantity END) AS mc_qty,
+               MAX(CASE WHEN PackName = 'Case'        THEN PackTotalQuantity END) AS case_qty
+        FROM [Hist_InventoryManagement].[dbo_PackDescription]
+        WHERE DWIsCurrent = 1
+          AND IsHidden    = 0
+          AND PackName   IN ('Master Case', 'Case')
+        GROUP BY InventoryId
+     ) p ON p.InventoryId = fi.InventoryId
+WHERE COALESCE(p.mc_qty, p.case_qty) > 1
+  AND (fi.LengthDec * fi.WidthDec * fi.HeightDec) / 1728.0 > 0.05
+  AND ((fi.LengthDec * fi.WidthDec * fi.HeightDec) / 1728.0)
+        / COALESCE(p.mc_qty, p.case_qty) BETWEEN 0.001 AND 0.05;
+
 -- ── 1) Single materialized base row set (one scan of the facts) ─────────────
 IF OBJECT_ID('tempdb..#base') IS NOT NULL DROP TABLE #base;
 
@@ -41,17 +100,47 @@ SELECT
     fis.Quantity,
     fi.LengthDec,
     fi.WidthDec,
-    fi.HeightDec
+    fi.HeightDec,
+    ISNULL(df.CaseDivisor, 1.0) AS DimsFixDivisor
 FROM dbo.Fact_InventoryDailySnapshot fis
 JOIN dbo.DIM_Shelf             a  ON a.ShelfId             = fis.ShelfId
 JOIN dbo.DIM_FulfillmentCenter fc ON fc.FulfillmentCenterId = a.FulfillmentCenterId
 JOIN dbo.fact_item             fi ON fi.InventoryId         = fis.InventoryId
+LEFT JOIN #dims_case_fix       df ON df.InventoryId         = fi.InventoryId
 WHERE fis.SnapshotDate >= CAST(GETDATE() - 14 AS DATE)
   AND fis.SnapshotDate <  CAST(GETDATE()      AS DATE)
   AND fc.FulfillmentCenterTypeId IN (1, 2)
   AND fc.IsTestFulfillmentCenter  = 0
   AND a.BinTypeId                IN (1, 2)
   AND a.Deleted                   = 0;
+
+-- ── 1b) Physical-impossibility gate for the dims correction ────────────────
+-- The pack-config divisor alone is NOT sufficient evidence that a SKU's dims
+-- are case-level: plenty of legitimate each-level items are larger than a few
+-- hundred cubic inches and happen to divide into a plausible-looking number.
+-- Applying it on pack data alone swept in 2,684 SKUs across 117 merchants,
+-- an order of magnitude beyond the hand-validated population.
+--
+-- So require independent PHYSICAL evidence that the recorded cube cannot be
+-- real: the merchant-site is storing more cube per occupied location than the
+-- largest location type can physically hold. DoublePallet is the biggest at
+-- 120 cu ft (see the location-type table in CLAUDE.md), so anything above that
+-- is impossible regardless of the merchant's type mix — you cannot fit 357
+-- cu ft (AMOS at ONT-11) into a pallet position. Ordinary partial-fill
+-- merchants sit far below it (network median is ~19 cu ft per occupied loc).
+--
+-- Deliberately a PHYSICAL bound, not a statistical percentile: it asks "is
+-- this possible?", not "is this unusual?".
+IF OBJECT_ID('tempdb..#impossible_density') IS NOT NULL DROP TABLE #impossible_density;
+
+CREATE TABLE #impossible_density
+WITH (DISTRIBUTION = HASH(UserId), HEAP)
+AS
+SELECT SnapshotDate, SiteName, UserId
+FROM #base
+GROUP BY SnapshotDate, SiteName, UserId
+HAVING SUM((Quantity * (LengthDec * WidthDec * HeightDec)) / 1728)
+       / NULLIF(COUNT(DISTINCT BinNumber), 0) > 120.0;
 
 -- ── 2) True per-(date,site,user) distinct SKU count (cross-TypeId correct) ──
 IF OBJECT_ID('tempdb..#sku_totals') IS NOT NULL DROP TABLE #sku_totals;
@@ -74,7 +163,12 @@ SELECT
     b.RegionName                                                                    AS regionname,
     b.TypeId,
     b.UserId,
-    SUM((b.Quantity * (b.LengthDec * b.WidthDec * b.HeightDec)) / 1728)             AS Product_cube_stored,
+    -- Divisor applies only where BOTH hold: the SKU has a plausible case-pack
+    -- divisor (#dims_case_fix) AND its merchant-site stores physically
+    -- impossible cube per location (#impossible_density). Either alone is
+    -- circumstantial; together they are conclusive.
+    SUM((b.Quantity * (b.LengthDec * b.WidthDec * b.HeightDec)) / 1728
+        / CASE WHEN imp.UserId IS NOT NULL THEN b.DimsFixDivisor ELSE 1.0 END) AS Product_cube_stored,
     SUM(b.Quantity)                                                                  AS units_stored,
     COUNT(DISTINCT b.InventoryId)                                                    AS dist_SKUs,
     MAX(st.true_dist_SKUs)                                                           AS true_dist_SKUs,
@@ -85,6 +179,10 @@ LEFT JOIN #sku_totals st
        ON st.SnapshotDate = b.SnapshotDate
       AND st.SiteName     = b.SiteName
       AND st.UserId       = b.UserId
+LEFT JOIN #impossible_density imp
+       ON imp.SnapshotDate = b.SnapshotDate
+      AND imp.SiteName     = b.SiteName
+      AND imp.UserId       = b.UserId
 GROUP BY
     b.SnapshotDate,
     b.SiteName,
@@ -94,3 +192,5 @@ GROUP BY
 
 DROP TABLE #base;
 DROP TABLE #sku_totals;
+DROP TABLE #dims_case_fix;
+DROP TABLE #impossible_density;

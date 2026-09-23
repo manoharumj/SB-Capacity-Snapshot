@@ -4,6 +4,88 @@
 --   2. SiteName resolved via DIM_FulfillmentCenter for frontend matching
 --   3. Overdue WROs (past ExpectedDateOfArrival) snapped to current week start
 
+-- DIMS CORRECTION LOOKUP (derived, no hardcoded InventoryIds — 2026-09-22).
+-- Two independent recording faults inflate FACT_Item-derived cube. Both are
+-- corrected by a divisor, and in both cases THE PRECONDITION IS THE VALIDATION:
+-- a row is only corrected when the raw value is impossible for a single unit
+-- AND the corrected value lands in a physically sane range. A fault that fails
+-- either side is left alone rather than force-fitted.
+--
+--   1. CASE-vs-EACH. L/W/H holds the MASTER CASE dimensions while quantity
+--      counts eaches. Divisor = that SKU's own Master Case / Case pack qty
+--      from Hist_InventoryManagement.dbo_PackDescription. Mirrors the rule in
+--      user_breakdown.sql — see that file's header for the full proof.
+--   2. MILLIMETRES-AS-INCHES. L/W/H captured in mm but this formula
+--      (x0.00058 = 1/1728) assumes inches, so cube is 25.4^3 = 16387.064x too
+--      large. Found at Paperlike GmbH (UK): raw dims like 330 x 240 x 4 imply
+--      183-350 cuft for a screen protector; /16387.064 gives 0.011-0.021
+--      cuft/unit, landing among that product line's correctly-entered siblings.
+--      Gate is deliberately far above any real single sellable unit (the
+--      largest legitimate item seen is a 22.3 cuft Walmart display stand).
+--
+-- Both are SELF-HEALING: keyed on live dims, so a source correction by Item
+-- Management drops the row out of the lookup automatically.
+IF OBJECT_ID('tempdb..#wro_dims_fix') IS NOT NULL DROP TABLE #wro_dims_fix;
+CREATE TABLE #wro_dims_fix
+WITH (DISTRIBUTION = HASH(InventoryId), HEAP)
+AS
+SELECT InventoryId, CAST(Divisor AS DECIMAL(18,4)) AS Divisor
+FROM (
+    -- 1. case-vs-each. Gated on PHYSICAL IMPOSSIBILITY, not pack data alone:
+    --    the merchant must be storing more cube per occupied location than the
+    --    largest location type can hold (DoublePallet, 120 cu ft), which cannot
+    --    be true of correctly recorded dims. Pack config alone matched 2,684
+    --    SKUs / 117 merchants — an order of magnitude past the validated set —
+    --    because plenty of legitimate each-level items are big enough to divide
+    --    into a plausible-looking number.
+    SELECT  fi.InventoryId,
+            COALESCE(p.mc_qty, p.case_qty) AS Divisor
+    FROM dbo.FACT_Item fi
+    JOIN (
+            SELECT InventoryId,
+                   MAX(CASE WHEN PackName = 'Master Case' THEN PackTotalQuantity END) AS mc_qty,
+                   MAX(CASE WHEN PackName = 'Case'        THEN PackTotalQuantity END) AS case_qty
+            FROM [Hist_InventoryManagement].[dbo_PackDescription]
+            WHERE DWIsCurrent = 1 AND IsHidden = 0
+              AND PackName IN ('Master Case', 'Case')
+            GROUP BY InventoryId
+         ) p ON p.InventoryId = fi.InventoryId
+    JOIN (
+            SELECT fi2.UserId
+            FROM dbo.Fact_InventoryDailySnapshot fis2
+            JOIN dbo.DIM_Shelf  a2  ON a2.ShelfId     = fis2.ShelfId
+            JOIN dbo.fact_item  fi2 ON fi2.InventoryId = fis2.InventoryId
+            WHERE fis2.SnapshotDate >= CAST(GETDATE() - 3 AS DATE)
+              AND a2.BinTypeId IN (1, 2)
+              AND a2.Deleted    = 0
+            GROUP BY fi2.UserId
+            HAVING SUM((fis2.Quantity
+                        * (fi2.LengthDec * fi2.WidthDec * fi2.HeightDec)) / 1728)
+                   / NULLIF(COUNT(DISTINCT a2.BinNumber), 0) > 120.0
+         ) imp ON imp.UserId = fi.UserId
+    WHERE COALESCE(p.mc_qty, p.case_qty) > 1
+      AND ((fi.LengthDec * fi.WidthDec * fi.HeightDec) * 0.00058) > 0.05
+      AND (((fi.LengthDec * fi.WidthDec * fi.HeightDec) * 0.00058)
+            / COALESCE(p.mc_qty, p.case_qty)) BETWEEN 0.001 AND 0.05
+
+    UNION ALL
+
+    -- 2. millimetres recorded into an inches formula. The decisive test is a
+    --    LINEAR dimension over 100 inches (8+ feet) — impossible for a storable
+    --    unit, and the actual signature of a mm value sitting in an inches
+    --    field (Paperlike: 330 x 240 x 4). A raw-cuft threshold alone is NOT
+    --    safe here: a real pallet is ~60 cu ft, so a >50 cu ft gate wrongly
+    --    caught legitimate pallet-sized SKUs ("Mental Boost - PALLET" at 65.7
+    --    cu ft) and would have crushed them by 16,387x.
+    SELECT  fi.InventoryId,
+            16387.064 AS Divisor
+    FROM dbo.FACT_Item fi
+    WHERE (fi.LengthDec > 100 OR fi.WidthDec > 100 OR fi.HeightDec > 100)
+      AND ((fi.LengthDec * fi.WidthDec * fi.HeightDec) * 0.00058) > 50.0
+      AND (((fi.LengthDec * fi.WidthDec * fi.HeightDec) * 0.00058)
+            / 16387.064) BETWEEN 0.0005 AND 0.5
+) u;
+
 IF OBJECT_ID('tempdb.dbo.#awaiting_arrival_WROs') IS NOT NULL DROP TABLE #awaiting_arrival_WROs;
 CREATE TABLE #awaiting_arrival_WROs WITH (HEAP, DISTRIBUTION=ROUND_ROBIN) AS
 
@@ -123,9 +205,12 @@ final AS (
         a.InventoryId,
         COALESCE(t.[Transfer Units], a.Qty)              [Units],
         COALESCE(t.DestinationFulfillmentCenterId, a.HubFC) [FC],
+        -- Dims corrections applied via #wro_dims_fix (derived, no hardcoded
+        -- InventoryIds) — see the lookup definition at the top of this file.
         CASE
             WHEN ((i.LengthDec * i.WidthDec * i.HeightDec) * 0.00058) = 0 THEN d.Vol
             ELSE ((i.LengthDec * i.WidthDec * i.HeightDec) * 0.00058)
+                 / ISNULL(wdf.Divisor, 1.0)
         END [Cuft],
         -- Overdue WROs snapped to current week start (Sunday) instead of being dropped
         CASE
@@ -146,6 +231,7 @@ final AS (
                   AND wro.UserId <> 323936
         ) b ON a.UserId = b.UserId AND a.HubFC = b.FirstFCID
         LEFT JOIN FACT_Item i ON i.InventoryId = a.InventoryId
+        LEFT JOIN #wro_dims_fix wdf ON wdf.InventoryId = a.InventoryId
         LEFT JOIN merch_dims d ON d.UserId = a.UserId
         LEFT JOIN new_skus n ON n.InventoryId = a.InventoryId
         LEFT JOIN pallets p ON p.InventoryId = a.InventoryId
