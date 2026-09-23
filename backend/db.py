@@ -10,6 +10,11 @@ logger = logging.getLogger(__name__)
 QUERIES_DIR = Path(__file__).resolve().parent / "queries"
 EXCEL_FILE  = Path(__file__).resolve().parent.parent / "data" / "fallback.xlsx"
 
+# Full-reload floor for historical.sql's '{start_date}' placeholder. Kept in
+# step with main.py's _get_incremental_start_date(), which falls back to the
+# same date on a cold start.
+HISTORY_START_DATE = "2023-01-01"
+
 # Global lock for ALL Excel write operations — prevents concurrent upserts
 # from different background threads from corrupting fallback.xlsx.
 # Every upsert function (historical, user_breakdown, unit_forecast,
@@ -769,7 +774,23 @@ def load_data() -> tuple[pd.DataFrame, pd.DataFrame, str]:
     try:
         logger.info("Attempting live DB connection...")
         df_universe   = run_query(load_sql("universe.sql"))
-        df_historical = run_query(load_sql("historical.sql"))
+        # historical.sql is a FORMAT TEMPLATE — it carries a '{start_date}'
+        # placeholder. Leaving it unsubstituted ships the literal string
+        # '{start_date}' to Synapse, which fails with ODBC 241 ("conversion
+        # failed when converting date and/or time from character string") and
+        # returns 0 rows. That error was previously attributed to the SQL
+        # itself and used to justify parking the live-historical migration in
+        # build_gastank_v2.load_excel_state() — the diagnosis searched for a
+        # '__FROM_DATE__' placeholder, didn't find one, and concluded
+        # substitution wasn't involved. It was: the placeholder is named
+        # '{start_date}'. main.py and refresh_historical_direct.py always
+        # substituted it, which is why only this path and dump_historical.py
+        # ever hit the 241.
+        # This is the full-reload entry point, so it uses the same
+        # 2023-01-01 floor as main.py's _get_incremental_start_date().
+        df_historical = run_query(
+            load_sql("historical.sql").replace("{start_date}", HISTORY_START_DATE)
+        )
         logger.info("Live DB load successful.")
         df_universe, df_historical = normalise_columns(df_universe, df_historical)
         return df_universe, df_historical, "live"

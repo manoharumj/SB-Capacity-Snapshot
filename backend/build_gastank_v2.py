@@ -750,13 +750,33 @@ def load_excel_state() -> dict[str, pd.DataFrame]:
     # the same day because an A/B against the Excel path found three material
     # mismatches, any one of which would have silently changed the build:
     #
-    #   historical         live query FAILS outright — ODBC 241 "conversion
-    #                      failed when converting date and/or time from
-    #                      character string". 0 rows vs 41,288 from Excel.
-    #                      Root cause not yet found (no __FROM_DATE__
-    #                      placeholder involved, so it isn't the incremental
-    #                      loader's substitution). This is the capacity
-    #                      denominator — losing it blanks every fill %.
+    #   historical         ROOT CAUSE FOUND 2026-09-23 — it was NOT a SQL
+    #                      problem. historical.sql is a format template with a
+    #                      '{start_date}' placeholder; the failing caller
+    #                      (db.load_data) passed it unsubstituted, so Synapse
+    #                      received the literal string '{start_date}' and threw
+    #                      ODBC 241 ("conversion failed when converting date
+    #                      and/or time from character string"), returning 0
+    #                      rows vs 41,288 from Excel. The original triage
+    #                      searched for a '__FROM_DATE__' placeholder, didn't
+    #                      find one, and wrongly concluded substitution wasn't
+    #                      involved — the placeholder is just named differently.
+    #                      main.py and refresh_historical_direct.py always
+    #                      substituted it and always worked. Both broken callers
+    #                      (db.load_data, dump_historical) now substitute
+    #                      db.HISTORY_START_DATE. With that fixed the live query
+    #                      returns fine (5,258 rows for a 10-week incremental,
+    #                      ~59 min — it is SLOW, which is the real reason not to
+    #                      put it in the hot path).
+    #                      Consequence of the stale sheet, for scale: capacity
+    #                      had drifted 57 days (max weekstart 2026-07-28) and
+    #                      was understating network capacity by ~62,000 PE —
+    #                      ONT-16 read 424% of reach capacity (real: 35.7%) and
+    #                      ARR-1 133.7% (real: 56.6%). Refresh the sheet with
+    #                      `python -m backend.refresh_historical_direct`; this
+    #                      is the capacity denominator and it only feeds
+    #                      Reach Fill % + the reach_capacity sheet, so a refresh
+    #                      moves no PE projection.
     #   universe           live 110 rows vs Excel 72. A partial reimplementation
     #                      of the Hub/LTS filter was used instead of
     #                      transform.clean_universe, which ALSO drops null/blank

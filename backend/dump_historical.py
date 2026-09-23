@@ -5,10 +5,12 @@ Run from project root:
 """
 import pandas as pd
 from backend.config import settings
-from backend.db import run_query, load_sql
+from backend.db import run_query, load_sql, HISTORY_START_DATE
 
 print("Running historical query (MFA prompt may appear)...")
-df = run_query(load_sql("historical.sql"))
+# '{start_date}' MUST be substituted — an unsubstituted template fails with
+# ODBC 241 and returns 0 rows. See the note in db.load_data().
+df = run_query(load_sql("historical.sql").replace("{start_date}", HISTORY_START_DATE))
 
 print(f"Rows: {len(df):,}  |  Columns: {list(df.columns)}")
 print(f"Weekstart range: {df['weekstart'].min()} → {df['weekstart'].max()}")
