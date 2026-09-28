@@ -1,10 +1,19 @@
 """Standalone refresh of the gastank's backend inputs (no OOM-prone server).
-Order: user_breakdown (current state — the key one) → merchant_dim → inbound_wro
-→ merchant_pipeline → unit_forecast_merchant. Reuses backend.main/backend.db
-query+coerce+upsert logic so behaviour matches the endpoints. Connect-resilient
-(imports _resilient_connect) to survive the rotating-egress firewall.
+Order: universe → user_breakdown (current state — the key one) → merchant_dim
+→ inbound_wro → merchant_pipeline → unit_forecast_merchant. Reuses
+backend.main/backend.db query+coerce+upsert logic so behaviour matches the
+endpoints. Connect-resilient (imports _resilient_connect) to survive the
+rotating-egress firewall.
+
+universe goes FIRST and was added 2026-09-14: it's the site dimension every
+other sheet joins against, and nothing in the operational path used to refresh
+it (/api/refresh pulls it live but never persists it; this script didn't touch
+it at all). A stale universe sheet makes new sites invisible to the gastank
+even when they have live inventory — ATL-14/LTN-2/RTM-2 were silently dropping
+1,121 PE. See backend/refresh_universe_sheet.py for the full history.
 """
-import sys, gc
+import sys, gc, time
+from concurrent.futures import ThreadPoolExecutor
 import backend._resilient_connect  # patches pyodbc.connect FIRST
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 import pandas as pd
@@ -24,8 +33,17 @@ PIPE_NUM = ["SKUs", "SPM", "PEs", "EstimatedCube",
             "isHeroSite", "site_active_merchant_count"]
 
 
+def refresh_universe():
+    print("\n[1/6] universe (site dimension) — querying Synapse...", flush=True)
+    from backend.refresh_universe_sheet import refresh_universe as _ru
+    n = _ru(verbose=True)
+    print(f"      universe DONE ({n:,} rows)" if n else
+          "      universe SKIPPED (empty pull or locked file — using cached sheet)",
+          flush=True)
+
+
 def refresh_user_breakdown():
-    print("\n[1/5] user_breakdown (current state) — querying Synapse...", flush=True)
+    print("\n[2/6] user_breakdown (current state) — querying Synapse...", flush=True)
     df = run_query(load_sql("user_breakdown.sql"))
     if "weekstart" in df.columns:
         df["weekstart"] = pd.to_datetime(df["weekstart"], errors="coerce").dt.strftime("%Y-%m-%d")
@@ -36,7 +54,7 @@ def refresh_user_breakdown():
 
 
 def refresh_merchant_dim():
-    print("\n[2/5] merchant_dim — querying Synapse...", flush=True)
+    print("\n[3/6] merchant_dim — querying Synapse...", flush=True)
     df = run_query(load_sql("merchant_dim.sql"))
     df["UserId"] = pd.to_numeric(df["UserId"], errors="coerce").astype("Int64")
     if "Min_snapdate" in df.columns:
@@ -47,7 +65,7 @@ def refresh_merchant_dim():
 
 
 def refresh_inbound_wro():
-    print("\n[3/5] inbound_wro — querying Synapse...", flush=True)
+    print("\n[4/6] inbound_wro — querying Synapse...", flush=True)
     df = run_query(load_sql("inbound_wro.sql"))
     if "Date" in df.columns:
         df["Date"] = pd.to_datetime(df["Date"], errors="coerce").dt.strftime("%Y-%m-%d")
@@ -57,7 +75,7 @@ def refresh_inbound_wro():
 
 
 def refresh_pipeline():
-    print("\n[4/5] merchant_pipeline — querying Synapse (SF+JIRA)...", flush=True)
+    print("\n[5/6] merchant_pipeline — querying Synapse (SF+JIRA)...", flush=True)
     df = run_query(load_sql("merchant_pipeline.sql"))
     for col in ["accessdate", "expected_arrival", "TicketCreatedDate"]:
         if col in df.columns:
@@ -74,7 +92,7 @@ def refresh_pipeline():
 
 
 def refresh_ufm():
-    print("\n[5/5] unit_forecast_merchant — querying Analytics DB...", flush=True)
+    print("\n[6/6] unit_forecast_merchant — querying Analytics DB...", flush=True)
     df = run_analytics_query(load_sql("unit_forecast_merchant.sql"))
     if "Date" in df.columns:
         df["Date"] = pd.to_datetime(df["Date"], errors="coerce").dt.strftime("%Y-%m-%d")
@@ -92,15 +110,72 @@ def refresh_ufm():
     print("      unit_forecast_merchant DONE", flush=True)
 
 
+# Concurrency for the six input refreshes (2026-09-28).
+#
+# WHY: the six steps are fully independent — each queries a different source and
+# writes a different sheet/sidecar, and nothing here reads what another writes.
+# Run serially they took ~13 min, which was the single largest block of a ~35 min
+# chain, and almost all of it is waiting on Synapse rather than computing.
+#
+# WHY 3 AND NOT 6: two of the six are heavyweight — user_breakdown (~200K rows)
+# and unit_forecast_merchant (~1.15M rows, merged into a 173 MB sidecar). Capping
+# the pool bounds both peak memory and the number of simultaneous ODBC
+# connections. The big sidecar merges cannot overlap anyway: write_big_sheet_merge
+# takes db._excel_write_lock, as do all the small-sheet xlsx upserts, so every
+# WRITE in this script is already serialised for free — only the queries overlap.
+# CLAUDE.md documents a historical OS-kill OOM in this area, but that was openpyxl
+# deserialising a whole workbook (5-7 GB transient), not DataFrames of this size.
+#
+# TOKEN WARM-UP IS LOAD-BEARING: auth is ActiveDirectoryInteractive. The first
+# connection may need to mint a token, and firing six of those at once risks
+# concurrent interactive-auth attempts. One cheap serial query warms the MSAL
+# cache so the pool's connections all reuse it.
+#
+# Tasks are submitted longest-first so the two heavy ones start immediately and
+# the short ones fill in behind them. Note that log lines from the six steps now
+# INTERLEAVE; the per-step timing table at the end is the readable summary.
+MAX_PARALLEL = 3
+
+
+def _run_one(fn):
+    """Run one refresh, returning (name, error_or_None, seconds)."""
+    t0 = time.perf_counter()
+    try:
+        fn()
+        return fn.__name__, None, time.perf_counter() - t0
+    except Exception as e:
+        print(f"      !! {fn.__name__} FAILED: {e!r}", flush=True)
+        return fn.__name__, repr(e), time.perf_counter() - t0
+
+
 if __name__ == "__main__":
-    errs = []
-    for fn in (refresh_user_breakdown, refresh_merchant_dim, refresh_inbound_wro,
-               refresh_pipeline, refresh_ufm):
-        try:
-            fn()
-        except Exception as e:
-            errs.append((fn.__name__, repr(e)))
-            print(f"      !! {fn.__name__} FAILED: {e!r}", flush=True)
+    t_all = time.perf_counter()
+
+    # Warm the AD token on a single serial connection before fanning out.
+    try:
+        run_query("SELECT 1 AS ok", retries=2)
+        print("[auth] Synapse token warm — fanning out", flush=True)
+    except Exception as e:
+        print(f"[auth] warm-up query failed ({e!r}) — continuing; "
+              f"the pool will retry per-task", flush=True)
+
+    # Longest-first: the two heavy steps should not be last to start.
+    tasks = (refresh_user_breakdown, refresh_ufm, refresh_pipeline,
+             refresh_universe, refresh_merchant_dim, refresh_inbound_wro)
+
+    results = []
+    with ThreadPoolExecutor(max_workers=MAX_PARALLEL,
+                            thread_name_prefix="refresh") as pool:
+        for r in pool.map(_run_one, tasks):
+            results.append(r)
+
+    errs = [(n, e) for n, e, _ in results if e]
+
+    print("\n=== TIMING (wall %.1fs, %d-way parallel) ===" %
+          (time.perf_counter() - t_all, MAX_PARALLEL), flush=True)
+    for name, err, secs in sorted(results, key=lambda r: -r[2]):
+        print(f"  {secs:7.1f}s  {name}{'  FAILED' if err else ''}", flush=True)
+
     print("\n=== SUMMARY ===", flush=True)
     if errs:
         for name, e in errs:
