@@ -1497,6 +1497,78 @@ def aggregate_pipeline_arrivals_by_month(
     return g
 
 
+def apply_pipeline_probability_weight(pipeline: pd.DataFrame) -> pd.DataFrame:
+    """Scale EstimatedCube / PEs by the SF win probability.
+
+    WHY (2026-09-28): the engine previously ingested EVERY pipeline row at 100%
+    of its EstimatedCube regardless of funnel stage — it never referenced
+    `stage`, `Probability` or `forecast_category` at all. Most of the book is
+    closed business (Closed Won + Done ≈ 192K of ~232K PE), but ~28K PE sat in
+    PRE-commitment stages at full value: Validating Solution 11,202 PE (Lulus
+    alone 7,000, with no UserId, no site and no region), Evaluating Business
+    Case 7,614, Confirming Problem 5,163 — about as early as the funnel gets.
+
+    `Probability` is 0-100 and fully populated (0 nulls in 6,130 rows), and is
+    already 100 on Closed Won, so this is a NO-OP for committed business and
+    only discounts the speculative tail.
+
+    CRITICAL — ticket-backed rows are EXEMPT. JIRA rows carry Probability = 0
+    because SF never populates the field, so a naive weight would ZERO OUT the
+    19,108 PE of `Ticket / Done` access requests. A SCOPS ticket means ops has
+    committed space irrespective of SF's opinion, so any row whose input_source
+    involves a Ticket ("Ticket", "Both") keeps full value. A missing/unparseable
+    Probability also falls back to full value — never silently delete demand.
+
+    PEs is weighted alongside EstimatedCube because extract_pipeline_only takes
+    `max(EstimatedCube, PEs × RAMP_CUFT_PER_PE)`; weighting only the cube would
+    let the unweighted PEs side win the max() and defeat the whole thing.
+
+    Applied ONCE at the single entry point so every consumer agrees — the
+    monthly pipeline lookup, the pipeline_only bucket test, and that bucket's
+    volume-cap basis. Deliberately NOT pushed into merchant_pipeline.sql: the
+    stored sheet stays raw so slotting / planning / the dashboard are unchanged,
+    and this stays reversible. `pipeline_weight` is kept as a column for audit.
+
+    The new_lite ramp is unaffected in practice — it sources from
+    pipeline_recent_commitments.sql (a separate frame), and a merchant already
+    receiving stock is Closed Won at Probability 100 anyway.
+    """
+    if pipeline is None or pipeline.empty:
+        return pipeline
+    df = pipeline.copy()
+    if "Probability" not in df.columns:
+        logger.warning("  pipeline probability weighting SKIPPED "
+                       "— no Probability column on merchant_pipeline")
+        df["pipeline_weight"] = 1.0
+        return df
+
+    src = (df["input_source"].astype(str).str.lower()
+           if "input_source" in df.columns
+           else pd.Series("", index=df.index))
+    has_ticket = src.str.contains("ticket") | src.str.contains("both")
+
+    w = (pd.to_numeric(df["Probability"], errors="coerce") / 100.0).clip(0.0, 1.0)
+    w = w.where(~has_ticket, 1.0).fillna(1.0)
+    df["pipeline_weight"] = w
+
+    before = {}
+    for col in ("EstimatedCube", "PEs"):
+        if col in df.columns:
+            raw = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+            before[col] = float(raw.sum())
+            df[col] = raw * w
+    if "EstimatedCube" in before:
+        after = float(df["EstimatedCube"].sum())
+        logger.info("  pipeline probability-weighted: %.0f → %.0f cuft "
+                    "(%.0f → %.0f PE, -%.1f%%); %d ticket-backed rows held at 100%%",
+                    before["EstimatedCube"], after,
+                    before["EstimatedCube"] / 60.0, after / 60.0,
+                    (1 - after / before["EstimatedCube"]) * 100
+                    if before["EstimatedCube"] else 0.0,
+                    int(has_ticket.sum()))
+    return df
+
+
 def aggregate_wro_by_month(
     wro: pd.DataFrame, future_months: list[pd.Period]
 ) -> pd.DataFrame:
@@ -3040,6 +3112,7 @@ def main() -> int:
     #     the new_lite ramp targets). Stale SF FCs on arriving-now rows get
     #     rewritten to the site actually receiving — see the docstring.
     pipeline = resolve_pipeline_sites(sheets["merchant_pipeline"], cur)
+    pipeline = apply_pipeline_probability_weight(pipeline)
 
     # 2. Pipeline-only merchants
     pipeline_only = extract_pipeline_only(pipeline, cur, dim_pkg)
