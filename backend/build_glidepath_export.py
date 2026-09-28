@@ -86,16 +86,14 @@ from backend.gastank_window import month_labels, describe
 
 DATA = Path(__file__).resolve().parent.parent / "data"
 
-PE_FACTOR = {
-    "N/A": 0.0, "Bin": 1 / 36.0, "Pallette": 1.0, "Shelf": 1 / 10.5,
-    "HalfPallet": 0.5, "DoublePallet": 2.0, "RingBin": 1 / 36.0,
-    "ShoeShelf": 1 / 10.5, "TallPallet": 2.0, "BulkPallet": 4.0,
-    "DrawerBinS": 1 / 36.0, "DrawerBinL": 1 / 36.0,
-}
+from backend.pe_factors import PE_FACTOR  # single source of truth — do not redeclare
 
 OCC_COLS = [
     "Region", "Code", "SiteName", "UserId", "CompanyName", "bucket", "SKUs",
-    "Month", "Out Source", "In Units", "Out Units", "Vol Cuft", "PE", "Δ PE",
+    # "In Source" sits next to "In Units" so the Occ tab answers, per month,
+    # whether that inbound is OBSERVED (booked WRO / signed SF-JIRA commitment)
+    # or INFERRED (seasonal projection) — see build_gastank_v2's in_source.
+    "Month", "In Source", "Out Source", "In Units", "Out Units", "Vol Cuft", "PE", "Δ PE",
     "Reach Locs", *PE_FACTOR,
     "Δ Vol Cuft", "Δ Reach Locs", *[f"Δ {t}" for t in PE_FACTOR],
     "Net Units", "manual_flat", "merch_forecast", "dims_suspect",

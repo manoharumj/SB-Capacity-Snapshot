@@ -81,6 +81,15 @@ OUTPUT_PATH = Path(__file__).resolve().parent.parent / "data" / "gastank_v3.xlsx
 # stale cache is auto-refreshed.
 CACHE_DIR        = Path(__file__).resolve().parent.parent / "data" / ".gastank_v2_cache"
 CACHE_TTL_HOURS  = 12
+# Per-query TTL overrides in hours — see _ttl_hours() for why each is safe.
+# Keyed on the cache NAME (the pickle stem), not the .sql filename: the
+# hist_inbound cache is written by hist_inbound_v2.sql.
+CACHE_TTL_HOURS_BY_NAME: dict[str, int] = {
+    "hist_inbound":    168,   # 7d — monthly aggregate, current month excluded downstream
+    "hist_outbound":   168,   # 7d — same
+    "dim_user_names":  168,   # 7d — UserId → CompanyName lookup
+    "dim_packagetype": 168,   # 7d — TypeId → TypeName lookup
+}
 REFRESH_QUERIES  = False
 
 # ─── Tunables ───────────────────────────────────────────────────────────────
@@ -291,11 +300,46 @@ def _cache_path(name: str) -> Path:
     return CACHE_DIR / f"{name}.pkl"
 
 
+def _ttl_hours(name: str) -> int:
+    """Per-query cache TTL, defaulting to CACHE_TTL_HOURS.
+
+    WHY per-query (2026-09-28): the flat 12h TTL meant a once-daily refresh
+    ALWAYS missed, so every slow query re-ran on every run. Measured on the
+    2026-09-24 build, the engine spent 10m14s of its 12m36s in SQL:
+    merchant_fc_week 4m36s, hist_inbound 2m48s, dim_user_names 1m20s,
+    hist_outbound 1m19s. Only ~45s was actual projection math.
+
+    The four below are SAFE to hold for a week:
+      hist_inbound / hist_outbound — 12-month MONTHLY aggregates driving the
+          seasonality multipliers. Crucially, the consumer (fit_trend /
+          merchant_seasonality) explicitly EXCLUDES the current partial month,
+          so intra-month staleness cannot move the numbers it reads. Prior
+          complete months do not change.
+      dim_user_names / dim_packagetype — dimension lookups (UserId→CompanyName,
+          TypeId→TypeName). Effectively static; a new merchant name appearing a
+          few days late only affects a display label, not any projection.
+
+    NOT extended, deliberately:
+      merchant_fc_week — already incremental (pulls from last cached week minus
+          a 2-week buffer), and it carries the ACTUAL weekly on-hand the
+          momentum overlay compares against. Weekly staleness would blunt the
+          momentum lift, which is the whole point of that overlay. Its 4m36s is
+          Synapse scan cost, not transfer, so a wider TTL is the wrong fix.
+      universe / merchant_dim / merchant_pipeline / inbound_wro — cheap, and
+          pipeline/WRO are exactly the fast-moving commitment data.
+
+    `--refresh-queries` still bypasses all of this.
+    """
+    return CACHE_TTL_HOURS_BY_NAME.get(name, CACHE_TTL_HOURS)
+
+
 def _is_cache_fresh(path: Path) -> bool:
     if not path.exists():
         return False
     age = datetime.now().timestamp() - path.stat().st_mtime
-    return age < CACHE_TTL_HOURS * 3600
+    # _cache_path() names every pickle "<name>.pkl", so the stem IS the cache
+    # name — lets the per-query TTL apply without touching any call site.
+    return age < _ttl_hours(path.stem) * 3600
 
 
 def _load_or_query(name: str, sql_filename: str, post_load=None) -> pd.DataFrame:
@@ -308,7 +352,7 @@ def _load_or_query(name: str, sql_filename: str, post_load=None) -> pd.DataFrame
         age_min = (datetime.now().timestamp() - path.stat().st_mtime) / 60
         df = pd.read_pickle(path)
         logger.info("  cached %s: %d rows (age %.0fmin, TTL %dh)",
-                    name, len(df), age_min, CACHE_TTL_HOURS)
+                    name, len(df), age_min, _ttl_hours(name))
         return df
     logger.info("Running %s ...", sql_filename)
     try:
@@ -330,7 +374,7 @@ def _load_or_query(name: str, sql_filename: str, post_load=None) -> pd.DataFrame
             logger.warning(
                 "  !! %s QUERY FAILED (%s) — falling back to STALE cache: "
                 "%d rows, %.1fh old (TTL %dh). Build continues on stale %s.",
-                sql_filename, type(e).__name__, len(df), age_h, CACHE_TTL_HOURS, name)
+                sql_filename, type(e).__name__, len(df), age_h, _ttl_hours(name), name)
             return df
         raise
     if post_load:
@@ -388,7 +432,7 @@ def _load_or_query_incremental(
         age_min = (datetime.now().timestamp() - path.stat().st_mtime) / 60
         df = pd.read_pickle(path)
         logger.info("  cached %s: %d rows (age %.0fmin, TTL %dh) — skip query",
-                    name, len(df), age_min, CACHE_TTL_HOURS)
+                    name, len(df), age_min, _ttl_hours(name))
         return df
 
     have_pickle = path.exists() and not REFRESH_QUERIES
@@ -1913,12 +1957,30 @@ def build_projections(
                 organic_out[fm] = blended_out * idx_out
 
         # Layer pipeline + WRO over organic (skip for deadwood — they're locked)
-        in_units, out_units, out_source = {}, {}, {}
+        #
+        # in_source mirrors out_source and answers the question the export could
+        # not previously answer: is this month's inbound OBSERVED (a booked WRO
+        # or a signed SF/JIRA commitment) or INFERRED (a seasonal/historical
+        # projection)? Committed months are plannable; organic months are a
+        # model opinion. Values:
+        #   "wro"           — booked WRO, cube-native from inbound_wro.sql
+        #   "pipeline"      — SF/JIRA committed cube (merchant_pipeline)
+        #   "wro+pipeline"  — both, when INBOUND_LAYERING_MODE == "sum"
+        #   "organic"       — seasonal × historical baseline; NOT committed
+        #   "deadwood"      — locked at zero
+        # A modifier is appended only when a downstream clamp actually MOVED the
+        # number, so the label always reflects what produced the figure shown:
+        #   "+steady"   — steady-state lock forced in = out
+        #   "+floor"    — in ≥ out floor raised it
+        #   "+capped"   — demand-anchored cap (MONTHLY_IN_OUT_RATIO × out) bound it
+        #   "+winddown" — wind-down dampener bound it
+        in_units, out_units, out_source, in_source = {}, {}, {}, {}
         for fm in future_months:
             if bucket == "deadwood":
                 in_units[fm]   = 0.0
                 out_units[fm]  = 0.0
                 out_source[fm] = "deadwood"
+                in_source[fm]  = "deadwood"
                 continue
 
             pipe = pipeline_lookup.get((uid, fc, fm), 0.0)
@@ -1930,11 +1992,18 @@ def build_projections(
 
             if committed > 0 and bucket != "pipeline_only":
                 in_units[fm] = committed
+                if INBOUND_LAYERING_MODE == "sum" and pipe > 0 and wro_v > 0:
+                    in_source[fm] = "wro+pipeline"
+                else:
+                    # max() mode: whichever side actually won is the source
+                    in_source[fm] = "wro" if wro_v >= pipe else "pipeline"
             elif bucket == "pipeline_only":
                 # Pipeline_only's organic IS already from EstimatedCube; WRO can stack
                 in_units[fm] = max(organic_in[fm], wro_v)
+                in_source[fm] = "wro" if wro_v > organic_in[fm] else "pipeline"
             else:
                 in_units[fm] = organic_in[fm]
+                in_source[fm] = "organic"
 
             # Steady-state semantics:
             #   apply_lock  — explicitly listed merchants (RYZE et al.) where
@@ -1955,8 +2024,11 @@ def build_projections(
                 apply_lock = True
             if apply_lock:
                 in_units[fm] = organic_out[fm]
+                in_source[fm] = in_source.get(fm, "organic") + "+steady"
             elif apply_floor:
-                in_units[fm] = max(in_units[fm], organic_out[fm])
+                if organic_out[fm] > in_units[fm]:
+                    in_units[fm] = organic_out[fm]
+                    in_source[fm] = in_source.get(fm, "organic") + "+floor"
 
             # Demand-anchored per-month cap. Inbound at any month can't exceed
             # MONTHLY_IN_OUT_RATIO × that month's projected outbound. Replaces
@@ -1967,10 +2039,10 @@ def build_projections(
             # the chart looks like a hard ceiling rather than a forecast.
             # Pipeline_only is exempt — bounded by EstimatedCube already.
             if bucket in {"established", "new_lite"} and organic_out[fm] > 0:
-                in_units[fm] = min(
-                    in_units[fm],
-                    MONTHLY_IN_OUT_RATIO * organic_out[fm],
-                )
+                _demand_cap = MONTHLY_IN_OUT_RATIO * organic_out[fm]
+                if _demand_cap < in_units[fm]:
+                    in_units[fm] = _demand_cap
+                    in_source[fm] = in_source.get(fm, "organic") + "+capped"
 
             # ── Wind-down dampener (2026-06): cap inbound when recent trend is
             # CLEARLY declining vs prior-year seasonal peaks (gate at 30% of
@@ -2009,6 +2081,7 @@ def build_projections(
                     in_cap = max(baseline_12mo, organic_out[fm])
                     if in_units[fm] > in_cap:
                         in_units[fm] = in_cap
+                        in_source[fm] = in_source.get(fm, "organic") + "+winddown"
 
             # ── Outbound: prefer the Analytics-DB unit forecast where it
             # exists (per-(UserId, FC_Id, Month)). Falls back to organic
@@ -2389,6 +2462,7 @@ def build_projections(
         for fm in future_months:
             label = fm.strftime("%b %Y")
             rec[f"In Units {label}"]   = round(in_units[fm], 0)
+            rec[f"In Source {label}"]  = in_source.get(fm, "organic")
             rec[f"Out Units {label}"]  = round(out_units[fm], 0)
             rec[f"Out Source {label}"] = out_source.get(fm, "organic")
             rec[f"Vol Cuft {label}"]   = round(vol_series[fm], 1)
@@ -2469,6 +2543,7 @@ def _melt_to_long(
         snap = {c: r.get(c) for c in id_cols}
         snap["Month"] = snapshot_label
         snap["Out Source"] = ""   # "Now" is current state — no projection source applicable
+        snap["In Source"]  = ""   # same — Now carries no inbound-source label
         for m, src in MONTH_METRICS.items():
             snap[m] = _loc_val(r.get(src)) if src else 0
         for t in type_names:
@@ -2480,6 +2555,7 @@ def _melt_to_long(
             rec = {c: r.get(c) for c in id_cols}
             rec["Month"]      = label
             rec["Out Source"] = str(r.get(f"Out Source {label}", "") or "")
+            rec["In Source"]  = str(r.get(f"In Source {label}", "") or "")
             for m in MONTH_METRICS:
                 rec[m] = _loc_val(r.get(f"{m} {label}", 0))
             for t in type_names:
