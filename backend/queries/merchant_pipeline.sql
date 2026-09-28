@@ -304,18 +304,52 @@ WITH sf_raw AS (
         -- ('North East'/'South East'/'South West') can never equal the access-side
         -- labels ('Northeast'/'Southeast'/'Southwest'), which silently dropped ALL
         -- SF opp data for FC-assigned merchants in those regions (found via DIV
-        -- Brands @ EWR-9, 2026-07-15). Multi-select strings ('North East;West
-        -- Coast') still pass through unmapped — known residual gap.
+        -- Brands @ EWR-9, 2026-07-15).
+        --
+        -- MULTI-SELECT SPLIT (2026-09-28 — closes the residual gap this comment
+        -- used to just document). Region_s__c is a multi-select picklist, so a
+        -- merchant heading to several regions arrives as 'North East;South
+        -- East;West Coast'. That whole string never matched any CASE branch, fell
+        -- through the ELSE intact, and became an unroutable pseudo-region — 317
+        -- rows / 18,458 PE of demand that existed in the Occ tab but could not be
+        -- attributed to any site, so it vanished from every site summary (Kudos
+        -- 2,500 PE, AG1 1,214, Her Fantasy Box 1,000, Drink LMNT 1,000 …).
+        --
+        -- Now STRING_SPLIT fans each opportunity into one row per named region
+        -- and the CASE normalises each token individually, so the outer
+        -- GROUP BY UserId, Region aggregates them like any single-region row.
+        -- The demand columns are divided by RegionSplitCount in the outer SELECT,
+        -- so the TOTAL is preserved and merely spread across the named regions
+        -- (user directive 2026-09-28: a multi-region opp means the merchant is
+        -- going to all of them, so allocate rather than duplicate).
+        --
+        -- OUTER (not CROSS) APPLY is deliberate: STRING_SPLIT('' , ';') yields a
+        -- single empty row which the non-empty filter removes, so CROSS APPLY
+        -- would silently DELETE every opportunity with a blank region. OUTER
+        -- APPLY keeps them with RegionToken = NULL, which the ELSE maps to NULL
+        -- exactly as before. Single-region rows are untouched: no semicolon means
+        -- RegionSplitCount = 1 and STRING_SPLIT returns one row.
         CASE
-            WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('West Region','West')                          THEN 'West Coast'
-            WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Netherlands','Poland')                        THEN 'Europe'
-            WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Midwest Region')                              THEN 'Midwest'
-            WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Northeast Region','North East')               THEN 'Northeast'
-            WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Southeast Region','South East')               THEN 'Southeast'
-            WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Southwest Region','South West')               THEN 'Southwest'
-            WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Canada','Toronto(CA)','Vancouver(CA)')        THEN 'Canada'
-            ELSE TRY_CAST(o.Region_s__c AS NVARCHAR(200))
+            WHEN rt.RegionToken IN ('West Region','West')                          THEN 'West Coast'
+            WHEN rt.RegionToken IN ('Netherlands','Poland')                        THEN 'Europe'
+            WHEN rt.RegionToken IN ('Midwest Region')                              THEN 'Midwest'
+            WHEN rt.RegionToken IN ('Northeast Region','North East')               THEN 'Northeast'
+            WHEN rt.RegionToken IN ('Southeast Region','South East')               THEN 'Southeast'
+            WHEN rt.RegionToken IN ('Southwest Region','South West')               THEN 'Southwest'
+            WHEN rt.RegionToken IN ('Canada','Toronto(CA)','Vancouver(CA)')        THEN 'Canada'
+            ELSE rt.RegionToken
         END                                                                 AS [Region],
+        -- Even allocation denominator. Counts semicolons rather than re-splitting
+        -- so it is a plain deterministic scalar (Synapse-safe, no correlated
+        -- subquery or window function needed) and matches the row count
+        -- STRING_SPLIT emits for well-formed strings. A malformed 'A;;B' would
+        -- under-allocate by one share — conservative, which is the right
+        -- direction for a capacity forecast.
+        CASE
+            WHEN COALESCE(TRY_CAST(o.Region_s__c AS NVARCHAR(400)), '') = '' THEN 1
+            ELSE LEN(TRY_CAST(o.Region_s__c AS NVARCHAR(400)))
+                 - LEN(REPLACE(TRY_CAST(o.Region_s__c AS NVARCHAR(400)), ';', '')) + 1
+        END                                                                 AS [RegionSplitCount],
         -- Demand
         -- TRY_CAST guards: SF tables store numeric picklist fields as NVARCHAR.
         -- Without it, NULLIF / SUM / * arithmetic throw 8114 (varchar→float).
@@ -378,6 +412,15 @@ WITH sf_raw AS (
         a.Account_Specifics__c                                              AS [AccountSpecifics]
     FROM SalesForceOpportunity o
     JOIN SalesForceAccount a ON a.Id = o.AccountId
+    -- One row per named region in the Region_s__c multi-select — see the Region
+    -- CASE above. OUTER (not CROSS) APPLY so blank-region opportunities survive:
+    -- STRING_SPLIT('', ';') returns a single empty row which the non-empty
+    -- filter removes, and CROSS APPLY would then delete the opportunity outright.
+    OUTER APPLY (
+        SELECT LTRIM(RTRIM(s.value)) AS RegionToken
+        FROM STRING_SPLIT(COALESCE(TRY_CAST(o.Region_s__c AS NVARCHAR(400)), ''), ';') s
+        WHERE LTRIM(RTRIM(s.value)) <> ''
+    ) rt
     LEFT JOIN salesforceuser b ON a.Implementation_Engineer__c = b.id
     -- Exclude ShipBob internal/test accounts (same filter as #siteaccess)
     LEFT JOIN dbo.DIM_User du_sf ON du_sf.UserId = TRY_CAST(o.Shipbob_User_ID__c AS BIGINT)
@@ -396,10 +439,13 @@ WITH sf_raw AS (
 SELECT
     UserId,
     Region,
-    SUM(SKUs)                                                               AS [sf_SKUs],
-    SUM(SPM)                                                                AS [sf_SPM],
-    SUM(PEs)                                                                AS [sf_PEs],
-    SUM(PEs * 60.0)                                                         AS [sf_ExpectedCube],
+    -- Demand divided by RegionSplitCount so a multi-select opportunity is
+    -- ALLOCATED across its named regions, preserving the network total, rather
+    -- than duplicated at each. Single-region rows have RegionSplitCount = 1.
+    SUM(SKUs / RegionSplitCount)                                            AS [sf_SKUs],
+    SUM(SPM / RegionSplitCount)                                             AS [sf_SPM],
+    SUM(PEs / RegionSplitCount)                                             AS [sf_PEs],
+    SUM(PEs * 60.0 / RegionSplitCount)                                      AS [sf_ExpectedCube],
     -- Best arrival date: prefer explicit inventory arrival, then first shipment, then close date
     MIN(COALESCE(ExpectedInventoryArrivalDate,
                  ExpectedFirstShipmentDate,
@@ -428,7 +474,7 @@ SELECT
     MAX(TRY_CAST(AEName           AS NVARCHAR(500)))                        AS [sf_AEName],
     MAX(TRY_CAST(SFNCapabilities  AS NVARCHAR(1000)))                       AS [sf_SFNCapabilities],
     MAX(TRY_CAST(PeakMonths       AS NVARCHAR(200)))                        AS [sf_PeakMonths],
-    SUM(COALESCE(PeakVolume, 0))                                            AS [sf_PeakVolume],
+    SUM(COALESCE(PeakVolume, 0) / RegionSplitCount)                         AS [sf_PeakVolume],
     MAX(TRY_CAST(IPPBilling       AS NVARCHAR(50)))                         AS [sf_IPPBilling],
     MAX(Probability)                                                        AS [sf_Probability],
     MAX(TRY_CAST(AccountSpecifics AS NVARCHAR(2000)))                       AS [sf_AccountSpecifics],
@@ -906,6 +952,14 @@ FROM (
                OR o.SFN_Capabilities_Needed__c LIKE '%GMP%'                THEN 1 ELSE 0 END AS [sf_GFSI],
         CASE WHEN o.SFN_Capabilities_Needed__c LIKE '%B2B%'                THEN 1 ELSE 0 END AS [sf_B2B],
         CASE WHEN o.SFN_Capabilities_Needed__c LIKE '%Kitting%'            THEN 1 ELSE 0 END AS [sf_Kitting],
+        -- NOTE: partitioning by a.Name alone keeps ONE opportunity per company
+        -- (latest CloseDate). Do NOT add a region token here to split
+        -- multi-selects: widening this key resurrects opportunities the dedup
+        -- was discarding (measured 2026-09-28: +1,835 PE in this block — evry
+        -- jewels 30 -> 1,010, Death Wish Coffee 0 -> 445), which is a change to
+        -- WHICH opps count, not an allocation. To split Part D correctly the
+        -- OUTER APPLY must sit OUTSIDE the rn = 1 filter so the winning opp is
+        -- chosen first and only ITS region string is split.
         ROW_NUMBER() OVER (
             PARTITION BY a.Name
             ORDER BY o.CloseDate DESC
