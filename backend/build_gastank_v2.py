@@ -90,6 +90,11 @@ CACHE_TTL_HOURS_BY_NAME: dict[str, int] = {
     "dim_user_names":  168,   # 7d — UserId → CompanyName lookup
     "dim_packagetype": 168,   # 7d — TypeId → TypeName lookup
 }
+
+# Caches whose rows are keyed by calendar MONTH, so a cache written in a
+# previous month is stale no matter how young it is — see _is_cache_fresh().
+# The dim lookups above are NOT here: they carry no month axis.
+_MONTH_BOUNDARY_CACHES: frozenset[str] = frozenset({"hist_inbound", "hist_outbound"})
 REFRESH_QUERIES  = False
 
 # ─── Tunables ───────────────────────────────────────────────────────────────
@@ -336,10 +341,37 @@ def _ttl_hours(name: str) -> int:
 def _is_cache_fresh(path: Path) -> bool:
     if not path.exists():
         return False
-    age = datetime.now().timestamp() - path.stat().st_mtime
+    mtime = path.stat().st_mtime
+    age = datetime.now().timestamp() - mtime
     # _cache_path() names every pickle "<name>.pkl", so the stem IS the cache
     # name — lets the per-query TTL apply without touching any call site.
-    return age < _ttl_hours(path.stem) * 3600
+    if age >= _ttl_hours(path.stem) * 3600:
+        return False
+
+    # A MONTH BOUNDARY INVALIDATES THE MONTHLY CACHES regardless of TTL.
+    # The extended 168h TTLs rest on "prior complete months don't change" —
+    # true, but a month BECOMES complete at the roll, and the cached copy of
+    # that month is whatever partial data existed when it was pulled. The
+    # seasonality/trend helpers key off pd.Period(datetime.today()) (real
+    # calendar, not the GASTANK_TODAY pin) and exclude only the current month,
+    # so the instant the calendar rolls they start treating last month as
+    # complete and read it out of a cache that stopped mid-month.
+    #
+    # Found live on the 2026-10-05 build, 7 days after 2026-09-28: both
+    # pickles sat at 165h, just under the 168h wire. hist_inbound topped out
+    # at 2026-08 (no September AT ALL) while hist_outbound carried a September
+    # truncated at the 28th — so inbound and outbound seasonality would have
+    # been computed over DIFFERENT 12-month windows, which the in/out ratio
+    # caps then compare against each other.
+    #
+    # Only applies to the monthly-aggregate caches (the ones with an extended
+    # TTL whose rationale is month completeness). The 12h caches re-pull well
+    # inside a month anyway, and the dim lookups carry no month axis.
+    if path.stem in _MONTH_BOUNDARY_CACHES:
+        if datetime.fromtimestamp(mtime).strftime("%Y-%m") != datetime.now().strftime("%Y-%m"):
+            return False
+
+    return True
 
 
 def _load_or_query(name: str, sql_filename: str, post_load=None) -> pd.DataFrame:
