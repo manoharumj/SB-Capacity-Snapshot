@@ -58,9 +58,7 @@ print(describe(), flush=True)
 # not just a November spike. AMOS now gets the same generic 12% MoM cap as every
 # other over-projected merchant, anchored at its real Now value (no stale const).
 EXCLUDE_UIDS = set()  # was {370145} AMOS SWEETS INC.
-PE_FACTOR = {"Bin":1/36,"Pallette":1.0,"Shelf":1/10.5,"HalfPallet":0.5,
-             "DoublePallet":2.0,"RingBin":1/36,"ShoeShelf":1/10.5,
-             "TallPallet":2.0,"BulkPallet":4.0,"DrawerBinS":1/36,"DrawerBinL":1/36}
+from backend.pe_factors import PE_FACTOR  # single source of truth — do not redeclare
 
 def _open(p):
     try: return pd.ExcelFile(p)
@@ -128,6 +126,18 @@ if "export" in sheets and {"pipeline_ramped", "ramp_expired_unmaterialized"} <= 
 flag = flag.sort_values("Peak", ascending=False)
 print(f"Flagged: {len(flag)} (UserId, SiteName) pairs  (excluded {pre_excl_count - len(flag)} hand-normalized/plan-pinned/actively-ramped)")
 
+# Booked-WRO commitment floor (2026-10-07, user directive — Eight Sleep/LAX-1).
+# A merchant is NOT excluded from the cap for having open WROs; the cap simply
+# may not throttle a month below the inventory already scheduled into the
+# building by then. See backend/wro_commitment.py for why this is a floor and
+# not an exemption, and why outbound is not subtracted.
+from backend.wro_commitment import (booked_wro_pe_by_month, wro_floor,
+                                     dims_suspect_pairs)
+_dims_bad = dims_suspect_pairs(sheets.get("export"))
+_wro_cum = booked_wro_pe_by_month(MONTHS, exclude_pairs=_dims_bad)
+_wro_released = 0
+print(f"  dims-suspect pairs denied a WRO floor: {len(_dims_bad)}")
+
 # Build audit rows: before vs after per merchant
 audit_rows = []
 total_before = 0.0
@@ -137,10 +147,20 @@ total_after = 0.0
 for (uid, site, name, bucket), row in flag.iterrows():
     pre_vals = [float(row[m]) for m in MONTHS]
     new_vals = [pre_vals[0]]  # Now stays
+    _cum = _wro_cum.get((site, int(uid)))
+    _row_released = False
     for j in range(1, len(MONTHS)):
         prior = new_vals[-1]
-        cap = prior * (1 + MAX_MOM_GROWTH) if prior > 0 else pre_vals[j]
+        plain_cap = prior * (1 + MAX_MOM_GROWTH) if prior > 0 else pre_vals[j]
+        # Never throttle below Now + what is already booked to land by this
+        # month. Bounded by pre_vals[j] below, so this can only release the
+        # cap up to the model's own projection — never invent growth.
+        cap = max(plain_cap, wro_floor(_cum, MONTHS[j], pre_vals[0]))
+        if cap > plain_cap + 0.01 and pre_vals[j] > plain_cap:
+            _row_released = True     # the floor actually let more through
         new_vals.append(min(pre_vals[j], cap))
+    if _row_released:
+        _wro_released += 1
 
     # Apply scaling to merchant_mom rows for this (uid, site)
     for j, m in enumerate(MONTHS):
@@ -171,9 +191,14 @@ for (uid, site, name, bucket), row in flag.iterrows():
         "Feb27_Before": round(pre_vals[-1], 0),
         "Feb27_After":  round(new_vals[-1], 0),
         "Inflation_PE_Removed": round(sum(pre_vals[1:]) - sum(new_vals[1:]), 0),
+        "Booked_WRO_PE": round(max(_cum.values()) if _cum else 0.0, 0),
+        "WRO_Floor_Applied": bool(_row_released),
     })
     total_before += sum(pre_vals[1:])
     total_after  += sum(new_vals[1:])
+
+print(f"Booked-WRO floor: {_wro_released} of {len(flag)} flagged rows released "
+      f"above the plain 12% ladder ({len(_wro_cum):,} merchant-sites carry open WROs)")
 
 # Recompute Δ PE for affected rows
 print("Recomputing Δ PE...", flush=True)

@@ -1,0 +1,184 @@
+"""Booked-WRO commitment floor for the 12% MoM over-projection cap.
+
+WHY THIS EXISTS (2026-10-07, user directive — Eight Sleep / LAX-1).
+
+`normalize_over_projected.py` and `build_normalized_canonical.py` both apply a
+generic 12%/month growth cap to merchants whose forward projection outruns
+their current position. The cap's job is to throttle UNVERIFIED organic trend
+extrapolation, and it already exempts two populations whose growth is sourced
+rather than guessed:
+
+  * MerchForecast pins          (merchant handed us their own plan)
+  * active NEW_LITE_PIPELINE_RAMP rows  (signed SF/JIRA commitment — 2026-09-07,
+    the Truvani/MDW-14 case, where a verified 6,001-PE commitment was being
+    throttled to 630 PE)
+
+It did NOT exempt a booked WRO — which is strictly MORE observed than either of
+those. A WRO is physical inventory with a date on it, already scheduled into a
+building. Eight Sleep at LAX-1 had 16 open WROs carrying 123,301 units / 908 PE
+(715 PE landing Oct 2026, 193 PE Nov), against a 688-PE current position. The
+cap held them to 688 x 1.12^n — 771 PE in October — so October showed 36,284
+inbound units against 89,377 actually booked, and the merchant did not reach
+its committed level until Apr/May 2027. The peak was roughly right; the PHASING
+was ~6 months late.
+
+WHAT THIS DOES — a floor, not an exemption. Exempting the row outright would
+let the organic trend run unchecked for the whole horizon, which is exactly
+what the cap exists to stop (see the AMOS rows, where the cap is load-bearing
+against corrupted dims). Instead the cap may not throttle a month BELOW what is
+already booked to be in the building by then:
+
+    allowed[m] = min( raw_model[m],  max( cap_ladder[m],  now + cum_wro[m] ) )
+
+The `min(raw_model[m], ...)` is the important half: this can only ever RELEASE
+the cap up to the model's own projection — it never invents growth the model
+did not already forecast, and it never raises a row above its uncapped value.
+Months past the end of the booked WROs fall back to the ordinary ladder, so a
+merchant gets credit for what is scheduled and is capped on everything after.
+
+Outbound is deliberately NOT subtracted from the floor. The floor is a
+ceiling-raiser bounded by `raw_model[m]`, and the raw model already nets
+outbound, so subtracting here would double-count it.
+
+Only OPEN WROs are counted. `inbound_wro` is a full-replace open-orders
+snapshot (not a key-merge — see CLAUDE.md "Large-sheet pickle sidecars"), so
+nothing in it has been received yet and none of it is already inside `Now`.
+
+DIMS-SUSPECT ROWS GET NO FLOOR. The floor is derived from `Inbound_Cube`,
+which is the SAME cube quantity that is corrupted for merchants with inflated
+item dims — so applying it to those rows is circular: bad cube would be used to
+justify releasing the cap that exists to contain bad cube. Measured on the
+2026-10-05 data before this exclusion was added, the floor handed AMOS SWEETS
++1,751 PE of peak at ONT-11 and +1,015 at ABE-5, which is exactly backwards:
+the cap is load-bearing there. `data_quality.py` already states the rule —
+"when dims_suspect, prefer PE / type-loc-based cube over VolumeStored-derived
+numbers" — and a WRO floor is a VolumeStored-derived number, so it is excluded
+under the project's existing convention rather than a new one. Those merchants
+keep the plain 12% ladder until their dims are fixed at source.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pandas as pd
+
+from backend.pe_factors import CUFT_PER_PE
+
+DATA = Path(__file__).resolve().parent.parent / "data"
+EXCEL_FILE = DATA / "fallback.xlsx"
+
+
+def dims_suspect_pairs(export: pd.DataFrame | None) -> set[tuple[str, int]]:
+    """(SiteName, UserId) pairs whose cube is untrustworthy — no WRO floor.
+
+    Same rule and same constants as `data_quality.add_dims_flags`, just without
+    its printing, because the cap runs before that function is called. Importing
+    the thresholds keeps one definition of "suspect".
+    """
+    from backend.data_quality import (
+        TYPE_CUFT_CAP, DIMS_SUSPECT_RATIO, MIN_LOC_CUFT,
+    )
+
+    if export is None or export.empty:
+        return set()
+    if not {"SiteName", "UserId", "VolumeStored"} <= set(export.columns):
+        return set()
+
+    cap = pd.Series(0.0, index=export.index)
+    for t, cuft in TYPE_CUFT_CAP.items():
+        col = f"current_{t}"
+        if col in export.columns and cuft:
+            cap = cap + pd.to_numeric(export[col], errors="coerce").fillna(0.0) * cuft
+    vol = pd.to_numeric(export["VolumeStored"], errors="coerce").fillna(0.0)
+    ratio = vol / cap.where(cap >= MIN_LOC_CUFT)
+    hit = export.loc[ratio >= DIMS_SUSPECT_RATIO, ["SiteName", "UserId"]]
+
+    out: set[tuple[str, int]] = set()
+    for site, uid in zip(hit["SiteName"], hit["UserId"]):
+        try:
+            out.add((str(site), int(uid)))
+        except (TypeError, ValueError):
+            continue          # NaN-uid pipeline rows carry no booked WRO anyway
+    return out
+
+
+def booked_wro_pe_by_month(
+    months: list[str],
+    *,
+    source: pd.DataFrame | None = None,
+    exclude_pairs: set[tuple[str, int]] | None = None,
+) -> dict[tuple[str, int], dict[str, float]]:
+    """(SiteName, UserId) -> {month_label: CUMULATIVE booked WRO PE through it}.
+
+    `months` is the chain's month axis including the leading "Now" (as
+    `gastank_window.month_labels()` returns it); "Now" is skipped, since open
+    WROs have not landed yet and the current position already stands alone.
+
+    Month labels are matched on the same "%b %Y" format the gastank window
+    uses, so a WRO dated outside the window — including the 9999-12-31 sentinel
+    rows that carry no real date — simply never matches and is ignored.
+    """
+    try:
+        df = source if source is not None else pd.read_excel(
+            EXCEL_FILE, sheet_name="inbound_wro"
+        )
+    except Exception:
+        return {}
+
+    need = {"Date", "SiteName", "UserId", "Inbound_Cube"}
+    if df is None or df.empty or not need <= set(df.columns):
+        return {}
+
+    df = df.loc[:, ["Date", "SiteName", "UserId", "Inbound_Cube"]].copy()
+    df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+    df["UserId"] = pd.to_numeric(df["UserId"], errors="coerce")
+    df["Inbound_Cube"] = pd.to_numeric(df["Inbound_Cube"], errors="coerce")
+    df = df.dropna(subset=["Date", "SiteName", "UserId", "Inbound_Cube"])
+    df = df[df["Inbound_Cube"] > 0]
+    if df.empty:
+        return {}
+
+    forward = [m for m in months if m != "Now"]
+    if not forward:
+        return {}
+    wanted = set(forward)
+
+    df["_m"] = df["Date"].dt.strftime("%b %Y")
+    df = df[df["_m"].isin(wanted)]
+    if df.empty:
+        return {}
+
+    df["_pe"] = df["Inbound_Cube"] / CUFT_PER_PE
+    g = df.groupby(["SiteName", "UserId", "_m"], as_index=False)["_pe"].sum()
+
+    skip = exclude_pairs or set()
+    out: dict[tuple[str, int], dict[str, float]] = {}
+    for (site, uid), part in g.groupby(["SiteName", "UserId"], sort=False):
+        if (str(site), int(uid)) in skip:
+            continue                       # dims-suspect: cube can't justify a floor
+        per_month = dict(zip(part["_m"], part["_pe"]))
+        running = 0.0
+        cum: dict[str, float] = {}
+        for m in forward:                     # chain order, so cumulative is correct
+            running += float(per_month.get(m, 0.0))
+            cum[m] = running
+        out[(str(site), int(uid))] = cum
+    return out
+
+
+def wro_floor(
+    cum_by_month: dict[str, float] | None,
+    month: str,
+    now_pe: float,
+) -> float:
+    """Lowest PE the cap may leave for `month`: current position + what is booked.
+
+    Returns 0.0 when the pair has no booked WRO, which makes it a no-op inside
+    a `max(cap, ...)`.
+    """
+    if not cum_by_month:
+        return 0.0
+    booked = cum_by_month.get(month, 0.0)
+    if booked <= 0:
+        return 0.0
+    return float(now_pe) + float(booked)

@@ -47,15 +47,10 @@ RATIO_THRESH   = 2.5
 MIN_PE         = 50.0
 MAX_MOM_GROWTH = 0.12
 
-# PE per location type — authoritative reciprocals of DIM_PackageType
-# PEConversionFactor with the zero-factor overrides (mirrors
-# network_planner.PE_FACTORS / add_pe_to_amos_overlay.PE_FACTOR).
-PE_FACTOR = {
-    "N/A": 0.0, "Bin": 1/36.0, "Pallette": 1.0, "Shelf": 1/10.5,
-    "HalfPallet": 0.5, "DoublePallet": 2.0, "RingBin": 1/36.0,
-    "ShoeShelf": 1/10.5, "TallPallet": 2.0, "BulkPallet": 4.0,
-    "DrawerBinS": 1/36.0, "DrawerBinL": 1/36.0,
-}
+# PE per location type — single source of truth in backend/pe_factors.py.
+# Re-exported here because build_momentum_overlay imports PE_FACTOR from this
+# module; new code should import from backend.pe_factors directly.
+from backend.pe_factors import PE_FACTOR  # noqa: F401  (re-export)
 SCALE_COLS_BASE = ["In Units", "Out Units", "Vol Cuft", "Reach Locs"] + list(PE_FACTOR)
 
 
@@ -123,25 +118,52 @@ def main() -> int:
           f"merchant-site rows: {len(piv):,} | flagged for cap: {len(flagged):,} "
           f"(excluded {n_flagged_pre_ramp_excl - len(flagged)} actively-ramped)")
 
+    # Booked-WRO commitment floor — mirrors normalize_over_projected.py
+    # (2026-10-07, user directive, Eight Sleep/LAX-1). This script
+    # re-implements the same 12% cap independently and feeds the live
+    # dashboard, so it needs the same floor or the dashboard would keep
+    # throttling inbound that the GlidePath export now correctly releases —
+    # exactly the divergence the 2026-09-08 ramp exemption had to be applied
+    # twice to avoid. Shared logic lives in backend/wro_commitment.py so there
+    # is only one copy of the rule.
+    from backend.wro_commitment import (booked_wro_pe_by_month, wro_floor,
+                                        dims_suspect_pairs)
+    dims_bad = dims_suspect_pairs(ex)
+    wro_cum = booked_wro_pe_by_month(months, exclude_pairs=dims_bad)
+    n_wro_released = 0
+
     # per-(site,uid,month) scale factor from the 12% walk
     factors: dict[tuple, dict[str, float]] = {}
     audit = []
     for k in flagged:
         row = piv.loc[k]
         prev = float(row.get("Now", 0.0))
+        now_pe = float(row.get("Now", 0.0))
+        # `key` is ["SiteName", "UserId"], so k is already (site, uid)
+        cum = wro_cum.get((str(k[0]), int(k[1])))
+        released = False
         fac = {}
         for m in fut:
             orig = float(row.get(m, 0.0))
-            cap = prev * (1.0 + MAX_MOM_GROWTH)
+            plain_cap = prev * (1.0 + MAX_MOM_GROWTH)
+            cap = max(plain_cap, wro_floor(cum, m, now_pe))
+            if cap > plain_cap + 0.01 and orig > plain_cap:
+                released = True      # the floor actually let more through
             if orig > cap and orig > 0:
                 fac[m] = cap / orig
                 prev = cap
             else:
                 fac[m] = 1.0
                 prev = orig if orig > 0 else prev
+        if released:
+            n_wro_released += 1
         factors[k] = fac
         capped_peak = max((float(row.get(m, 0.0)) * fac[m]) for m in fut) if fut else 0.0
         audit.append((k, float(row.get("Now", 0.0)), float(peak.loc[k]), capped_peak))
+
+    print(f"booked-WRO floor: {n_wro_released} of {len(flagged)} flagged rows "
+          f"released above the plain 12% ladder "
+          f"({len(wro_cum):,} merchant-sites carry open WROs)")
 
     # apply factors
     idx = pd.MultiIndex.from_frame(mm[key])

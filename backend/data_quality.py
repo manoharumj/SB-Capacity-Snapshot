@@ -31,9 +31,20 @@ import pandas as pd
 TYPE_CUFT_CAP = {
     "N/A": 0.0, "Bin": 0.91, "Pallette": 60.0, "Shelf": 6.71,
     "HalfPallet": 30.0, "DoublePallet": 120.0, "RingBin": 0.91,
-    "ShoeShelf": 6.71, "TallPallet": 80.0, "BulkPallet": 120.0,
+    "ShoeShelf": 6.71, "TallPallet": 80.0, "BulkPallet": 240.0,
     "DrawerBinS": 0.91, "DrawerBinL": 0.91,
 }
+# BulkPallet was 120.0 until 2026-10-07. CLAUDE.md recorded this table as
+# disagreeing with pe_factors.PE_FACTOR on BulkPallet and marked it unresolved;
+# the user (Network & Capacity Planning) confirmed the physical fact — one bulk
+# pallet location = 4 normal pallets — so the two now agree: PE_FACTOR 4.0
+# PE/loc x CUFT_PER_PE 60 = 240 cu ft/loc. The old 120 understated bulk capacity
+# and so OVERSTATED dims_ratio for bulk-heavy rows, producing false
+# dims_suspect flags. Measured impact on the 2026-10-05 export: 54 -> 52
+# flagged, the two dropped being Kiwi Biosciences @ ABE-5 (3.59 -> 1.80) and
+# Liquid Youth Nutrition @ RNO-3 (2.92 -> 1.62) — both bulk-heavy, both honest
+# density rather than dims garbage. TallPallet (80.0 here vs PE_FACTOR's
+# 1.25 x 60 = 75) is still unreconciled and was NOT touched.
 DIMS_SUSPECT_RATIO = 2.5
 MIN_LOC_CUFT = 500.0   # need a meaningful location footprint to judge dims
 
