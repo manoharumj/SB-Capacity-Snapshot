@@ -326,11 +326,47 @@ CUBE_PER_LOC_BY_TYPE: dict[str, float] = {
     "RingBin":      0.91,
     "ShoeShelf":    6.71,
     "TallPallet":  60.00,
-    "BulkPallet":  60.00,
+    "BulkPallet": 240.00,
     "DrawerBinS":   0.91,
     "DrawerBinL":   0.91,
     "N/A":          0.00,
 }
+# BulkPallet was 60.00 until 2026-10-12 — i.e. the allocator believed a bulk
+# pallet location holds the same cube as ONE pallet, while PE_FACTOR credits it
+# with 4 PE and TYPE_CUFT_CAP ceilings it at 240 cu ft. CLAUDE.md recorded the
+# three tables as disagreeing on BulkPallet and marked it unresolved; the user
+# confirmed 1 bulk pallet = 4 normal pallets, so 240 is the physical figure and
+# the other two already agree with it.
+#
+# The consequence of 60 was severe and in the WORST direction: this table is
+# the divisor that turns incremental CUBE into incremental LOCATIONS
+# (`running_locs[t] += delta * share[t] / cuft_per_loc`), so every cubic foot
+# of growth at a bulk-pallet merchant minted FOUR TIMES the locations it should
+# — and PE follows locations. AMOS at ABE-5 showed the signature plainly:
+# cube +8% from Now to May 2027 while BulkPallet locations went 1,511 -> 5,240
+# (+247%), i.e. storage density silently falling from 302 to 94 cu ft/loc. In
+# October it was outright unphysical: cube DOWN 455,924 -> 400,702 while
+# locations went UP 1,511 -> 2,370.
+#
+# TallPallet is still unreconciled (60 here, 80 in TYPE_CUFT_CAP, 75 implied by
+# PE_FACTOR 1.25) and was deliberately NOT touched — no confirmation for it.
+
+
+def cube_per_loc_for(site_name, type_name: str) -> float:
+    """Physical cu ft per location, honouring per-site type overrides.
+
+    Same exception list as pe_factors.PE_FACTOR_SITE_OVERRIDES, converted to
+    cu ft, so the allocator, the PE columns and the dims ratio all size an
+    ABE-5 BulkPallet identically (2 PE = 120 cu ft, not the network 4 / 240).
+    Without this the allocator would keep minting ABE-5 locations at the
+    network rate while PE counted them at half value.
+    """
+    from backend.pe_factors import PE_FACTOR_SITE_OVERRIDES, CUFT_PER_PE
+    if site_name:
+        ov = PE_FACTOR_SITE_OVERRIDES.get(str(site_name))
+        if ov and type_name in ov:
+            return ov[type_name] * CUFT_PER_PE
+    return CUBE_PER_LOC_BY_TYPE.get(type_name, DEFAULT_CUBE_PER_LOC)
 DEFAULT_CUBE_PER_LOC = 60.0  # fallback for unknown types
 PALLETTE_CUBE_PER_LOC = CUBE_PER_LOC_BY_TYPE["Pallette"]
 
@@ -2477,8 +2513,9 @@ def build_projections(
         # all the new cube dumped into "Pallette" by the seeding path, giving
         # impossible numbers (e.g. AMOS Dec '26 = 11,808 single pallets at a
         # site that has only 247 single-pallet positions physically).
+        _site_nm = row.get("SiteName")
         snapshot_cube_per_type = {
-            t: cur_locs.get(t, 0.0) * CUBE_PER_LOC_BY_TYPE.get(t, DEFAULT_CUBE_PER_LOC)
+            t: cur_locs.get(t, 0.0) * cube_per_loc_for(_site_nm, t)
             for t in type_names
         }
         snapshot_total_cube = sum(snapshot_cube_per_type.values())
@@ -2584,7 +2621,7 @@ def build_projections(
                 delta = v - start_vol
                 if delta > 0 and growth_share:
                     for t in type_names:
-                        cuft_per_loc = CUBE_PER_LOC_BY_TYPE.get(t, DEFAULT_CUBE_PER_LOC)
+                        cuft_per_loc = cube_per_loc_for(_site_nm, t)
                         if cuft_per_loc <= 0:
                             continue
                         running_locs[t] += (delta * growth_share[t]) / cuft_per_loc
@@ -2601,7 +2638,7 @@ def build_projections(
                 if v > 0:
                     if snapshot_total_cube > 0:
                         for t in type_names:
-                            cuft_per_loc = CUBE_PER_LOC_BY_TYPE.get(t, DEFAULT_CUBE_PER_LOC)
+                            cuft_per_loc = cube_per_loc_for(_site_nm, t)
                             if cuft_per_loc <= 0:
                                 continue
                             running_locs[t] = (v * growth_share[t]) / cuft_per_loc

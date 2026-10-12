@@ -75,22 +75,18 @@ def dims_suspect_pairs(export: pd.DataFrame | None) -> set[tuple[str, int]]:
     its printing, because the cap runs before that function is called. Importing
     the thresholds keeps one definition of "suspect".
     """
-    from backend.data_quality import (
-        TYPE_CUFT_CAP, DIMS_SUSPECT_RATIO, MIN_LOC_CUFT,
-    )
+    from backend.data_quality import DIMS_SUSPECT_RATIO, dims_ratio_series
 
     if export is None or export.empty:
         return set()
     if not {"SiteName", "UserId", "VolumeStored"} <= set(export.columns):
         return set()
 
-    cap = pd.Series(0.0, index=export.index)
-    for t, cuft in TYPE_CUFT_CAP.items():
-        col = f"current_{t}"
-        if col in export.columns and cuft:
-            cap = cap + pd.to_numeric(export[col], errors="coerce").fillna(0.0) * cuft
-    vol = pd.to_numeric(export["VolumeStored"], errors="coerce").fillna(0.0)
-    ratio = vol / cap.where(cap >= MIN_LOC_CUFT)
+    # Shared definition — do NOT recompute the ratio here. This function and
+    # add_dims_flags once each had their own copy and silently disagreed once
+    # the site-aware BulkPallet ceiling landed in only one of them; see
+    # data_quality.dims_ratio_series for the AMOS @ ABE-5 case that caused.
+    ratio = dims_ratio_series(export)
     hit = export.loc[ratio >= DIMS_SUSPECT_RATIO, ["SiteName", "UserId"]]
 
     out: set[tuple[str, int]] = set()

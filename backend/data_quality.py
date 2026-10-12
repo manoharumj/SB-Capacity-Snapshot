@@ -49,15 +49,26 @@ DIMS_SUSPECT_RATIO = 2.5
 MIN_LOC_CUFT = 500.0   # need a meaningful location footprint to judge dims
 
 
-def add_dims_flags(export: pd.DataFrame) -> tuple[pd.DataFrame, int]:
-    """Add dims_ratio + dims_suspect to the export frame. Returns (df, n_flagged)."""
-    export = export.copy()
-    cap = pd.Series(0.0, index=export.index)
-    # Site-aware physical capacity (2026-10-12): ABE-5's BulkPallet locations
-    # are double-pallet sized, so their cu-ft ceiling is 120 not 240. Using the
-    # network figure there inflates the denominator and HIDES real dims
-    # problems at that site. Mirrors pe_factors.PE_FACTOR_SITE_OVERRIDES.
+def dims_ratio_series(export: pd.DataFrame) -> pd.Series:
+    """stored cube / physical location capacity, per export row.
+
+    THE ONLY definition of this ratio. `add_dims_flags` and
+    `wro_commitment.dims_suspect_pairs` both call it — they previously each
+    computed it, and on 2026-10-12 they disagreed: the site-aware BulkPallet
+    ceiling had been added here but not there, so AMOS @ ABE-5 came out
+    suspect (2.51) for the dims_suspect column and NOT suspect (1.26) for the
+    gate gating the booked-WRO floor. It therefore got a WRO floor on
+    dims-corrupted cube, which released it from 7,488 PE to 10,488 by May 2027.
+    Do not re-implement this; call it.
+
+    Capacity is SITE-AWARE: ABE-5's BulkPallet locations are double-pallet
+    sized (120 cu ft), not the network 240. Using the network figure there
+    inflates the denominator and HIDES real dims problems at that site.
+    Mirrors pe_factors.PE_FACTOR_SITE_OVERRIDES.
+    """
     from backend.pe_factors import PE_FACTOR_SITE_OVERRIDES, CUFT_PER_PE
+
+    cap = pd.Series(0.0, index=export.index)
     sites = export["SiteName"].astype(str) if "SiteName" in export.columns else None
     for t, c in TYPE_CUFT_CAP.items():
         col = f"current_{t}"
@@ -75,8 +86,15 @@ def add_dims_flags(export: pd.DataFrame) -> tuple[pd.DataFrame, int]:
                 cap.loc[m] = cap.loc[m] - vals[m] * c + vals[m] * (ov[t] * CUFT_PER_PE)
     vol = pd.to_numeric(export.get("VolumeStored"), errors="coerce").fillna(0.0)
     ratio = np.where(cap >= MIN_LOC_CUFT, vol / cap.replace(0, np.nan), np.nan)
-    export["dims_ratio"] = np.round(ratio, 2)
-    export["dims_suspect"] = pd.Series(ratio, index=export.index) >= DIMS_SUSPECT_RATIO
+    return pd.Series(ratio, index=export.index)
+
+
+def add_dims_flags(export: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    """Add dims_ratio + dims_suspect to the export frame. Returns (df, n_flagged)."""
+    export = export.copy()
+    ratio = dims_ratio_series(export)
+    export["dims_ratio"] = ratio.round(2)
+    export["dims_suspect"] = ratio >= DIMS_SUSPECT_RATIO
     n = int(export["dims_suspect"].sum())
     if n:
         worst = export[export["dims_suspect"]].nlargest(5, "dims_ratio")
