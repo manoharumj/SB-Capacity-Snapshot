@@ -207,6 +207,12 @@ SEASONAL_FLOOR_MIN_RATIO = 0.5
 NEW_LITE_PIPELINE_RAMP    = True
 RAMP_LOOKBACK_DAYS        = 120    # deadline to materialize before the ramp gives up and flags it
 
+# Minimum share of a calendar month that must be present in
+# unit_forecast_merchant before that month's forecast is usable as a monthly
+# outbound total. The Analytics horizon ends on a DAY, so the boundary month is
+# partial and summing it understates outbound — see load_unit_forecast_merchant.
+MIN_FORECAST_MONTH_COVERAGE = 0.90
+
 # Merchants whose SF/JIRA commitment the capacity team has judged not credible,
 # so the ramp must not floor them at it. The row still projects normally from
 # its own observed history — this drops ONLY the commitment floor, it does not
@@ -775,6 +781,39 @@ def load_unit_forecast_merchant() -> dict[tuple, dict[pd.Period, float]]:
     df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
     df = df.dropna(subset=["Date"])
     df["Month"] = df["Date"].dt.to_period("M")
+
+    # DROP THE PARTIAL FINAL MONTH (2026-10-12). The Analytics forecast ends on
+    # a specific DAY, not a month boundary, and this groupby sums whatever days
+    # exist as if they were a whole month. On the 2026-10-12 build the horizon
+    # ended 2027-04-06, so April 2027 carried SIX days — 6.47M units against a
+    # 35-47M monthly norm, an ~82% understatement of outbound for that month.
+    #
+    # Because the engine floors inbound at outbound for established merchants
+    # (`apply_floor`), understating outbound does not merely dent one month: it
+    # drops the floor, so the month builds inventory and every later month
+    # compounds from the higher base. Network in/out ran 3.52x in April against
+    # 1.1-1.6x everywhere else — a +29.3M-unit phantom build, the single
+    # largest contributor to a 1.54x eight-month network projection.
+    #
+    # A month is kept only if it has essentially all its calendar days. The
+    # dropped month then falls through to the organic path, which is exactly
+    # how May 2027 (entirely past the horizon) already behaved — so this makes
+    # the boundary month consistent with the months after it instead of
+    # inventing a near-zero-outbound cliff between them.
+    _days = df.groupby("Month")["Date"].nunique()
+    _expected = pd.Series(
+        {m: m.days_in_month for m in _days.index}, dtype="float64"
+    )
+    _coverage = _days / _expected
+    _partial = list(_coverage[_coverage < MIN_FORECAST_MONTH_COVERAGE].index)
+    if _partial:
+        for m in _partial:
+            logger.warning(
+                "  unit_forecast_merchant: DROPPING %s — only %d of %d days "
+                "(%.0f%% coverage); summing it would understate outbound and "
+                "inflate the inventory build. Falling back to organic.",
+                m, int(_days[m]), int(_expected[m]), 100 * _coverage[m])
+        df = df[~df["Month"].isin(_partial)]
 
     grp = (
         df.groupby(["UserID", "FC_Id", "Month"], as_index=False)
