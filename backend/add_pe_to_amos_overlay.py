@@ -15,20 +15,8 @@ _TODAY = pd.Timestamp.today().date().isoformat()
 SRC  = DATA / f"gastank_v3_{_TODAY}_amos_all_sites.xlsx"
 DST  = DATA / f"gastank_v3_{_TODAY}_amos_all_sites_pe.xlsx"
 
-PE_FACTOR = {
-    "N/A":          0.0,
-    "Bin":          1/36.0,
-    "Pallette":     1.0,
-    "Shelf":        1/10.5,
-    "HalfPallet":   0.5,
-    "DoublePallet": 2.0,
-    "RingBin":      1/36.0,
-    "ShoeShelf":    1/10.5,
-    "TallPallet":   2.0,
-    "BulkPallet":   4.0,
-    "DrawerBinS":   1/36.0,
-    "DrawerBinL":   1/36.0,
-}
+from backend.pe_factors import PE_FACTOR  # single source of truth — do not redeclare
+
 PIPELINE_ZERO_TYPES = [t for t in PE_FACTOR if t != "Pallette"]
 LOC_TYPES = list(PE_FACTOR.keys())
 
@@ -62,12 +50,17 @@ for t in PIPELINE_ZERO_TYPES:
     if delta_col in mm.columns:
         mm.loc[pipe_mask, delta_col] = 0.0
 
-# Compute PE column
+# Compute PE column — SITE-AWARE (2026-10-12). ABE-5's "BulkPallet" locations
+# are physically double-pallet (2 PE), not the 4-PE bulk the type name implies
+# network-wide; see pe_factors.PE_FACTOR_SITE_OVERRIDES.
+from backend.pe_factors import pe_from_loc_counts, PE_FACTOR_SITE_OVERRIDES
 loc_cols_present = [c for c in PE_FACTOR if c in mm.columns]
 print(f"Loc-type cols present: {loc_cols_present}", flush=True)
-pe_series = pd.Series(0.0, index=mm.index)
-for c in loc_cols_present:
-    pe_series = pe_series + mm[c].fillna(0).astype(float) * PE_FACTOR[c]
+pe_series = pe_from_loc_counts(mm, site_col="SiteName", types=loc_cols_present)
+for _site, _ov in PE_FACTOR_SITE_OVERRIDES.items():
+    _n = int((mm["SiteName"].astype(str) == _site).sum()) if "SiteName" in mm.columns else 0
+    if _n:
+        print(f"  site override: {_site} -> {_ov}  ({_n:,} rows)", flush=True)
 # Insert PE just after Vol Cuft
 insert_at = mm.columns.get_loc("Vol Cuft") + 1 if "Vol Cuft" in mm.columns else len(mm.columns)
 mm.insert(insert_at, "PE", pe_series.round(1))
@@ -110,10 +103,18 @@ if "export" in sheets:
     # Recompute Current_PE
     cur_cols = [c for c in ex.columns if c.startswith("current_")]
     if cur_cols:
+        from backend.pe_factors import pe_factor_for
+        _ex_sites = ex["SiteName"].astype(str) if "SiteName" in ex.columns else None
         cur_pe = pd.Series(0.0, index=ex.index)
         for c in cur_cols:
             type_name = c.replace("current_", "")
-            cur_pe = cur_pe + ex[c].fillna(0).astype(float) * PE_FACTOR.get(type_name, 1.0)
+            vals = ex[c].fillna(0).astype(float)
+            if _ex_sites is None:
+                cur_pe = cur_pe + vals * PE_FACTOR.get(type_name, 1.0)
+            else:
+                # site-aware: ABE-5 BulkPallet is 2 PE/loc, not the network 4
+                factors = _ex_sites.map(lambda s, t=type_name: pe_factor_for(s, t))
+                cur_pe = cur_pe + vals * factors
         if "Current_PE" in ex.columns:
             ex["Current_PE"] = cur_pe.round(1)
         else:

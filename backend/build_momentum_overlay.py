@@ -316,27 +316,41 @@ _sh["share"] = (_sh["reach"] / _sh["locs"].replace(0, np.nan)).clip(0, 1).fillna
 share = _sh["share"].unstack(fill_value=1.0)           # SiteName x TypeName
 # per-site PE per reachable-occupied loc (today's reachable type mix)
 _sh = _sh.reset_index()
-_sh["reach_pe"] = _sh["reach"] * _sh["TypeName"].map(PE_FACTOR).fillna(0.0)
+# Site-aware PE (2026-10-12): these ratios feed BOTH Fullness sheets, so they
+# must use the same per-site factors as the Occ tab or the workbook contradicts
+# itself — ABE-5's BulkPallet is 2 PE/loc, not the network 4. Capacity and
+# occupancy both scale down there, so the fullness % is barely affected while
+# the absolute PE figures halve.
+from backend.pe_factors import pe_factor_for
+_sh["_pef"] = [pe_factor_for(s, t) for s, t in zip(_sh["SiteName"], _sh["TypeName"])]
+_sh["reach_pe"] = _sh["reach"] * _sh["_pef"].fillna(0.0)
 _ratio = (_sh.groupby("SiteName")["reach_pe"].sum()
           / _sh.groupby("SiteName")["reach"].sum().replace(0, np.nan))
 # Same ratio, over ALL occupied locations (not just reachable) — feeds
 # Total_PE_Capacity below (2026-09-01, live capacity cross-validation).
-_sh["total_pe"] = _sh["locs"] * _sh["TypeName"].map(PE_FACTOR).fillna(0.0)
+_sh["total_pe"] = _sh["locs"] * _sh["_pef"].fillna(0.0)
 _ratio_total = (_sh.groupby("SiteName")["total_pe"].sum()
                 / _sh.groupby("SiteName")["locs"].sum().replace(0, np.nan))
 
 REACH_TYPES = [t for t in PE_FACTOR if t != "N/A" and t in mm2.columns]
 
 def _reach_pe_frame(frame):
-    """Per-row reachable PE and reachable-occupied loc count."""
+    """Per-row reachable PE and reachable-occupied loc count.
+
+    PE per location is resolved PER SITE (pe_factor_for) so a site whose
+    location type means something different physically — ABE-5's BulkPallet
+    being double-pallet rather than true bulk — is converted on its own terms.
+    """
     sh = share.reindex(frame["SiteName"]).fillna(1.0).reset_index(drop=True)
+    sites = frame["SiteName"].astype(str)
     pe = pd.Series(0.0, index=frame.index)
     locs = pd.Series(0.0, index=frame.index)
     for t in REACH_TYPES:
         s = sh[t].values if t in sh.columns else 1.0
         v = pd.to_numeric(frame[t], errors="coerce").fillna(0.0).values * s
         locs += v
-        pe += v * PE_FACTOR[t]
+        fac = sites.map(lambda x, _t=t: pe_factor_for(x, _t)).values
+        pe += v * fac
     return pe, locs
 
 mm2["Reach PE"], _ = _reach_pe_frame(mm2)

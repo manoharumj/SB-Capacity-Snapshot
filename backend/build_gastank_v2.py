@@ -206,6 +206,24 @@ SEASONAL_FLOOR_MIN_RATIO = 0.5
 # the same corrected FC.
 NEW_LITE_PIPELINE_RAMP    = True
 RAMP_LOOKBACK_DAYS        = 120    # deadline to materialize before the ramp gives up and flags it
+
+# Merchants whose SF/JIRA commitment the capacity team has judged not credible,
+# so the ramp must not floor them at it. The row still projects normally from
+# its own observed history — this drops ONLY the commitment floor, it does not
+# pin or zero the merchant.
+#
+# Truvani (2026-10-12, user directive): the business runs under two UserIds —
+# 397632 (tenure >6mo) and 421152 (onboarded 2026-06-23) — and the engine has
+# no link between them, so their commitments stack. 421152 carried a 2,001-PE
+# Midwest JIRA ticket that was 8.9% materialised 114 days in (10,674 of 120,060
+# cu ft) yet was still being honoured at 100% AND exempted from the 12% MoM cap,
+# producing a +2,750 PE step at MDW-14 in Oct 2026 against roughly 147 est
+# pallets of actual booked WRO network-wide. 397632's own commitments (1,500 PE
+# Midwest, 1,200 PE SF) had already expired at 0% materialisation.
+RAMP_COMMITMENT_EXCLUDE_UIDS: dict[int, str] = {
+    421152: "Truvani — 2,001-PE JIRA ticket 8.9% materialised at 114d (user directive 2026-10-12)",
+    397632: "Truvani — same business as 421152; commitments stack across the two UserIds",
+}
 RAMP_WINDOW_FUTURE_DAYS   = 60     # future-dated commitments still count as "arriving now" up to this far out
 RAMP_MATERIALIZED_PCT     = 0.80   # actual/committed ratio at which the ramp graduates early
 RAMP_CUFT_PER_PE          = 60.0   # PEs → cube when EstimatedCube is unpopulated
@@ -226,6 +244,24 @@ OUTLIER_INBOUND_OUTBOUND_RATIO = 1.2
 # the per-month cap on purpose: the level cap already lets the trend fit
 # see real history; the per-month cap should reflect demand, not stockpile.
 MONTHLY_IN_OUT_RATIO = 2.0
+
+# WRO actuals get full priority over the demand-modelling clamps (2026-10-08,
+# user directive: "Let's give WRO actuals full priority ... that's the
+# reality"). The steady-state lock, MONTHLY_IN_OUT_RATIO and the wind-down
+# dampener all reason FROM OUTBOUND to decide how much inbound is plausible,
+# which is right for inferred (organic) inbound and wrong for a booked WRO —
+# that is not an estimate, it is physical inventory with a date already
+# scheduled into the building. With this on, those clamps still govern the
+# inferred portion but may not cut inbound BELOW what is actually booked, and
+# a booked WRO also overrules the `deadwood` zero-inbound lock (deadwood is
+# inferred from ABSENCE of activity; an open WRO is direct evidence against
+# it). Set False to restore the pre-2026-10-08 behaviour. Measured when
+# introduced: 634 of 1,912 WRO-sourced merchant-months had been trimmed below
+# their booking, plus 3,635 PE of booked WRO sitting on deadwood rows — 3,489
+# of it AMOS SWEETS at ONT-19, a brand-new relocation target with no outbound
+# history. Affects only months that HAVE a booked WRO; everything else is
+# unchanged.
+WRO_ACTUALS_PRIORITY = True
 
 # Outbound-forecast sanity clamp (2026-06). The Analytics-DB unit_forecast_merchant
 # is a DEMAND/sales forecast and runs systematically hot vs fulfilled reality — a
@@ -639,7 +675,16 @@ def load_pipeline_recent_commitments() -> pd.DataFrame:
         df["UserId"] = pd.to_numeric(df["UserId"], errors="coerce").astype("Int64")
         df["committed_PEs"] = pd.to_numeric(df["committed_PEs"], errors="coerce").fillna(0.0)
         df["committed_arrival_date"] = pd.to_datetime(df["committed_arrival_date"], errors="coerce")
-        return df[df["UserId"].notna() & (df["committed_PEs"] > 0)]
+        df = df[df["UserId"].notna() & (df["committed_PEs"] > 0)]
+        if RAMP_COMMITMENT_EXCLUDE_UIDS:
+            drop = df["UserId"].isin(RAMP_COMMITMENT_EXCLUDE_UIDS)
+            if drop.any():
+                for uid, grp in df[drop].groupby("UserId"):
+                    logger.info("  ramp commitment DROPPED for UserId %s: %.0f PE across %d region(s) — %s",
+                                uid, grp["committed_PEs"].sum(), len(grp),
+                                RAMP_COMMITMENT_EXCLUDE_UIDS.get(int(uid), ""))
+                df = df[~drop]
+        return df
     df = _load_or_query("pipeline_recent_commitments", "pipeline_recent_commitments.sql", post_load=_norm)
     logger.info("  pipeline_recent_commitments: %d rows", len(df))
     return df
@@ -2078,13 +2123,32 @@ def build_projections(
         #   "+floor"    — in ≥ out floor raised it
         #   "+capped"   — demand-anchored cap (MONTHLY_IN_OUT_RATIO × out) bound it
         #   "+winddown" — wind-down dampener bound it
+        #   "+wroactual"— a clamp above tried to cut inbound BELOW the booked
+        #                 WRO and was overruled (see WRO_ACTUALS_PRIORITY)
         in_units, out_units, out_source, in_source = {}, {}, {}, {}
         for fm in future_months:
             if bucket == "deadwood":
-                in_units[fm]   = 0.0
+                # A booked WRO overrules the deadwood lock. Deadwood means
+                # ">6mo tenure + zero outbound 90d", which is an inference from
+                # ABSENCE of activity — but an open WRO is physical inventory
+                # with a date on it, which is direct evidence the site is not
+                # dead. Honouring it costs nothing where there is no WRO (the
+                # lock still applies) and matters enormously where there is:
+                # AMOS SWEETS at ONT-19 is bucketed deadwood while carrying
+                # 3,489 PE of booked WRO — 96% of all deadwood WRO on the
+                # network — because it is a brand-new relocation target with no
+                # outbound history yet. Outbound stays 0: the model has no
+                # outbound signal for a site like that, and holding received
+                # inventory is the conservative read for a site being stood up.
+                _dw_wro = wro_lookup.get((uid, fc, fm), 0.0)
+                if WRO_ACTUALS_PRIORITY and _dw_wro > 0:
+                    in_units[fm]   = _dw_wro
+                    in_source[fm]  = "wro"
+                else:
+                    in_units[fm]   = 0.0
+                    in_source[fm]  = "deadwood"
                 out_units[fm]  = 0.0
                 out_source[fm] = "deadwood"
-                in_source[fm]  = "deadwood"
                 continue
 
             pipe = pipeline_lookup.get((uid, fc, fm), 0.0)
@@ -2186,6 +2250,42 @@ def build_projections(
                     if in_units[fm] > in_cap:
                         in_units[fm] = in_cap
                         in_source[fm] = in_source.get(fm, "organic") + "+winddown"
+
+            # ── WRO actuals get full priority (2026-10-08, user directive:
+            # "Let's give WRO actuals full priority ... that's the reality").
+            #
+            # Everything above this point is demand MODELLING — the steady-state
+            # lock, the MONTHLY_IN_OUT_RATIO demand cap and the wind-down
+            # dampener all reason from a merchant's OUTBOUND to decide how much
+            # inbound is plausible. That is the right default for inferred
+            # (organic) inbound. It is the wrong answer for a booked WRO, which
+            # is not a plausibility estimate at all: it is physical inventory
+            # with a date, already scheduled into the building. If the trucks
+            # are coming, the cube arrives whether or not the merchant's
+            # outbound makes it look likely.
+            #
+            # So the clamps keep governing the INFERRED portion, but may not cut
+            # inbound below what is actually booked. Measured on the 2026-10-07
+            # build before this change: 634 of 1,912 WRO-sourced merchant-months
+            # (33%) had been trimmed below their booking — 609 by the demand
+            # cap, 72 by wind-down, 6 by the steady lock.
+            #
+            # This is a FLOOR, not a bypass: a month whose model value already
+            # exceeds the booking is untouched, and the clamps still bound the
+            # excess above it. Only OPEN WROs are in wro_lookup (inbound_wro is
+            # a full-replace open-orders snapshot), so nothing here double-counts
+            # inventory that has already landed.
+            #
+            # The label is rewritten rather than appended to: a suppressing
+            # modifier that got overruled would otherwise misreport the figure
+            # shown, and the whole point of In Source is that it explains the
+            # number next to it.
+            if WRO_ACTUALS_PRIORITY and wro_v > in_units[fm]:
+                in_units[fm] = wro_v
+                _base = in_source.get(fm, "organic").split("+")[0]
+                _kept = [m for m in ("floor",)      # "+floor" only ever RAISES
+                         if f"+{m}" in in_source.get(fm, "")]
+                in_source[fm] = "+".join([_base] + _kept + ["wroactual"])
 
             # ── Outbound: prefer the Analytics-DB unit forecast where it
             # exists (per-(UserId, FC_Id, Month)). Falls back to organic

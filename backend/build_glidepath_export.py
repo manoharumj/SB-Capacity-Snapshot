@@ -194,9 +194,11 @@ def main() -> int:
                 f"against a canonical built after 2026-09-01 (adds live capacity columns)."
             )
 
+    # Site-aware (2026-10-12) — must agree with add_pe_to_amos_overlay and
+    # build_momentum_overlay, or the Fullness sheets contradict the Occ tab.
+    from backend.pe_factors import pe_from_loc_counts
     have = [c for c in PE_FACTOR if c in mm.columns]
-    mm["_pe"] = sum(pd.to_numeric(mm[c], errors="coerce").fillna(0) * PE_FACTOR[c]
-                    for c in have)
+    mm["_pe"] = pe_from_loc_counts(mm, site_col="SiteName", types=have)
 
     present = [m for m in months if m in set(mm["Month"].astype(str))]
     missing = [m for m in months if m not in present]

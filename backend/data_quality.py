@@ -53,10 +53,26 @@ def add_dims_flags(export: pd.DataFrame) -> tuple[pd.DataFrame, int]:
     """Add dims_ratio + dims_suspect to the export frame. Returns (df, n_flagged)."""
     export = export.copy()
     cap = pd.Series(0.0, index=export.index)
+    # Site-aware physical capacity (2026-10-12): ABE-5's BulkPallet locations
+    # are double-pallet sized, so their cu-ft ceiling is 120 not 240. Using the
+    # network figure there inflates the denominator and HIDES real dims
+    # problems at that site. Mirrors pe_factors.PE_FACTOR_SITE_OVERRIDES.
+    from backend.pe_factors import PE_FACTOR_SITE_OVERRIDES, CUFT_PER_PE
+    sites = export["SiteName"].astype(str) if "SiteName" in export.columns else None
     for t, c in TYPE_CUFT_CAP.items():
         col = f"current_{t}"
-        if col in export.columns and c:
-            cap = cap + pd.to_numeric(export[col], errors="coerce").fillna(0.0) * c
+        if col not in export.columns or not c:
+            continue
+        vals = pd.to_numeric(export[col], errors="coerce").fillna(0.0)
+        cap = cap + vals * c
+        if sites is None:
+            continue
+        for site, ov in PE_FACTOR_SITE_OVERRIDES.items():
+            if t not in ov:
+                continue
+            m = sites == site
+            if m.any():
+                cap.loc[m] = cap.loc[m] - vals[m] * c + vals[m] * (ov[t] * CUFT_PER_PE)
     vol = pd.to_numeric(export.get("VolumeStored"), errors="coerce").fillna(0.0)
     ratio = np.where(cap >= MIN_LOC_CUFT, vol / cap.replace(0, np.nan), np.nan)
     export["dims_ratio"] = np.round(ratio, 2)

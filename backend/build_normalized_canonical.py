@@ -84,8 +84,11 @@ def main() -> int:
     scale_cols = [c for c in SCALE_COLS_BASE if c in mm.columns]
     for c in scale_cols:
         mm[c] = pd.to_numeric(mm[c], errors="coerce").fillna(0.0)
-    pe = sum(mm[t] * f for t, f in PE_FACTOR.items() if t in mm.columns)
-    mm["_pe"] = pe
+    # Site-aware PE (2026-10-12) — ABE-5 BulkPallet is 2 PE/loc, not 4.
+    # Must match add_pe_to_amos_overlay's computation or the dashboard and the
+    # export would disagree on the same merchant-site.
+    from backend.pe_factors import pe_from_loc_counts
+    mm["_pe"] = pe_from_loc_counts(mm, site_col="SiteName")
 
     key = ["SiteName", "UserId"]
     piv = mm.pivot_table(index=key, columns="Month", values="_pe", aggfunc="sum", fill_value=0.0)
