@@ -312,6 +312,23 @@ def read_big_sheet(name: str) -> pd.DataFrame:
 
 _PARTIAL_PULL_MIN_RATIO = 0.85   # live pull must retain >=85% of rows it replaces
 
+# How much history each pickle sidecar keeps, in days back from TODAY (not from
+# the frame's own max date — see the prune in write_big_sheet_merge for why that
+# distinction protects unit_forecast_merchant's forward horizon). A sheet absent
+# from this map is never pruned.
+#
+# user_breakdown: the query pulls 14 days and the gastank reads only the LATEST
+# snapshot; /api/user-history is documented as last-14-days. 160 days had
+# accumulated by 2026-10-19 purely because nothing trimmed. 90 covers any
+# WoW/MoM comparison with room to spare.
+#
+# unit_forecast_merchant is deliberately NOT listed yet: it mixes past actuals
+# with the forward forecast and /api/unit-forecast-merchant serves both, so a
+# retention figure for it is a product decision, not a cleanup.
+SIDECAR_RETENTION_DAYS: dict[str, int] = {
+    "user_breakdown": 90,
+}
+
 
 class PartialPullError(ValueError):
     """A live pull looks truncated against what it would overwrite.
@@ -390,6 +407,38 @@ def write_big_sheet_merge(name: str, df_live: pd.DataFrame, key_cols: list,
             df_merged = pd.concat([df_existing, df_live], ignore_index=True)
         else:
             df_merged = df_live
+
+        # RETENTION PRUNE (2026-10-19, user directive). The merge is cumulative
+        # and nothing ever trimmed it, so a sidecar fed by a 14-day query grew
+        # without bound: user_breakdown held 160 distinct dates / 2,309,246 rows
+        # / 260 MB on disk and 578 MB resident, gaining ~14,300 rows a day. Every
+        # refresh then loads that whole frame to merge ~186K new rows into it,
+        # which is where the ~1.3 GB working set during a refresh came from —
+        # the QUERY is small, the merge is not. Left alone it reaches ~5M rows
+        # within a year with merge cost scaling linearly.
+        #
+        # The cut is by DATE, not by row count, and keeps everything from
+        # (today - retention) onward. Keeping the forward side matters:
+        # unit_forecast_merchant carries FUTURE forecast dates, so a naive
+        # "keep the newest N rows" or a window anchored on max(date) would
+        # delete the forecast horizon. Anchoring on today preserves it.
+        #
+        # Only sheets listed in SIDECAR_RETENTION_DAYS are pruned; anything
+        # absent keeps today's unbounded behaviour.
+        _ret = SIDECAR_RETENTION_DAYS.get(name)
+        if _ret and date_col and date_col in df_merged.columns:
+            _cut = (pd.Timestamp.today().normalize()
+                    - pd.Timedelta(days=int(_ret))).strftime("%Y-%m-%d")
+            _before = len(df_merged)
+            _d = pd.to_datetime(df_merged[date_col], errors="coerce")
+            # keep undated rows rather than silently dropping them
+            df_merged = df_merged[_d.isna() | (_d >= _cut)]
+            _dropped = _before - len(df_merged)
+            if _dropped:
+                logger.info("sidecar %s: pruned %d row(s) older than %s "
+                            "(%d-day retention), %d -> %d rows",
+                            name, _dropped, _cut, int(_ret), _before, len(df_merged))
+
         if sort_cols:
             sc = [c for c in sort_cols if c in df_merged.columns]
             if sc:
