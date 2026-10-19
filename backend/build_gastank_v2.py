@@ -331,6 +331,62 @@ VOLUME_CAP_FLOOR_CUFT      = 1000.0
 # 5%/mo compounded over 8 months ≈ 47% growth, matching the ~58% YoY network
 # reality (108k → 171k PE Jan-Dec 2025).
 USE_TREND_SLOPE = True
+
+# ── PROJECTION BOB V3 (2026-10-19) ────────────────────────────────────────
+# Damped, decline-only inbound trend for `established` merchants.
+#
+# WHY. The 6-month linear slope over-projects, badly and always in the same
+# direction. Backtested on merchant_fc_week month-end on-hand across three
+# anchors, fitting 6 months and comparing the projection to what ACTUALLY
+# happened (so only the rule is scored, never the inputs):
+#
+#   window            actual     full slope   flat     x0.5 decline-only
+#   Apr -> Oct 2026   -12.7%      +57.4%     +14.6%        +7.2%
+#   Mar -> Sep 2026    -7.2%      +49.4%      +7.8%        +2.1%
+#   May -> Oct 2026    -8.0%      +40.1%      +8.7%        +3.4%
+#                                 (aggregate error vs actual)
+#
+# Three things that implies, each verified rather than assumed:
+#   1. The established cohort SHRINKS (-7% to -13% per 6 months) in every
+#      window. The slope predicts growth. It has the sign wrong on average.
+#   2. Holding every merchant FLAT beats the model outright (+8-15% vs
+#      +40-57%), and roughly halves per-merchant MAE (32% vs 59%). The
+#      forecast is worse than no forecast.
+#   3. Network growth does NOT come from established merchants growing — it
+#      comes from new business. Separately measured: 45.9% of merchant-sites
+#      decline in any given month, while the network still grows +3.04%/mo.
+#      So suppressing extrapolated growth here does NOT make the network
+#      decline; pipeline / new_lite still supply the real growth.
+#
+# WHAT IT DOES. A positive inbound slope is dropped (merchant holds at level);
+# a negative one is kept at DECLINE_FACTOR of its measured rate. Half-rate
+# rather than full is the deliberate conservative choice: `negative slope only`
+# at full rate scored marginally better on aggregate (+1.5/-1.6/-0.8%) but
+# applies the entire measured decline, which is exactly the "melting merchant"
+# failure INVENTORY_FLOOR_AT_CURRENT exists to prevent — 208 of 1,993
+# merchant-sites (10%, holding 7.1% of PE) extrapolate to <=0 within 8 months
+# at full rate.
+#
+# WHAT IT DOES NOT CHANGE. Output format is identical — same sheets, same
+# columns, same "Gastank GlidePath <date> Floored Reach V3 build.xlsx". This
+# is a projection change, not an export change. Nothing is scaled or anchored
+# to an aggregate, so per-merchant signal is preserved and over-projecting
+# merchants stay individually visible.
+#
+# OPEN, and the reason this ships behind a flag rather than as the default:
+#   - All three backtest windows sit inside the same Q4-2025->2026 period and
+#     overlap. A genuinely independent test needs another year, which
+#     merchant_fc_week's 12-month span cannot provide.
+#   - Seasonality still multiplies the (now damped) slope downstream. Whether
+#     that reintroduces the same growth is untested.
+#   - The backtest scored month-end ON-HAND; this damps the inbound trend,
+#     which drives on-hand but is not identical to it.
+PROJECTION_BOB_V3 = False          # set True (or env PROJECTION_BOB_V3=1) to enable
+PROJECTION_BOB_V3_DECLINE_FACTOR = 0.5
+if os.environ.get("PROJECTION_BOB_V3") == "1":
+    PROJECTION_BOB_V3 = True
+elif os.environ.get("PROJECTION_BOB_V3") == "0":
+    PROJECTION_BOB_V3 = False
 MAX_SLOPE_FRACTION_OF_LEVEL = 0.05
 
 # Cube footprint per location (cu ft / loc). Authoritative source: the CASE
@@ -2100,6 +2156,22 @@ def build_projections(
             # → 1.3^8 = 8× by Dec). Level-only is closer to network reality.
             if not USE_TREND_SLOPE:
                 slope_in, slope_out = 0.0, 0.0
+
+            # PROJECTION BOB V3 (2026-10-19) — damped, decline-only inbound
+            # trend. See PROJECTION_BOB_V3 for the backtest that motivates it.
+            # A POSITIVE inbound slope is dropped entirely (the merchant holds
+            # at its level instead of extrapolating growth that historically
+            # does not arrive); a NEGATIVE one is kept at half rate, so a
+            # genuinely shrinking merchant shrinks but cannot melt to zero.
+            #
+            # slope_out is deliberately UNTOUCHED. Damping outbound would
+            # reduce projected drawdown and push the position UP — the opposite
+            # of the correction — and understating outbound in a capacity model
+            # is the dangerous direction. Only the inbound side, which is what
+            # turns into accumulation, is damped.
+            if PROJECTION_BOB_V3:
+                slope_in = (slope_in * PROJECTION_BOB_V3_DECLINE_FACTOR
+                            if slope_in < 0 else 0.0)
             # Outlier guard on the level — applied BEFORE the slope cap so the
             # slope-cap fraction is computed against the level that actually
             # gets used. Otherwise a high raw level (e.g. Vuori's 16M historical
