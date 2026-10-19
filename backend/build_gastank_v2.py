@@ -226,9 +226,28 @@ MIN_FORECAST_MONTH_COVERAGE = 0.90
 # producing a +2,750 PE step at MDW-14 in Oct 2026 against roughly 147 est
 # pallets of actual booked WRO network-wide. 397632's own commitments (1,500 PE
 # Midwest, 1,200 PE SF) had already expired at 0% materialisation.
+#
+# Reviewed against data/commitment_audit_<date>.xlsx, which lists every active
+# commitment with its JIRA ticket and how much of it has actually arrived. The
+# entries below were dropped on the user's instruction after that review; each
+# carries the ticket so it can be corrected at source in JIRA and then removed
+# from this list. Materialisation figures are as at the 2026-10-12 build.
 RAMP_COMMITMENT_EXCLUDE_UIDS: dict[int, str] = {
     421152: "Truvani — 2,001-PE JIRA ticket 8.9% materialised at 114d (user directive 2026-10-12)",
     397632: "Truvani — same business as 421152; commitments stack across the two UserIds",
+    # --- 2026-10-13 review of commitment_audit_2026-10-12.xlsx ---
+    421758: "Baerskin — SCO-41947 + SCO-39871, 3,500 PE vs 228 actual (6.5%)",
+    419667: "Bartesian US — SCO-39737/36116/37715, 1,660 PE claimed at FOUR sites (5.3%)",
+    417299: "HRBeauty LLC — SCO-41436/41435/41434, 2,000 PE at 2 sites vs 121 actual (6.0%)",
+    424173: "Lichen House (Buffy) — SCO-39873, 2,300 PE vs 95 actual (4.1%)",
+    395014: "Pinter USA Group — SCO-40045 + SCO-34826, 2,020 PE vs 563 actual (27.9%)",
+    414234: "Doxie Warehouse — SCO-34794, 250 PE vs 32 actual (12.9%)",
+    416016: "RMH Enterprises — Salesforce-sourced, 500 PE vs 65 actual (13.1%)",
+    415494: "Aura Luxe Canada — SCO-34741, 300 PE vs 4 actual (1.2%)",
+    420745: "310 Nutrition — Salesforce-sourced, 500 PE vs 170 actual (34.1%)",
+    394653: "Jones Road Beauty UK — SCO-35122, 700 PE vs 184 actual (26.2%)",
+    421562: "DPL Trading — SCO-38857 + SCO-38149, 765 PE vs 126 actual (16.4%)",
+    417313: "Ecofiltro USA — SCO-35295, 69 PE vs 9 actual (13.6%)",
 }
 RAMP_WINDOW_FUTURE_DAYS   = 60     # future-dated commitments still count as "arriving now" up to this far out
 RAMP_MATERIALIZED_PCT     = 0.80   # actual/committed ratio at which the ramp graduates early
