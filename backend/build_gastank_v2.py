@@ -2728,6 +2728,51 @@ def build_projections(
         # queries/inbound_wro.sql -- deliberately not compensated for here.
         cur_locs_total = sum(cur_locs.get(t, 0.0) for t in type_names)
         have_observed_footprint = start_vol > 0 and cur_locs_total > 0
+
+        # ── DIMS-AWARE DIVISOR (2026-10-20, user directive) ────────────────
+        # The allocator turns incremental CUBE into LOCATIONS by dividing by a
+        # type's physical capacity. That assumes recorded cube is physically
+        # sane. Where it is not, the inflation converts straight into phantom
+        # locations, and the worse the dims the worse the explosion:
+        #
+        #   DPL Trading @ PHX-3 records 18,090 cu ft across 13 pallet
+        #   positions -- 1,392 cu ft each against a 60 cu ft ceiling, 23x
+        #   physically impossible. Its cube tripling to 53,947 therefore minted
+        #   (53,947-18,090)/60 = 598 extra pallet positions and took the site
+        #   13 -> 611 PE, with NO booked WRO and NO commitment behind it; the
+        #   whole trajectory was `organic`. Same mechanism as AMOS @ ONT-11.
+        #
+        # Fix: scale the divisor by the merchant-site's own dims ratio when
+        # that ratio exceeds 1. Dividing by what they demonstrably pack per
+        # location cancels the inflation, because the same corrupted quantity
+        # then appears in numerator and denominator. A merchant cannot be
+        # assumed to need MORE locations per cubic foot than they already
+        # demonstrate, so this can only ever REDUCE invented locations.
+        #
+        # This is NOT the proportional-at-observed-density variant that was
+        # built, shipped and rejected in Sept (5x aggregate overshoot) -- that
+        # one was multiplicative. The additive form is untouched; only the
+        # divisor moves. BACKTESTED over 2,805 merchant-sites /
+        # 2026-04-29..2026-10-18 feeding both rules the ACTUAL observed
+        # volumes: touches 272 of 7,167 merchant-site-types (3.8%), MAE
+        # 22.4% -> 22.0%, and +16,801 locations of accuracy on the rows it
+        # touches (396939 @ ONT-1 predicted 2,865 -> 848 against 576 actual;
+        # 410054 @ DFW-11 1,899 -> 128 against 30). Aggregate moves +0.3% ->
+        # -3.6%: the old +0.3% was offsetting errors, not accuracy -- it
+        # over-predicted the dims-broken rows while under-predicting the
+        # typical one (median -4.8%). Removing the over-prediction exposes a
+        # pre-existing median bias it had been masking.
+        # Uses the allocator's OWN capacity table (site-aware via
+        # cube_per_loc_for) rather than data_quality.TYPE_CUFT_CAP, so the
+        # ratio and the divisor it scales are expressed in the same units.
+        # The two tables agree on BulkPallet since 2026-10-12 but still differ
+        # on TallPallet (60 vs 80), and mixing them would silently bias the
+        # multiplier for TallPallet-heavy merchants.
+        _phys_cap = sum(cur_locs.get(t, 0.0) * cube_per_loc_for(_site_nm, t)
+                        for t in type_names)
+        _dims_mult = 1.0
+        if _phys_cap >= 500.0 and start_vol > 0:
+            _dims_mult = max(1.0, start_vol / _phys_cap)
         growth_share = (
             {t: snapshot_cube_per_type[t] / snapshot_total_cube for t in type_names}
             if snapshot_total_cube > 0 else {}
@@ -2751,7 +2796,7 @@ def build_projections(
                 delta = v - start_vol
                 if delta > 0 and growth_share:
                     for t in type_names:
-                        cuft_per_loc = cube_per_loc_for(_site_nm, t)
+                        cuft_per_loc = cube_per_loc_for(_site_nm, t) * _dims_mult
                         if cuft_per_loc <= 0:
                             continue
                         running_locs[t] += (delta * growth_share[t]) / cuft_per_loc
@@ -2768,7 +2813,7 @@ def build_projections(
                 if v > 0:
                     if snapshot_total_cube > 0:
                         for t in type_names:
-                            cuft_per_loc = cube_per_loc_for(_site_nm, t)
+                            cuft_per_loc = cube_per_loc_for(_site_nm, t) * _dims_mult
                             if cuft_per_loc <= 0:
                                 continue
                             running_locs[t] = (v * growth_share[t]) / cuft_per_loc

@@ -261,7 +261,62 @@ def main() -> int:
     print(f"  sites {len(tot)} | Occ rows {len(occ):,} | months {len(present)} ({present[1]}..{present[-1]})")
     print(f"  Total    : Now {n_t:>10,.0f} / cap {c_t:>10,.0f} = {n_t/c_t*100:5.1f}%")
     print(f"  Reachable: Now {n_r:>10,.0f} / cap {c_r:>10,.0f} = {n_r/c_r*100:5.1f}%")
+    _implausibility_report(occ, present)
     return 0
+
+
+# ── IMPLAUSIBILITY REPORT (2026-10-20, user directive) ───────────────────────
+# Every large correction found in Oct 2026 reached a delivered file first and
+# was caught by the capacity team reading a pivot table: Luggical @ ONT-7 at
+# 1,693 PE off 90 booked pallets, DPL Trading @ PHX-3 at 611 PE with no WRO and
+# no commitment, AMOS @ ABE-5 doubling on BulkPallet counted at 4 PE instead of
+# 2. Each was obvious once looked at and invisible in a 60,000-row sheet.
+#
+# This prints the same question a reviewer asks -- "what grew a lot, and what
+# is actually behind it?" -- at the end of every build, so an outlier has to
+# survive the build log before it reaches anyone. It only reads the finished
+# Occ frame, changes nothing, and never blocks the build: a projection can be
+# both surprising and correct, so these are flags to look at, not errors.
+#
+# `In Source` is what makes it cheap: a row growing hard on `organic` is a
+# model opinion, whereas the same growth on `wro`/`pipeline` is sourced.
+_IMPLAUSIBLE_GROWTH_X = 3.0     # peak / Now
+_IMPLAUSIBLE_MIN_NOW_PE = 25.0  # ignore dust
+
+
+def _implausibility_report(occ, months) -> None:
+    import pandas as _pd
+    fwd = [m for m in months if m != "Now"]
+    if not fwd or "In Source" not in occ.columns:
+        return
+    g = occ.pivot_table(index=["SiteName", "CompanyName"], columns="Month",
+                        values="PE", aggfunc="sum")
+    if "Now" not in g.columns:
+        return
+    have = [m for m in fwd if m in g.columns]
+    now, peak = g["Now"], g[have].max(axis=1)
+    src = (occ[occ["Month"].isin(have)]
+           .assign(_s=lambda d: d["In Source"].astype(str))
+           .groupby(["SiteName", "CompanyName"])["_s"]
+           .apply(lambda s: s.str.startswith(("wro", "pipeline")).any()))
+    rep = _pd.DataFrame({"now": now, "peak": peak}).join(src.rename("sourced"))
+    rep["x"] = rep.peak / rep.now.replace(0, float("nan"))
+    rep["added"] = rep.peak - rep.now
+    flag = rep[(rep.now >= _IMPLAUSIBLE_MIN_NOW_PE)
+               & (rep.x >= _IMPLAUSIBLE_GROWTH_X)
+               & (~rep.sourced.fillna(False))].sort_values("added", ascending=False)
+    print(f"\n  [check] merchant-sites growing >={_IMPLAUSIBLE_GROWTH_X:.0f}x on "
+          f"INFERRED inbound only (no WRO, no pipeline): {len(flag)}")
+    if flag.empty:
+        return
+    print(f"  [check] they add {flag.added.sum():,.0f} PE of the "
+          f"{rep.added.clip(lower=0).sum():,.0f} PE total forward growth "
+          f"({100*flag.added.sum()/max(rep.added.clip(lower=0).sum(),1):.0f}%)")
+    for (site, co), r in flag.head(10).iterrows():
+        print(f"      {str(site)[:26]:26s} {str(co)[:24]:24s} "
+              f"{r.now:>7,.0f} -> {r.peak:>8,.0f} PE  ({r.x:4.1f}x)")
+    print("  [check] these are model opinion, not booked demand — verify before "
+          "sharing the file.")
 
 
 if __name__ == "__main__":
