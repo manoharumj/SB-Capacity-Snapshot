@@ -162,6 +162,65 @@ def booked_wro_pe_by_month(
     return out
 
 
+def booked_wro_units_by_month(
+    months: list[str],
+    *,
+    source: pd.DataFrame | None = None,
+) -> dict[tuple[str, int], dict[str, float]]:
+    """(SiteName, UserId) -> {month_label: booked WRO UNITS in that month}.
+
+    Per-month, NOT cumulative, and in units rather than PE — this exists to
+    protect `In Units` from being scaled below what is physically booked.
+
+    WHY (2026-10-20, user directive). The engine gives booked WROs priority
+    over its demand clamps (WRO_ACTUALS_PRIORITY), but
+    normalize_over_projected's 12% cap then multiplies EVERY column in
+    SCALE_BASE — which includes "In Units" — by the cap factor. So inbound the
+    engine had just pinned to a real booking was being scaled away downstream,
+    while the row kept its `+wroactual` label and still claimed the WRO had
+    won. Measured on the 2026-10-20 build: `wro+wroactual` rows projected
+    17.86M units against 18.19M booked, with individual rows far worse (Oasis
+    @ ABE-4 Nov 49,065 vs 114,880 booked; ZIMA Dental @ ABE-1 Dec 173,616 vs
+    271,256). All three worst offenders were cap-flagged at exactly those
+    sites.
+
+    Deliberately NOT cumulative: the cap scales a single month's row, so the
+    restoration has to be month-matched. Cumulative would let an earlier
+    month's booking prop up a later one.
+    """
+    try:
+        df = source if source is not None else pd.read_excel(
+            EXCEL_FILE, sheet_name="inbound_wro"
+        )
+    except Exception:
+        return {}
+
+    need = {"Date", "SiteName", "UserId", "Inbound_Units"}
+    if df is None or df.empty or not need <= set(df.columns):
+        return {}
+
+    df = df.loc[:, ["Date", "SiteName", "UserId", "Inbound_Units"]].copy()
+    df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+    df["UserId"] = pd.to_numeric(df["UserId"], errors="coerce")
+    df["Inbound_Units"] = pd.to_numeric(df["Inbound_Units"], errors="coerce")
+    df = df.dropna(subset=["Date", "SiteName", "UserId", "Inbound_Units"])
+    df = df[df["Inbound_Units"] > 0]
+    if df.empty:
+        return {}
+
+    wanted = {m for m in months if m != "Now"}
+    df["_m"] = df["Date"].dt.strftime("%b %Y")
+    df = df[df["_m"].isin(wanted)]
+    if df.empty:
+        return {}
+
+    g = df.groupby(["SiteName", "UserId", "_m"], as_index=False)["Inbound_Units"].sum()
+    out: dict[tuple[str, int], dict[str, float]] = {}
+    for (site, uid), part in g.groupby(["SiteName", "UserId"], sort=False):
+        out[(str(site), int(uid))] = dict(zip(part["_m"], part["Inbound_Units"]))
+    return out
+
+
 def wro_floor(
     cum_by_month: dict[str, float] | None,
     month: str,

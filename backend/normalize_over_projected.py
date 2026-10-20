@@ -201,6 +201,46 @@ print(f"Booked-WRO floor: {_wro_released} of {len(flag)} flagged rows released "
       f"above the plain 12% ladder ({len(_wro_cum):,} merchant-sites carry open WROs)")
 
 # Recompute Δ PE for affected rows
+# ── RESTORE BOOKED INBOUND AFTER THE CAP (2026-10-20, user directive) ───────
+# The cap scales EVERY column in SCALE_BASE by its factor, and SCALE_BASE
+# includes "In Units". So inbound the engine had deliberately pinned to a
+# booked WRO (WRO_ACTUALS_PRIORITY) was being scaled away here, while the row
+# kept its `+wroactual` label and still claimed the booking had won. That is
+# the worst combination: the number is wrong AND the provenance column says it
+# is right.
+#
+# The cap's job is to bound the POSITION (PE / cube), not to rewrite observed
+# inbound. So the position stays capped exactly as before and only `In Units`
+# is restored, to at least what is physically booked for that same month.
+# Month-matched, never cumulative — an earlier month's booking must not prop
+# up a later one.
+#
+# Rows held flat by MANUAL_FLAT_UIDS are left alone: flatten_flagged sets
+# In Units = Out Units by explicit user directive, and that overrides this.
+# Their label is corrected instead, below.
+from backend.wro_commitment import booked_wro_units_by_month as _bk_units
+_booked_u = _bk_units(MONTHS)
+_restored = _restored_units = 0
+if _booked_u and "In Units" in mm.columns:
+    _uid_i = pd.to_numeric(mm["UserId"], errors="coerce")
+    for _i in mm.index:
+        _u = _uid_i.at[_i]
+        if pd.isna(_u):
+            continue
+        _bk = _booked_u.get((str(mm.at[_i, "SiteName"]), int(_u)))
+        if not _bk:
+            continue
+        _want = float(_bk.get(str(mm.at[_i, "Month"]), 0.0))
+        if _want <= 0:
+            continue
+        _have = float(pd.to_numeric(mm.at[_i, "In Units"], errors="coerce") or 0.0)
+        if _have < _want - 0.5:
+            mm.at[_i, "In Units"] = _want
+            _restored += 1
+            _restored_units += _want - _have
+print(f"Booked-inbound restore: {_restored} row(s) had In Units scaled below "
+      f"their booked WRO by the cap; restored {_restored_units:,.0f} units")
+
 print("Recomputing Δ PE...", flush=True)
 mm["_o"] = mm["Month"].map({m: i for i, m in enumerate(MONTHS)})
 mm = mm.sort_values(["UserId","SiteName","_o"]).reset_index(drop=True)
@@ -214,6 +254,33 @@ from backend.manual_overrides import flatten_flagged, MANUAL_FLAT_UIDS
 mm, _n_flat = flatten_flagged(mm)
 if _n_flat:
     print(f"manual flat overrides: {_n_flat} rows pinned at Now (uids: {sorted(MANUAL_FLAT_UIDS)})", flush=True)
+
+# ── LABEL TRUTH (2026-10-20) ────────────────────────────────────────────────
+# `In Source` is only useful if it explains the number beside it. A row whose
+# inbound ends BELOW its booked WRO must not keep claiming `+wroactual` — that
+# modifier means "a clamp tried to cut below the booking and was overruled",
+# which is precisely what did NOT happen. This runs after flatten_flagged so
+# manual-flat rows (In Units deliberately set to Out Units) are caught too.
+if _booked_u and {"In Units", "In Source"} <= set(mm.columns):
+    _uid_i = pd.to_numeric(mm["UserId"], errors="coerce")
+    _fixed = 0
+    for _i in mm.index:
+        _src = str(mm.at[_i, "In Source"] or "")
+        if "wroactual" not in _src:
+            continue
+        _u = _uid_i.at[_i]
+        if pd.isna(_u):
+            continue
+        _bk = _booked_u.get((str(mm.at[_i, "SiteName"]), int(_u))) or {}
+        _want = float(_bk.get(str(mm.at[_i, "Month"]), 0.0))
+        _have = float(pd.to_numeric(mm.at[_i, "In Units"], errors="coerce") or 0.0)
+        if _want > 0 and _have < _want - 0.5:
+            # keep the base source, drop the claim the booking survived
+            mm.at[_i, "In Source"] = _src.replace("+wroactual", "") or "wro"
+            _fixed += 1
+    if _fixed:
+        print(f"label truth: dropped '+wroactual' from {_fixed} row(s) whose "
+              f"inbound still sits below the booked WRO")
 
 # Merchant-supplied forecast pinning (Out Source = "MerchForecast") — stock
 # pinned to the merchant's own on-hand plan; see backend/merchant_forecast.py.
