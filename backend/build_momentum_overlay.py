@@ -89,6 +89,51 @@ pe_p = g.pivot_table(index=key, columns="Month", values="pe", fill_value=0.0).re
 vol_p = g.pivot_table(index=key, columns="Month", values="vol", fill_value=0.0).reindex(columns=MONTHS, fill_value=0.0)
 meta = mm.groupby(key).agg(CompanyName=("CompanyName", "first"), bucket=("bucket", "first"),
                            manual_flat=("manual_flat", "max") if "manual_flat" in mm.columns else ("bucket", "size"))
+
+# ── PHYSICAL cu-ft per PE, from the merchant's location-type MIX ────────────
+# (2026-10-19, user directive, Luggical LLC @ ONT-7.)
+#
+# Both lift loops below converted volume to PE with `now_vol / now_pe` — the
+# merchant's OBSERVED density. That is invalid whenever their locations are
+# part-empty, because it treats "how full their pallets happen to be today" as
+# the rate at which future cube consumes locations. Luggical occupies 8 pallet
+# positions holding 22.68 cu ft between them (~95% empty), giving 2.835 cu ft
+# per PE; dividing a 4,800 cu ft projection by that produced 1,693 PE against
+# the model's 87.6 — a 19.3x inflation of a merchant whose entire booked
+# inbound is 2,281 cu ft (38 PE).
+#
+# The physical figure is what a location can HOLD, not what is in it: sum the
+# merchant's occupied locations at each type's nominal cu-ft capacity, divide
+# by the same locations' PE. For Luggical's 8 Pallette positions that is
+# 8x60 / 8x1.0 = 60.0 cu ft/PE, so 4,800 -> 80 PE and the model's 87.6 stands.
+#
+# Falls back to CUFT_PER_PE (60) when the mix is unknown, and NEVER returns
+# less than MIN_PHYS_CUFT_PER_PE — a conversion rate below that is the
+# part-empty artefact this exists to stop.
+from backend.pe_factors import PE_FACTOR as _PEF, CUFT_PER_PE as _CUFT_PE
+from backend.build_gastank_v2 import cube_per_loc_for as _cube_per_loc
+
+MIN_PHYS_CUFT_PER_PE = 10.0
+
+_now_rows = mm[mm["Month"] == "Now"]
+_phys = {}
+for _k, _r in _now_rows.groupby(key):
+    _site = _k[1]
+    _cap = _pe = 0.0
+    for _t in _PEF:
+        if _t not in _r.columns:
+            continue
+        _n = float(pd.to_numeric(_r[_t], errors="coerce").fillna(0.0).sum())
+        if _n <= 0:
+            continue
+        _cap += _n * _cube_per_loc(_site, _t)
+        _pe  += _n * _PEF[_t]
+    _phys[_k] = max(_cap / _pe, MIN_PHYS_CUFT_PER_PE) if _pe > 0 else _CUFT_PE
+
+
+def phys_cuft_per_pe(k) -> float:
+    """Nominal cu ft per PE for this merchant-site's location mix."""
+    return float(_phys.get(k, _CUFT_PE))
 # Plan-pinned merchants (Out Source = "MerchForecast") are excluded from both
 # lift bases — the merchant's own plan supersedes model-derived momentum.
 meta["merch_forecast"] = (mm.groupby(key)["merch_forecast"].max()
@@ -123,7 +168,8 @@ for (uid, site), grp in wk.groupby(["UserId", "SiteName"]):
     now_vol, now_pe = vol_p.loc[k, "Now"], pe_p.loc[k, "Now"]
     if now_vol <= 0 or now_pe <= 0:
         continue
-    cuft_per_pe = now_vol / now_pe
+    # PHYSICAL conversion, not observed density — see phys_cuft_per_pe().
+    cuft_per_pe = phys_cuft_per_pe(k)
 
     mom_vol, prev = [], now_vol
     added = 0.0
@@ -136,7 +182,11 @@ for (uid, site), grp in wk.groupby(["UserId", "SiteName"]):
     model_pe = [pe_p.loc[k, mo] for mo in FWD]
     model_vol = [vol_p.loc[k, mo] for mo in FWD]
     final_vol = [max(a, b) for a, b in zip(model_vol, mom_vol)]
-    final_pe = [max(mp, fv / cuft_per_pe) for mp, fv in zip(model_pe, final_vol)]
+    # Convert only the volume ADDED above the model. final_vol == model_vol
+    # whenever momentum does not exceed the model, and re-converting the
+    # model's own volume through any density double-counts it.
+    final_pe = [mp if fv <= mv + 1e-6 else mp + (fv - mv) / cuft_per_pe
+                for mp, mv, fv in zip(model_pe, model_vol, final_vol)]
     lift_feb = final_pe[-1] - model_pe[-1]
     if lift_feb < 1.0:
         continue
@@ -189,7 +239,10 @@ for (uid, site), grp in wk.groupby(["UserId", "SiteName"]):
     if now_vol <= 0 or now_pe <= 0:
         continue
     out_rate = grp.sort_values("WeekStart").tail(13)["Outbound_Cube_Total"].sum() / 3.0
-    cuft_per_pe = now_vol / now_pe
+    # WRO cube is MEASURED (inbound_wro is cube-native), so convert it at
+    # physical location capacity rather than back-deriving through how full
+    # this merchant's locations happen to be today.
+    cuft_per_pe = phys_cuft_per_pe(k)
 
     mom_vol, run = [], now_vol
     for mo in FWD:
@@ -199,7 +252,11 @@ for (uid, site), grp in wk.groupby(["UserId", "SiteName"]):
     model_pe = [pe_p.loc[k, mo] for mo in FWD]
     model_vol = [vol_p.loc[k, mo] for mo in FWD]
     final_vol = [max(a, b) for a, b in zip(model_vol, mom_vol)]
-    final_pe = [max(mp, fv / cuft_per_pe) for mp, fv in zip(model_pe, final_vol)]
+    # Convert only the volume ADDED above the model. final_vol == model_vol
+    # whenever momentum does not exceed the model, and re-converting the
+    # model's own volume through any density double-counts it.
+    final_pe = [mp if fv <= mv + 1e-6 else mp + (fv - mv) / cuft_per_pe
+                for mp, mv, fv in zip(model_pe, model_vol, final_vol)]
     lift_feb = final_pe[-1] - model_pe[-1]
     lift_peak = max(f - m_ for f, m_ in zip(final_pe, model_pe))
     if lift_peak < 1.0:
