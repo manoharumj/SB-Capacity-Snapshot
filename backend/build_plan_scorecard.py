@@ -33,17 +33,17 @@ from pathlib import Path
 import pandas as pd
 
 from backend.merchant_forecast import load_plan, PE_FACTOR, PE_CUFT
+from backend.pe_factors import pe_factor_series, pe_from_loc_counts
 
 DATA = Path(__file__).resolve().parent.parent / "data"
 OUT = DATA / "merchant_plan_scorecard.xlsx"
 
 
 def _pe_from_types(df: pd.DataFrame, type_col: str, count_col: str) -> float:
-    pe = 0.0
-    for _, r in df.iterrows():
-        f = PE_FACTOR.get(str(r[type_col]), 0.0)
-        pe += float(r[count_col]) * f
-    return pe
+    # site-aware — ABE-5 BulkPallet is 2 PE/loc, not the network 4
+    fac = pe_factor_series(df.get("SiteName"), df[type_col])
+    return float((pd.to_numeric(df[count_col], errors="coerce").fillna(0.0)
+                  * fac).sum())
 
 
 def main() -> int:
@@ -66,8 +66,7 @@ def main() -> int:
     # model: raw canonical PE trajectory for covered pairs (pre-normalization)
     mm = pd.read_excel(DATA / "gastank_v2.xlsx", sheet_name="merchant_mom")
     pe_cols = [t for t in PE_FACTOR if t in mm.columns]
-    mm["_pe"] = sum(pd.to_numeric(mm[t], errors="coerce").fillna(0) * PE_FACTOR[t]
-                    for t in pe_cols)
+    mm["_pe"] = pe_from_loc_counts(mm, site_col="SiteName", types=pe_cols)
     name_hit_mm = mm["CompanyName"].astype(str).str.contains(rx, na=False)
 
     cur_p = pd.Period(pd.Timestamp.today(), freq="M")

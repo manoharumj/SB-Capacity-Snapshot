@@ -66,10 +66,11 @@ def dims_ratio_series(export: pd.DataFrame) -> pd.Series:
     inflates the denominator and HIDES real dims problems at that site.
     Mirrors pe_factors.PE_FACTOR_SITE_OVERRIDES.
     """
-    from backend.pe_factors import PE_FACTOR_SITE_OVERRIDES, CUFT_PER_PE
+    from backend.pe_factors import (PE_FACTOR_SITE_OVERRIDES, CUFT_PER_PE,
+                                    site_key)
 
     cap = pd.Series(0.0, index=export.index)
-    sites = export["SiteName"].astype(str) if "SiteName" in export.columns else None
+    sites = export["SiteName"].map(site_key) if "SiteName" in export.columns else None
     for t, c in TYPE_CUFT_CAP.items():
         col = f"current_{t}"
         if col not in export.columns or not c:

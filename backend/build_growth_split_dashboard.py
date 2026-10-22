@@ -38,9 +38,7 @@ from backend.gastank_window import month_labels, describe
 # Derived from GASTANK_TODAY, not hardcoded — see backend/gastank_window.py.
 MONTHS = month_labels()
 print(describe(), flush=True)
-PE_FACTOR = {"Bin": 1/36, "Pallette": 1.0, "Shelf": 1/10.5, "HalfPallet": 0.5,
-             "DoublePallet": 2.0, "RingBin": 1/36, "ShoeShelf": 1/10.5,
-             "TallPallet": 2.0, "BulkPallet": 4.0, "DrawerBinS": 1/36, "DrawerBinL": 1/36}
+from backend.pe_factors import PE_FACTOR, pe_factor_for  # single source of truth — do not redeclare
 BUCKET_TO_BAND = {"established": "Existing", "new_lite": "New",
                   "pipeline_only": "New", "deadwood": "Dormant"}
 BANDS = ["Existing", "New", "Dormant"]
@@ -75,8 +73,17 @@ for _, r in uni.iterrows():
     }
 
 # Ceiling: TotalLocations x current PE/loc (density at status quo)
+#
+# SITE-AWARE since 2026-10-22. A "BulkPallet" at ABE-5 is physically a DOUBLE
+# pallet (2 PE), not the network's 4 — and ABE-5 holds 4,704 occupied
+# BulkPallet locations, so the flat factor doubled its ceiling: 18,874 PE
+# against a true 9,466, while the GlidePath export (already site-aware) showed
+# 9,466 and a live capacity of 14,776. Same error class as the allocator
+# divisor — a NAME treated as a physical quantity.
 def _ceiling(row):
-    occ_pe = sum(float(row.get(f"current_{t}", 0) or 0) * PE_FACTOR.get(t, 0) for t in PE_FACTOR)
+    site = row.get("SiteName")
+    occ_pe = sum(float(row.get(f"current_{t}", 0) or 0) * pe_factor_for(site, t)
+                 for t in PE_FACTOR)
     occ_loc = sum(float(row.get(f"current_{t}", 0) or 0) for t in PE_FACTOR)
     if occ_loc <= 0: return 0.0
     return float(row["TotalLocations"]) * (occ_pe / occ_loc)

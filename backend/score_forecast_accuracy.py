@@ -50,15 +50,10 @@ import pandas as pd
 
 DATA = Path(__file__).resolve().parent.parent / "data"
 
-# PE per occupied location. Mirrors build_gastank_v2/v3 PE_FACTOR — the
-# zero-factor DIM_PackageType types (TallPallet/BulkPallet/DrawerBin*) carry
-# the documented overrides, NOT the raw dimension value.
-PE_FACTOR = {
-    "N/A": 0.0, "Bin": 1 / 36.0, "Pallette": 1.0, "Shelf": 1 / 10.5,
-    "HalfPallet": 0.5, "DoublePallet": 2.0, "RingBin": 1 / 36.0,
-    "ShoeShelf": 1 / 10.5, "TallPallet": 2.0, "BulkPallet": 4.0,
-    "DrawerBinS": 1 / 36.0, "DrawerBinL": 1 / 36.0,
-}
+# PE per occupied location — single source of truth in backend/pe_factors.py
+# (includes the overrides for the zero-factor DIM_PackageType types).
+from backend.pe_factors import (PE_FACTOR, pe_factor_series,  # noqa: F401
+                                pe_from_loc_counts)
 
 # Suppression thresholds — match the Replit export so numbers are comparable.
 MERCHANT_MIN_MISS = 50.0
@@ -95,12 +90,119 @@ def load_actuals(actuals_date: str | None) -> tuple[pd.DataFrame, str]:
     pkg = pd.read_pickle(DATA / ".gastank_v2_cache" / "dim_packagetype.pkl")
     tname = pkg.set_index("TypeId")["TypeName"]
     cur["TypeName"] = cur["TypeId"].map(tname)
-    cur["_pe"] = (cur["TypeName"].map(PE_FACTOR).fillna(0.0)
+    # site-aware: a BulkPallet at ABE-5 is 2 PE/loc, not the network 4
+    cur["_pe"] = (pe_factor_series(cur.get("SiteName"), cur["TypeName"])
                   * pd.to_numeric(cur["loc_count"], errors="coerce").fillna(0.0))
 
     act = (cur.groupby(["SiteName", "UserId"], dropna=False)["_pe"].sum()
               .reset_index().rename(columns={"_pe": "actual_pe"}))
     return act, str(snap.date())
+
+
+def intra_month_curve() -> pd.Series:
+    """Mean share of a month's END-OF-MONTH network PE that was already on the
+    floor at each day-of-month, measured over COMPLETE months only.
+
+    WHY THIS EXISTS. A projection for month M is END-of-month state. Scoring it
+    against a mid-month actual is not like-for-like: the network is still
+    building. The distortion is not small and it is not noise — it is
+    proportional to whatever growth the model projects, which makes a
+    mid-month `bias` figure read back the model's own growth assumption with a
+    minus sign rather than measuring error. Observed 2026-09-14: Europe
+    projected +17.2% and scored −17.2%; UK +21.4% / −21.4%; Southeast
+    +15.3% / −15.3%. Three for three to a tenth of a point.
+
+    Dividing a day-D actual by curve[D] estimates where that month will close,
+    making the comparison like-for-like.
+
+    LIMITS, stated plainly:
+      - One NETWORK-level curve applied to every site/merchant. Sites ramp at
+        different rates; a per-site curve would be far noisier with the history
+        available, so this trades bias for variance deliberately.
+      - Built from however many complete months `user_breakdown` holds (it
+        accumulates from ~2026-04). With ~4 complete months this is indicative,
+        not precise, and it carries whatever seasonality those months had.
+      - Correct fix remains: score month M after M closes. This is the
+        second-best option for when you can't wait.
+    """
+    ub = pd.read_pickle(DATA / "cache" / "user_breakdown.pkl")
+    ub["weekstart"] = pd.to_datetime(ub["weekstart"], errors="coerce")
+    ub = ub.dropna(subset=["weekstart"])
+
+    pkg = pd.read_pickle(DATA / ".gastank_v2_cache" / "dim_packagetype.pkl")
+    tname = pkg.set_index("TypeId")["TypeName"]
+    ub["_pe"] = (pe_factor_series(ub.get("SiteName"), ub["TypeId"].map(tname))
+                 * pd.to_numeric(ub["loc_count"], errors="coerce").fillna(0.0))
+
+    daily = ub.groupby("weekstart")["_pe"].sum().sort_index()
+    df = daily.to_frame("pe")
+    df["ym"] = df.index.to_period("M")
+    df["dom"] = df.index.day
+
+    # complete months only: the month's last calendar day must be present
+    keep = []
+    for ym, g in df.groupby("ym"):
+        if g["dom"].max() >= ym.days_in_month:
+            keep.append(ym)
+    if not keep:
+        return pd.Series(dtype=float)
+
+    fracs = []
+    for ym in keep:
+        g = df[df["ym"] == ym]
+        eom = float(g.loc[g["dom"] == g["dom"].max(), "pe"].iloc[0])
+        if eom <= 0:
+            continue
+        fracs.append(g.set_index("dom")["pe"] / eom)
+    if not fracs:
+        return pd.Series(dtype=float)
+
+    curve = pd.concat(fracs, axis=1).mean(axis=1).sort_index()
+    curve.attrs["months_used"] = [str(m) for m in keep]
+    return curve
+
+
+def baseline_projection(kind: str, as_of: str, drift_days: int = 60) -> pd.DataFrame:
+    """Naive projections built ONLY from information available at `as_of`.
+
+    Without a naive bar, a bias number is uninterpretable — "−15%" could be
+    excellent or actively harmful and there is no way to tell. These are the
+    bar the engine has to clear to justify its ~10 tuned constants.
+
+      persistence  next month = this month. The classic hard-to-beat baseline
+                   for a slow-moving stock series.
+      drift        persistence scaled by the network's own trailing growth rate
+                   over `drift_days`. Fairer than flat persistence when the
+                   network is genuinely growing (~+4%/mo as of 2026-09), so it
+                   is the tougher bar of the two.
+
+    No lookahead: both read the snapshot at `as_of` and nothing later.
+    """
+    act, snap = load_actuals(as_of)
+    proj = act.rename(columns={"actual_pe": "projected_pe"}).copy()
+    proj["merchant_name"] = None
+    proj["bucket"] = f"baseline:{kind}"
+
+    if kind == "persistence":
+        return proj, snap, 1.0
+
+    if kind == "drift":
+        prior_ts = pd.Timestamp(snap) - pd.Timedelta(days=drift_days)
+        prior, prior_snap = load_actuals(str(prior_ts.date()))
+        now_tot = float(act["actual_pe"].sum())
+        was_tot = float(prior["actual_pe"].sum())
+        if was_tot <= 0:
+            raise SystemExit("drift baseline: prior-period actual is zero")
+        days = (pd.Timestamp(snap) - pd.Timestamp(prior_snap)).days or drift_days
+        daily_g = (now_tot / was_tot) ** (1.0 / days)
+        g = daily_g ** 30  # one month forward
+        proj["projected_pe"] = proj["projected_pe"] * g
+        print(f"  drift baseline: {prior_snap} -> {snap} ({days}d) "
+              f"= {(now_tot/was_tot - 1)*100:+.2f}% => +{(g-1)*100:.2f}%/mo applied",
+              flush=True)
+        return proj, snap, g
+
+    raise SystemExit(f"unknown baseline kind {kind!r} (use persistence or drift)")
 
 
 def load_projection(path: Path, target_month_label: str) -> pd.DataFrame:
@@ -109,8 +211,7 @@ def load_projection(path: Path, target_month_label: str) -> pd.DataFrame:
     have = [c for c in PE_FACTOR if c in mm.columns]
     if not have:
         raise SystemExit(f"{path.name}: no loc-type columns found in merchant_mom")
-    mm["_pe"] = sum(pd.to_numeric(mm[c], errors="coerce").fillna(0.0) * PE_FACTOR[c]
-                    for c in have)
+    mm["_pe"] = pe_from_loc_counts(mm, site_col="SiteName", types=have)
     sel = mm[mm["Month"].astype(str) == target_month_label]
     if sel.empty:
         months = list(pd.unique(mm["Month"].astype(str)))
@@ -209,6 +310,18 @@ def main() -> int:
                     help="score against the latest snapshot <= this date (default: latest available)")
     ap.add_argument("--drop", action="append", default=[],
                     help="engine=path; repeatable. Default: today's v2 + v3 momentum twins")
+    ap.add_argument("--adjust-to-month-end", action="store_true",
+                    help="scale a mid-month actual up to its estimated month-end "
+                         "close using the observed intra-month accumulation curve, "
+                         "so an end-of-month projection is compared like-for-like")
+    ap.add_argument("--baseline", default=None,
+                    help="comma list of naive baselines to score alongside: "
+                         "persistence,drift. Without a baseline a bias figure "
+                         "has no bar to clear and is uninterpretable")
+    ap.add_argument("--baseline-as-of", default=None,
+                    help="snapshot the baselines may use (default: the drop's "
+                         "build date, else --actuals-date minus one month). Must "
+                         "predate the target month or the baseline sees the future")
     args = ap.parse_args()
 
     tm = pd.Period(args.target_month, freq="M")
@@ -233,11 +346,42 @@ def main() -> int:
     act, snap = load_actuals(args.actuals_date)
     day = pd.Timestamp(snap).day
     eom = pd.Timestamp(snap).days_in_month
+    is_month_end = day >= eom - 2
     print(f"target month : {label}")
     print(f"actuals snap : {snap}  (day {day} of {eom}"
-          f"{' — MID-MONTH, end-of-month projections will read high' if day < eom - 2 else ' — month-end'})")
+          f"{'' if is_month_end else ' — MID-MONTH'})")
+
+    # ── Like-for-like scoring window ────────────────────────────────────────
+    adj = 1.0
+    if not is_month_end:
+        curve = intra_month_curve()
+        frac = float(curve.get(day, np.nan)) if len(curve) else np.nan
+        if args.adjust_to_month_end:
+            if not (frac == frac) or frac <= 0:
+                raise SystemExit(
+                    f"--adjust-to-month-end: no intra-month factor for day {day} "
+                    f"(curve covers days {list(curve.index)[:1]}..{list(curve.index)[-1:]} "
+                    f"from months {curve.attrs.get('months_used')})")
+            adj = 1.0 / frac
+            act = act.copy()
+            act["actual_pe"] = act["actual_pe"] * adj
+            print(f"             day-{day} actual is ~{frac*100:.1f}% of a typical "
+                  f"month's close (from complete months "
+                  f"{', '.join(curve.attrs.get('months_used', []))}) "
+                  f"-> scaled x{adj:.4f} to estimate month-end")
+        else:
+            print("  !! SCORING WINDOW MISMATCH — a projection for this month is "
+                  "END-of-month state, the actual is mid-month.")
+            if frac == frac and frac > 0:
+                print(f"  !! day-{day} typically holds only ~{frac*100:.1f}% of the "
+                      f"month's close, so expect bias ~{(frac-1)*100:+.0f}pt from "
+                      f"timing ALONE, independent of model quality.")
+            print("  !! Re-run with --adjust-to-month-end, or score after the "
+                  "month closes. Treat the numbers below as not interpretable.")
+
     print(f"actual total : {act['actual_pe'].sum():,.0f} PE across "
-          f"{act['SiteName'].nunique()} sites / {len(act):,} merchant-sites")
+          f"{act['SiteName'].nunique()} sites / {len(act):,} merchant-sites"
+          f"{' (month-end estimate)' if adj != 1.0 else ''}")
 
     out = []
     for eng, path in drops.items():
@@ -250,13 +394,45 @@ def main() -> int:
         sc["target_month"] = args.target_month
         sc["actuals_date"] = snap
         sc["actuals_day_of_month"] = day
-        sc["actuals_is_month_end"] = day >= eom - 2
+        sc["actuals_is_month_end"] = is_month_end
+        sc["actuals_adjust_factor"] = round(adj, 4)
+        sc["scoring_like_for_like"] = bool(is_month_end or adj != 1.0)
         sc["drop_file"] = path.name
         out.append(sc)
         n = sc[sc["level"] == "network"].iloc[0]
-        print(f"  {eng:<4} projected {n['projected_pe']:>10,.0f}  actual {n['actual_pe']:>10,.0f}  "
+        print(f"  {eng:<12} projected {n['projected_pe']:>10,.0f}  actual {n['actual_pe']:>10,.0f}  "
               f"bias {n['bias_pct']:>+7.2f}%  median site |err| {n['median_site_abs_pct']:>5.1f}%  "
               f"within5% {n['sites_within_5pct']}/{n['total_sites']}")
+
+    # ── Naive baselines — the bar the engine has to clear ───────────────────
+    if args.baseline:
+        as_of = args.baseline_as_of
+        if not as_of:
+            # default: one month before the target month starts, so the
+            # baseline only sees data a real forecaster would have had
+            as_of = str((pd.Period(args.target_month, freq="M").to_timestamp()
+                         - pd.Timedelta(days=1)).date())
+        if pd.Timestamp(as_of) >= pd.Period(args.target_month, freq="M").to_timestamp(how="end"):
+            raise SystemExit(f"--baseline-as-of {as_of} is inside/after the target "
+                             f"month — the baseline would see the future")
+        print(f"\nbaselines as-of {as_of} (no lookahead):")
+        regions = site_region_map(next(iter(drops.values())))
+        for kind in [k.strip() for k in args.baseline.split(",") if k.strip()]:
+            bproj, bsnap, _g = baseline_projection(kind, as_of)
+            sc = score(f"baseline:{kind}", bproj, act, regions)
+            sc["target_month"] = args.target_month
+            sc["actuals_date"] = snap
+            sc["actuals_day_of_month"] = day
+            sc["actuals_is_month_end"] = is_month_end
+            sc["actuals_adjust_factor"] = round(adj, 4)
+            sc["scoring_like_for_like"] = bool(is_month_end or adj != 1.0)
+            sc["drop_file"] = f"baseline:{kind}@{bsnap}"
+            out.append(sc)
+            n = sc[sc["level"] == "network"].iloc[0]
+            print(f"  {('base:'+kind):<12} projected {n['projected_pe']:>10,.0f}  "
+                  f"actual {n['actual_pe']:>10,.0f}  bias {n['bias_pct']:>+7.2f}%  "
+                  f"median site |err| {n['median_site_abs_pct']:>5.1f}%  "
+                  f"within5% {n['sites_within_5pct']}/{n['total_sites']}")
 
     if not out:
         raise SystemExit("nothing scored")

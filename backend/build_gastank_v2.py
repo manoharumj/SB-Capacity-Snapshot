@@ -442,9 +442,10 @@ def cube_per_loc_for(site_name, type_name: str) -> float:
     Without this the allocator would keep minting ABE-5 locations at the
     network rate while PE counted them at half value.
     """
-    from backend.pe_factors import PE_FACTOR_SITE_OVERRIDES, CUFT_PER_PE
+    from backend.pe_factors import (PE_FACTOR_SITE_OVERRIDES, CUFT_PER_PE,
+                                    site_key)
     if site_name:
-        ov = PE_FACTOR_SITE_OVERRIDES.get(str(site_name))
+        ov = PE_FACTOR_SITE_OVERRIDES.get(site_key(site_name))
         if ov and type_name in ov:
             return ov[type_name] * CUFT_PER_PE
     return CUBE_PER_LOC_BY_TYPE.get(type_name, DEFAULT_CUBE_PER_LOC)

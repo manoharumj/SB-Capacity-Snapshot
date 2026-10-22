@@ -35,18 +35,11 @@ def f(v, d=0.0):
 
 # PE per location type — MIRRORS network_planner.PE_FACTORS (the glide-path /
 # normalized-file method): PE = Σ(location_count × factor). These are the
-# RECIPROCALS of dim_packagetype.PEConversionFactor (which is locations-per-PE:
-# Bin=36, Shelf=10.5), with hardcoded overrides for the zero-factor types
-# (TallPallet=2, BulkPallet=4). Multiplying by the raw PEConversionFactor
-# instead inflates PE ~300× (Bin 36 vs the correct 1/36) — the earlier bug.
-PE_FACTORS = {
-    "N/A": 0.0, "Bin": 1/36.0, "Pallette": 1.0, "Shelf": 1/10.5,
-    "HalfPallet": 0.5, "DoublePallet": 2.0, "RingBin": 1/36.0,
-    "ShoeShelf": 1/10.5, "TallPallet": 2.0, "BulkPallet": 4.0,
-    "DrawerBinS": 1/36.0, "DrawerBinL": 1/36.0,
-}
+from backend.pe_factors import PE_FACTORS, pe_factor_for  # single source of truth — do not redeclare
 def pe_now(r):
-    return sum(f(r.get("current_" + t)) * fac for t, fac in PE_FACTORS.items())
+    # site-aware — ABE-5 BulkPallet is 2 PE/loc, not the network 4
+    site = r.get("SiteName")
+    return sum(f(r.get("current_" + t)) * pe_factor_for(site, t) for t in PE_FACTORS)
 
 rows = []
 for _, r in df.iterrows():

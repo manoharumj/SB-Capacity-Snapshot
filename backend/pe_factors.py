@@ -75,15 +75,34 @@ PE_FACTORS = PE_FACTOR
 # network factor the site was being credited with roughly double the pallet
 # equivalents it can physically hold.
 #
-# Keyed on the SiteName exactly as the gastank writes it. Anything not listed
-# falls through to the network PE_FACTOR, so this stays a narrow exception
-# rather than a parallel table.
+# Keyed on the SITE CODE ("ABE-5"), not the full SiteName, because consumers
+# carry the site in three different shapes — the gastank's full
+# "ABE-5 Wind Gap 2 (PA)", the bare code from fc_map / site_summary, and the
+# airport-code key used by the planning payloads. Matching on the code prefix
+# (see `site_key`) means a consumer cannot silently miss the override just
+# because it holds the short form; a key miss used to look exactly like "this
+# site has no override", which is how ABE-5 kept reading at the network factor
+# in the growth-split dashboard and the glide-path PE view long after the
+# export was fixed.
+#
+# Anything not listed falls through to the network PE_FACTOR, so this stays a
+# narrow exception rather than a parallel table.
 PE_FACTOR_SITE_OVERRIDES: dict[str, dict[str, float]] = {
-    "ABE-5 Wind Gap 2 (PA)": {
+    "ABE-5": {
         # physically double-pallet, not true bulk — user directive 2026-10-12
         "BulkPallet": 2.0,
     },
 }
+
+
+def site_key(site_name) -> str:
+    """Normalise any site label to its code — "ABE-5 Wind Gap 2 (PA)" -> "ABE-5".
+
+    The code is the leading token; everything the codebase stores is either the
+    code itself or the code followed by a space and the building name.
+    """
+    s = str(site_name or "").strip()
+    return s.split(" ", 1)[0].upper()
 
 
 def pe_factor_for(site_name: str | None, type_name: str) -> float:
@@ -93,7 +112,7 @@ def pe_factor_for(site_name: str | None, type_name: str) -> float:
     hand; it falls back to the network factor when the site has no override.
     """
     if site_name:
-        site_map = PE_FACTOR_SITE_OVERRIDES.get(str(site_name))
+        site_map = PE_FACTOR_SITE_OVERRIDES.get(site_key(site_name))
         if site_map and type_name in site_map:
             return site_map[type_name]
     return PE_FACTOR.get(type_name, 0.0)
@@ -108,7 +127,7 @@ def pe_from_loc_counts(df, site_col: str = "SiteName", types=None):
     import pandas as _pd  # local import keeps module import cheap
     types = [t for t in (types or PE_FACTOR) if t in df.columns]
     out = _pd.Series(0.0, index=df.index)
-    sites = df[site_col].astype(str) if site_col in df.columns else None
+    sites = (df[site_col].map(site_key) if site_col in df.columns else None)
     for t in types:
         col = _pd.to_numeric(df[t], errors="coerce").fillna(0.0).astype(float)
         out = out + col * PE_FACTOR.get(t, 0.0)
@@ -121,6 +140,31 @@ def pe_from_loc_counts(df, site_col: str = "SiteName", types=None):
             if m.any():
                 out.loc[m] = out.loc[m] - col[m] * PE_FACTOR.get(t, 0.0) \
                                        + col[m] * overrides[t]
+    return out
+
+
+def pe_factor_series(sites, type_names):
+    """Per-row PE factor for a LONG frame (one row per (site, TypeName)).
+
+    `pe_from_loc_counts` covers the wide shape (one column per type); this
+    covers the other one — user_breakdown, dim_packagetype joins, anything
+    carrying a TypeName column. Both exist so no consumer has a reason to
+    index PE_FACTOR directly when a SiteName is in hand.
+    """
+    import pandas as _pd
+    tn = _pd.Series(type_names).astype(str)
+    out = tn.map(PE_FACTOR).fillna(0.0).astype(float)
+    out.index = tn.index
+    if sites is None:
+        return out
+    sn = _pd.Series(sites).map(site_key)
+    sn.index = tn.index
+    for site, overrides in PE_FACTOR_SITE_OVERRIDES.items():
+        m = sn == site
+        if not m.any():
+            continue
+        for t, fac in overrides.items():
+            out.loc[m & (tn == t)] = fac
     return out
 
 # 1 PE = 60 cu ft. Used when converting a cube figure to PE without a

@@ -47,12 +47,8 @@ DATA = Path(__file__).resolve().parent.parent / "data"
 PLAN_FILE = DATA / "merchant_supplied_forecast.xlsx"
 
 PE_CUFT = 60.0
-PE_FACTOR = {
-    "N/A": 0.0, "Bin": 1 / 36.0, "Pallette": 1.0, "Shelf": 1 / 10.5,
-    "HalfPallet": 0.5, "DoublePallet": 2.0, "RingBin": 1 / 36.0,
-    "ShoeShelf": 1 / 10.5, "TallPallet": 2.0, "BulkPallet": 4.0,
-    "DrawerBinS": 1 / 36.0, "DrawerBinL": 1 / 36.0,
-}
+from backend.pe_factors import (PE_FACTOR,  # single source of truth — do not redeclare
+                                pe_from_loc_counts)
 STOCK_COLS = ["Vol Cuft", "Reach Locs"] + list(PE_FACTOR)
 
 
@@ -89,11 +85,9 @@ def plan_covered_pairs(mm: pd.DataFrame) -> set[tuple]:
 
 
 def _row_pe(df: pd.DataFrame) -> pd.Series:
-    pe = pd.Series(0.0, index=df.index)
-    for t, f in PE_FACTOR.items():
-        if t in df.columns and f:
-            pe = pe + pd.to_numeric(df[t], errors="coerce").fillna(0.0) * f
-    return pe
+    # site-aware — ABE-5 BulkPallet is 2 PE/loc, not the network 4
+    return pe_from_loc_counts(df, site_col="SiteName",
+                              types=[t for t in PE_FACTOR if t in df.columns])
 
 
 def apply_merchant_forecast(mm: pd.DataFrame, export: pd.DataFrame | None = None

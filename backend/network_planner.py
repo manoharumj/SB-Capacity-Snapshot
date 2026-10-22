@@ -514,27 +514,28 @@ def simulate(occupancy_provider, interventions: list[dict]) -> dict:
 #      per-merchant PE drill-down grouped Pipeline / Existing (From-exits is
 #      layered on the frontend from the active scenario's moves).
 #
-# PE factors mirror add_pe_to_merchant_mom.py (dim_packagetype.PEConversionFactor
-# divisors). build_site_occupancy only surfaces the 5 TYPE_TABS types, so PE is
-# computed from those; rarer variants (RingBin, etc.) fold to 0 here.
-PE_FACTORS = {
-    "N/A": 0.0, "Bin": 1 / 36.0, "Pallette": 1.0, "Shelf": 1 / 10.5,
-    "HalfPallet": 0.5, "DoublePallet": 2.0, "RingBin": 1 / 36.0,
-    "ShoeShelf": 1 / 10.5, "TallPallet": 2.0, "BulkPallet": 4.0,
-    "DrawerBinS": 1 / 36.0, "DrawerBinL": 1 / 36.0,
-}
-CUFT_PER_PE = 60.0
+# PE factors — single source of truth in backend/pe_factors.py.
+# build_site_occupancy only surfaces the 5 TYPE_TABS types, so PE is computed
+# from those; rarer variants (RingBin, etc.) simply don't appear.
+from backend.pe_factors import PE_FACTORS, CUFT_PER_PE, pe_factor_for  # noqa: F401
 
 
-def _pe_from_types(d) -> float:
-    """Σ(location_count × PE_factor) over a {type: count} dict."""
+def _pe_from_types(d, site: str | None = None) -> float:
+    """Σ(location_count × PE_factor) over a {type: count} dict.
+
+    `site` is required for correctness wherever it is known: a type NAME is not
+    always the same physical thing at every FC. ABE-5's BulkPallet locations
+    are double-pallet (2 PE), not the network's 4 — without the site the glide
+    path read 18,874 PE there against a 14,776-PE live capacity, i.e. over
+    100% full on arithmetic alone, while the GlidePath export said 9,466.
+    """
     if not d:
         return 0.0
     tot = 0.0
     for t, factor in PE_FACTORS.items():
         v = d.get(t)
         if v:
-            tot += _f(v) * factor
+            tot += _f(v) * (pe_factor_for(site, t) if site else factor)
     return tot
 
 
@@ -578,7 +579,7 @@ def build_glidepath(occ_payload: dict, planning_data: dict | None = None,
                 continue
             loc_cube = _f(pt.get("loc_cube"))
             loc_util = _f(pt.get("util_pct"))
-            pe_occ = _pe_from_types(pt.get("by_type"))
+            pe_occ = _pe_from_types(pt.get("by_type"), nm)
             pe_util = (pe_occ / total_pe * 100) if total_pe > 0 else 0.0
             if m == "Now":
                 pe_now = pe_occ
@@ -656,7 +657,7 @@ def glidepath_merchants(occ_payload: dict, site: str) -> dict:
     groups: dict[str, list] = {"pipeline": [], "existing": []}
     for uid, d in detail.items():
         rows = {r.get("month"): r for r in (d.get("rows") or []) if r.get("month")}
-        pe_by_month = {m: round(_pe_from_types(rows.get(m)), 1) for m in months}
+        pe_by_month = {m: round(_pe_from_types(rows.get(m), site), 1) for m in months}
         peak = max(pe_by_month.values(), default=0.0)
         if peak <= 0:
             continue  # skip merchants with no projected footprint at this site
@@ -790,7 +791,7 @@ def build_relief_plan(glidepath: dict, occ_payload: dict, target_pct: float = AT
             mlist = []
             for uid, d in det.items():
                 row = next((r for r in (d.get("rows") or []) if r.get("month") == peak_pt["month"]), None)
-                pe = _pe_from_types(row) if row else 0.0
+                pe = _pe_from_types(row, name) if row else 0.0
                 if pe > 0:
                     mlist.append((uid, d.get("company") or f"User {uid}", pe))
             mlist.sort(key=lambda x: x[2], reverse=True)  # biggest first → fewest moves
