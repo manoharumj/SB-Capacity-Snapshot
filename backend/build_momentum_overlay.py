@@ -211,7 +211,12 @@ for (uid, site), grp in wk.groupby(["UserId", "SiteName"]):
 # ACTUAL trailing-13wk outbound run-rate (never the forecast), 2.5x ratio guard,
 # lift-only like everything else in this overlay. No MoM cap: physical booked
 # inbound may legitimately exceed 12%/mo (same treatment as pipeline lumps).
-_wro = pd.read_excel(DATA / "fallback.xlsx", sheet_name="inbound_wro")
+# Same book the gastank projected on — Power BI Est Pallets where available, so the
+# lift is sized from booked pallet positions rather than dims-derived cube. Past-due
+# rows land in the first forward month below either way (see wro_book overdue policy).
+from backend.wro_book import load_wro_book as _load_wro_book, log_wro_book as _log_wro_book
+_wro, _wro_meta = _load_wro_book()
+_log_wro_book(_wro_meta, prefix="momentum WRO book")
 _wro["UserId"] = pd.to_numeric(_wro["UserId"], errors="coerce")
 _wro["mo"] = pd.to_datetime(_wro["Date"], errors="coerce").dt.to_period("M")
 _mo_of = {m: pd.Period(pd.to_datetime("01 " + m), freq="M") for m in FWD}
@@ -461,16 +466,50 @@ srm["Pipeline_SKUs_Live"] = (srm.set_index(["SiteName", "Month"]).index.map(pl_s
 _srm_key = srm.set_index(["SiteName", "Month"]).index
 srm["Pipeline_SKUs_SmallLoc"] = _srm_key.map(pl_small).fillna(0).astype(int)
 srm["Pipeline_SKUs_PalletFace"] = _srm_key.map(pl_pallet).fillna(0).astype(int)
-srm["Total_Reachable_Locs"] = srm["SiteName"].map(rc)
-srm["Reach_PE_Capacity"] = (srm["SiteName"].map(rc) * srm["SiteName"].map(_ratio)).round(0)
+# ── CAPACITY FROM THE LOCATION MASTER (2026-11-03) ──────────────────────────
+# Capacity used to be `locations x (occupied PE / occupied locations today)` —
+# today's OCCUPIED type mix extrapolated across the whole building. Measured
+# against per-type truth over 71 sites: 50,739 PE of absolute error on Total
+# and 22,831 PE on Reach, net only +1.0% / +7.3% because the per-site errors
+# cancel in aggregate and not per site (MDW-12 -5,410, YYZ-1 +3,103,
+# MDW-10 +2,873, DFW-15 -2,785). The error is uncorrelated with how full a site
+# looks (corr -0.03), so no dashboard screen can catch it.
+# `fc_locations.sql` counts every built location by type and reachability
+# straight from DIM_Shelf, so the extrapolation is simply unnecessary — and it
+# is dims-free and has no snapshot lag. Sites absent from the master (should be
+# none) fall back to the old ratio so this can never blank a site.
+try:
+    from backend.fc_locations import capacity_by_site
+    _capm = capacity_by_site().set_index("SiteName")
+    print(f"capacity: location master, {len(_capm)} sites "
+          f"({_capm['Total_PE_Capacity'].sum():,.0f} PE total / "
+          f"{_capm['Reach_PE_Capacity'].sum():,.0f} PE reachable)", flush=True)
+except Exception as _e:
+    _capm = None
+    print(f"capacity: location master unavailable ({_e}) — falling back to the "
+          f"occupied-mix extrapolation", flush=True)
+
+def _cap(col, fallback):
+    """Master value where we have one, old extrapolation where we do not."""
+    if _capm is None or col not in _capm.columns:
+        return fallback
+    v = srm["SiteName"].map(_capm[col])
+    return v.fillna(fallback)
+
+srm["Total_Reachable_Locs"] = _cap("Total_Reachable_Locs", srm["SiteName"].map(rc))
+srm["Reach_PE_Capacity"] = _cap(
+    "Reach_PE_Capacity",
+    (srm["SiteName"].map(rc) * srm["SiteName"].map(_ratio))).round(0)
 # Total (all-locations) live capacity — same extrapolate-today's-mix method as
 # Reach_PE_Capacity above, just over CreatedLocations instead of reachable-only.
 # Feeds build_glidepath_export.py's Total Fullness sheet (2026-09-01) so BOTH
 # Fullness sheets are live-computed; data/site_pe_capacity.csv is retired as a
 # capacity source (it was found stale — understated at several sites, causing
 # false >100%-fullness readings that live capacity resolves).
-srm["Total_Created_Locs"] = srm["SiteName"].map(tc)
-srm["Total_PE_Capacity"] = (srm["SiteName"].map(tc) * srm["SiteName"].map(_ratio_total)).round(0)
+srm["Total_Created_Locs"] = _cap("Total_Created_Locs", srm["SiteName"].map(tc))
+srm["Total_PE_Capacity"] = _cap(
+    "Total_PE_Capacity",
+    (srm["SiteName"].map(tc) * srm["SiteName"].map(_ratio_total))).round(0)
 srm["Reach_PE_Available"] = (srm["Reach_PE_Capacity"] - srm["Reach_PE_Occupied_Momentum"]).clip(lower=0).round(0)
 srm["Reach_Fill_Pct"] = (srm["Reach_PE_Occupied_Momentum"] / srm["Reach_PE_Capacity"].replace(0, np.nan) * 100).round(1)
 region_map = model_mm.groupby("SiteName")["Region"].first() if "Region" in model_mm.columns else None
@@ -522,7 +561,7 @@ _cov_pairs = (_pair_key(mm2.loc[mm2["merch_forecast"] == True, "SiteName"],
                         mm2.loc[mm2["merch_forecast"] == True, "UserId"])
               if "merch_forecast" in mm2.columns else set())
 try:
-    _wro = pd.read_excel(DATA / "fallback.xlsx", sheet_name="inbound_wro")
+    _wro, _ = _load_wro_book()
     _wro["Date"] = pd.to_datetime(_wro["Date"], errors="coerce")
     _wro = _wro.dropna(subset=["Date"])
     _wro_u = pd.to_numeric(_wro["UserId"], errors="coerce")
