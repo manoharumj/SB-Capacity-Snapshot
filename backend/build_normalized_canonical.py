@@ -130,8 +130,9 @@ def main() -> int:
     # twice to avoid. Shared logic lives in backend/wro_commitment.py so there
     # is only one copy of the rule.
     from backend.wro_commitment import (booked_wro_pe_by_month, wro_floor,
-                                        dims_suspect_pairs)
-    dims_bad = dims_suspect_pairs(ex)
+                                        floor_exclusions)
+    # See normalize_over_projected: the dims exclusion is basis-dependent.
+    dims_bad = floor_exclusions(ex)
     wro_cum = booked_wro_pe_by_month(months, exclude_pairs=dims_bad)
     n_wro_released = 0
 
@@ -178,6 +179,46 @@ def main() -> int:
             sc.iat[i] = factors[k].get(m, 1.0)
     for c in scale_cols:
         mm[c] = (mm[c] * sc).round(1)
+
+    # ── BOOKED-INBOUND RESTORE (ported from normalize_over_projected.py,
+    # 2026-11-03). `In Units` is in SCALE_COLS_BASE, so the cap multiplies it
+    # like every other column — scaling away inbound the engine had pinned to a
+    # real booking. The export branch was repaired for exactly this on
+    # 2026-10-20; this file re-implements the same cap independently and never
+    # got either repair, which is the same "applied twice" trap CLAUDE.md
+    # records for the 2026-09-08 ramp exemption.
+    # Measured on the 2026-11-02 dashboard file before this port: the normalizer
+    # changed In Units on 976 rows and removed 118,436,665 units; 46 cells
+    # finished BELOW their booking (3,484,794 units short) against 38 on the
+    # engine's raw output, and 7 of them still carried `+wroactual`.
+    # site_occupancy._resolve_v2_path prefers this file, so Network Planner,
+    # Site Occupancy and Capacity Outlook all read those numbers.
+    # Per-month and not cumulative: the cap scales one month's row, so the
+    # restoration has to be month-matched or an earlier booking props up a later
+    # month.
+    from backend.wro_commitment import booked_wro_units_by_month as _bk_units
+    _booked_u = _bk_units(months)
+    _restored = _restored_units = 0
+    if _booked_u and "In Units" in mm.columns:
+        _uid_i = pd.to_numeric(mm["UserId"], errors="coerce")
+        for _i in mm.index:
+            _u = _uid_i.at[_i]
+            if pd.isna(_u):
+                continue
+            _bk = _booked_u.get((str(mm.at[_i, "SiteName"]), int(_u)))
+            if not _bk:
+                continue
+            _want = float(_bk.get(str(mm.at[_i, "Month"]), 0.0))
+            if _want <= 0:
+                continue
+            _have = float(pd.to_numeric(mm.at[_i, "In Units"], errors="coerce") or 0.0)
+            if _have < _want - 0.5:
+                mm.at[_i, "In Units"] = _want
+                _restored += 1
+                _restored_units += _want - _have
+    print(f"booked-inbound restore: {_restored} row(s) had In Units scaled below "
+          f"their booked WRO by the cap; restored {_restored_units:,.0f} units")
+
     # keep derived cols coherent
     if {"In Units", "Out Units"} <= set(mm.columns):
         mm["Net Units"] = (mm["In Units"] - mm["Out Units"]).round(0)
@@ -198,6 +239,48 @@ def main() -> int:
     if n_flat:
         print(f"manual flat overrides: {n_flat} rows pinned at Now "
               f"(uids: {sorted(MANUAL_FLAT_UIDS)})")
+
+
+    # ── LABEL TRUTH ─────────────────────────────────────────────────────────
+    # `In Source` is only worth having if it explains the number beside it.
+    # Runs after flatten_flagged, which sets In Units = Out Units on manual-flat
+    # rows by explicit directive and so can leave a row far below its booking.
+    # Tests ANY wro-based label, not just `+wroactual` (strengthened 2026-11-03):
+    # the narrower test let a manual-flat row keep a plain `wro` label while
+    # sitting at 8% of its booking — MDW-14 uid 397632 Nov 2026, booked
+    # 2,785,576 units, reported 234,367. A row asserting a booked WRO as the
+    # source of a number that is 8% of it is exactly the failure this pass
+    # exists to prevent, so the modifier being absent is no reason to skip it.
+    if _booked_u and {"In Units", "In Source"} <= set(mm.columns):
+        _uid_i = pd.to_numeric(mm["UserId"], errors="coerce")
+        _fixed = _demoted = 0
+        for _i in mm.index:
+            _src = str(mm.at[_i, "In Source"] or "")
+            if not _src.startswith("wro"):
+                continue
+            _u = _uid_i.at[_i]
+            if pd.isna(_u):
+                continue
+            _bk = _booked_u.get((str(mm.at[_i, "SiteName"]), int(_u))) or {}
+            _want = float(_bk.get(str(mm.at[_i, "Month"]), 0.0))
+            _have = float(pd.to_numeric(mm.at[_i, "In Units"], errors="coerce") or 0.0)
+            if _want <= 0 or _have >= _want - 0.5:
+                continue
+            if "+wroactual" in _src:
+                # the claim "a clamp tried to cut below the booking and was
+                # overruled" is the one thing that demonstrably did not happen
+                mm.at[_i, "In Source"] = _src.replace("+wroactual", "") or "wro"
+                _fixed += 1
+            else:
+                # the booking is not what produced this figure; say so, and keep
+                # any modifier that did
+                _mods = [t for t in _src.split("+")[1:] if t]
+                mm.at[_i, "In Source"] = "+".join(["wro-short"] + _mods)
+                _demoted += 1
+        if _fixed or _demoted:
+            print(f"label truth: dropped '+wroactual' from {_fixed} row(s); "
+                  f"relabelled {_demoted} row(s) 'wro-short' whose inbound sits "
+                  f"below the booking")
 
     # Merchant-supplied forecast pinning (Out Source = "MerchForecast" — see
     # backend/merchant_forecast.py; AMOS H2 plan). After flatten, BEFORE the

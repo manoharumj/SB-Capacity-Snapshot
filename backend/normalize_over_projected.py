@@ -132,8 +132,10 @@ print(f"Flagged: {len(flag)} (UserId, SiteName) pairs  (excluded {pre_excl_count
 # building by then. See backend/wro_commitment.py for why this is a floor and
 # not an exemption, and why outbound is not subtracted.
 from backend.wro_commitment import (booked_wro_pe_by_month, wro_floor,
-                                     dims_suspect_pairs)
-_dims_bad = dims_suspect_pairs(sheets.get("export"))
+                                     floor_exclusions)
+# Dims-suspect rows are skipped only while the book is dims-derived; on the
+# Power BI pallet-pack basis the exclusion lifts. One decision, both caps.
+_dims_bad = floor_exclusions(sheets.get("export"))
 _wro_cum = booked_wro_pe_by_month(MONTHS, exclude_pairs=_dims_bad)
 _wro_released = 0
 print(f"  dims-suspect pairs denied a WRO floor: {len(_dims_bad)}")
@@ -241,6 +243,21 @@ if _booked_u and "In Units" in mm.columns:
 print(f"Booked-inbound restore: {_restored} row(s) had In Units scaled below "
       f"their booked WRO by the cap; restored {_restored_units:,.0f} units")
 
+# `Net Units` is in SCALE_BASE, so the cap scales it like any other column —
+# but the booked-inbound restore above then raises `In Units` without it,
+# leaving 3 rows where Net != In - Out (max error 669,167 units). Recompute it
+# from the two columns it is defined by, the way build_normalized_canonical
+# already does. Cheap, and it removes a published number that contradicts the
+# two beside it.
+if {"In Units", "Out Units", "Net Units"} <= set(mm.columns):
+    _ni = pd.to_numeric(mm["In Units"], errors="coerce").fillna(0.0)
+    _no = pd.to_numeric(mm["Out Units"], errors="coerce").fillna(0.0)
+    _bad = int(((_ni - _no) - pd.to_numeric(mm["Net Units"], errors="coerce")
+                .fillna(0.0)).abs().gt(0.5).sum())
+    mm["Net Units"] = (_ni - _no).round(0)
+    if _bad:
+        print(f"Net Units: recomputed {_bad} row(s) that disagreed with In - Out")
+
 print("Recomputing Δ PE...", flush=True)
 mm["_o"] = mm["Month"].map({m: i for i, m in enumerate(MONTHS)})
 mm = mm.sort_values(["UserId","SiteName","_o"]).reset_index(drop=True)
@@ -266,7 +283,12 @@ if _booked_u and {"In Units", "In Source"} <= set(mm.columns):
     _fixed = 0
     for _i in mm.index:
         _src = str(mm.at[_i, "In Source"] or "")
-        if "wroactual" not in _src:
+        # ANY wro-based label, not just "+wroactual" (2026-11-03). The narrower
+        # test left manual-flat rows asserting a plain `wro` source for a figure
+        # that is a fraction of the booking — MDW-14 uid 397632 Nov 2026,
+        # 234,367 reported against 2,785,576 booked, 4 rows / 2.68M units, which
+        # was 95% of this branch's entire residual shortfall.
+        if not _src.startswith("wro"):
             continue
         _u = _uid_i.at[_i]
         if pd.isna(_u):
@@ -275,8 +297,12 @@ if _booked_u and {"In Units", "In Source"} <= set(mm.columns):
         _want = float(_bk.get(str(mm.at[_i, "Month"]), 0.0))
         _have = float(pd.to_numeric(mm.at[_i, "In Units"], errors="coerce") or 0.0)
         if _want > 0 and _have < _want - 0.5:
-            # keep the base source, drop the claim the booking survived
-            mm.at[_i, "In Source"] = _src.replace("+wroactual", "") or "wro"
+            if "+wroactual" in _src:
+                # keep the base source, drop the claim the booking survived
+                mm.at[_i, "In Source"] = _src.replace("+wroactual", "") or "wro"
+            else:
+                _mods = [t for t in _src.split("+")[1:] if t]
+                mm.at[_i, "In Source"] = "+".join(["wro-short"] + _mods)
             _fixed += 1
     if _fixed:
         print(f"label truth: dropped '+wroactual' from {_fixed} row(s) whose "
