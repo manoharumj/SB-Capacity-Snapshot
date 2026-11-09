@@ -100,42 +100,124 @@ GROUP BY s.UserId, s.FulfillmentCenterId,
          DATEFROMPARTS(YEAR(s.CompletionDateUTC), MONTH(s.CompletionDateUTC), 1);
 
 -- ── 4) Mass balance: Inbound = (end_inv − start_inv) + outbound ──
--- Self-join #inv_boundary on next-month boundary (colocated via UserId).
--- Then attach outbound and the DIM lookup. Returns the components so callers
--- can audit; gastank only needs Inbound_Units.
+--
+-- TWO CORRECTIONS (2026-11-03). Both are conservation fixes, not plausibility
+-- guards: neither introduces a threshold.
+--
+-- (a) FIRST-RECEIPT MONTHS WERE STRUCTURALLY ABSENT. The old query read
+--     `FROM #inv_boundary b_start`, and #inv_boundary only has a row where
+--     Quantity > 0 at that boundary. A merchant-site empty on 1 March and
+--     holding 500K units on 1 April produced NO March row at all — the single
+--     biggest receipt month of its life was missing, not zero. Measured:
+--     2,351 of 9,026 merchant-site pairs (26%) first appear mid-window already
+--     holding stock, and 67,326,037 units arrived in a month absent from the
+--     series — 55.7M of it in pairs that appeared in the last 6 months, i.e.
+--     exactly the new_lite cohort whose thin history the engine then blends
+--     against parent and network averages. It also depressed `own_months`,
+--     which drives the own-weight in that blend.
+--     Fixed by spining every (UserId, FC) across every boundary and taking
+--     ISNULL(start, 0), so an empty opening month is a real zero.
+--
+-- (b) THE CLAMP AT ZERO WAS ASYMMETRIC ABOUT A TRANSIENT. `max(0, ΔInv + Out)`
+--     keeps a bad snapshot's RISE as genuine inbound and discards its FALL.
+--     Measured: 12,315 months (15.5%) had a negative mass balance and were
+--     zeroed, discarding 157,426,669 units — so the engine's own history
+--     asserted the network ACCUMULATED 109M units over 12 months while the
+--     snapshots it was computed from say it SHED 48M. On the 6-month window
+--     fit_trend reads, the sign was flipped near-symmetrically: +11.3M
+--     units/month of accumulation against a true −11.1M.
+--     Live case, Love in Faith (uid 411254) @ FTW-1: inventory 1,641,513 →
+--     71,563,785 → 1,567,084 across Jul/Aug 2026. One bad snapshot day
+--     injected 70.5M units of phantom inbound permanently; its 6-month inbound
+--     level read 12,153,386 units/mo against a true net flow of 563,335 (21.6x).
+--     Fixed by NETTING a negative month against the month that produced it,
+--     rather than dropping it: adjusted[m] = max(0, raw[m] + LEAST(0, raw[m+1])).
+--     On the case above that gives Jul 982,154 and Aug 0 instead of 70.5M and 0.
+--     The clamp itself stays — negative inbound is meaningless — but the mass
+--     is now conserved across the pair instead of vanishing.
+--     `Discarded_Units` is emitted so what is still dropped stays auditable.
+
+WITH spine AS (
+    -- every (UserId, FC) against every boundary, so an opening month that was
+    -- empty is a zero rather than an absent row
+    SELECT p.UserId, p.FulfillmentCenterId, md.BoundaryDate
+    FROM (SELECT DISTINCT UserId, FulfillmentCenterId FROM #inv_boundary) p
+    CROSS JOIN #month_dates md
+),
+balanced AS (
+    SELECT
+        sp.UserId,
+        sp.FulfillmentCenterId,
+        sp.BoundaryDate                                   AS MonthStart,
+        ISNULL(b_start.InventoryUnits, 0)                 AS Start_Inv_Units,
+        ISNULL(b_end.InventoryUnits,   0)                 AS End_Inv_Units,
+        ISNULL(b_end.InventoryUnits, 0)
+            - ISNULL(b_start.InventoryUnits, 0)           AS Delta_Inv_Units,
+        ISNULL(o.Outbound_Units, 0)                       AS Outbound_Units,
+        ISNULL(b_end.InventoryUnits, 0) - ISNULL(b_start.InventoryUnits, 0)
+            + ISNULL(o.Outbound_Units, 0)                 AS Raw_Inbound_Units
+    FROM spine sp
+    LEFT JOIN #inv_boundary b_start
+           ON b_start.UserId              = sp.UserId
+          AND b_start.FulfillmentCenterId = sp.FulfillmentCenterId
+          AND b_start.SnapshotDate        = sp.BoundaryDate
+    LEFT JOIN #inv_boundary b_end
+           ON b_end.UserId              = sp.UserId
+          AND b_end.FulfillmentCenterId = sp.FulfillmentCenterId
+          AND b_end.SnapshotDate        = DATEADD(MONTH, 1, sp.BoundaryDate)
+    LEFT JOIN #out_monthly o
+           ON o.UserId              = sp.UserId
+          AND o.FulfillmentCenterId = sp.FulfillmentCenterId
+          AND o.MonthStart          = sp.BoundaryDate
+    -- EXCLUDE THE INCOMPLETE CURRENT MONTH HERE, not after the LEAD. Its end
+    -- boundary is next month's first, which does not exist yet, so its raw
+    -- balance is (0 - start + outbound) — hugely negative by construction. With
+    -- the filter applied later, that artefact was netted back into the LAST
+    -- COMPLETE month and wiped it: Love in Faith @ FTW-1 October went from a
+    -- genuine +838,603 to 0. It must be a WHERE on the CTE, not an extra ON
+    -- predicate of the LEFT JOIN above, or it filters the joined rows instead
+    -- of the spine and nothing is excluded at all.
+    WHERE sp.BoundaryDate < DATEFROMPARTS(YEAR(GETDATE()), MONTH(GETDATE()), 1)
+),
+netted AS (
+    SELECT b.*,
+           LEAD(b.Raw_Inbound_Units) OVER (
+               PARTITION BY b.UserId, b.FulfillmentCenterId
+               ORDER BY b.MonthStart)                     AS Next_Raw
+    FROM balanced b
+)
 SELECT
-    b_start.UserId,
-    b_start.FulfillmentCenterId,
+    n.UserId,
+    n.FulfillmentCenterId,
     fc.NearestAirport_Code_SequenceNumber + ' ' + fc.CenterName  AS SiteName,
-    b_start.SnapshotDate                                          AS MonthStart,
-    b_start.InventoryUnits                                         AS Start_Inv_Units,
-    ISNULL(b_end.InventoryUnits, 0)                                AS End_Inv_Units,
-    ISNULL(b_end.InventoryUnits, 0) - b_start.InventoryUnits       AS Delta_Inv_Units,
-    ISNULL(o.Outbound_Units, 0)                                    AS Outbound_Units,
-    -- Inbound = ΔInv + Outbound, clamped non-negative
-    -- (negatives = data hygiene quirks; treat as 0 so seasonality isn't poisoned)
-    CASE
-        WHEN (ISNULL(b_end.InventoryUnits, 0) - b_start.InventoryUnits
-              + ISNULL(o.Outbound_Units, 0)) < 0 THEN 0
-        ELSE (ISNULL(b_end.InventoryUnits, 0) - b_start.InventoryUnits
-              + ISNULL(o.Outbound_Units, 0))
-    END                                                            AS Inbound_Units
-FROM #inv_boundary b_start
-LEFT JOIN #inv_boundary b_end
-       ON b_end.UserId             = b_start.UserId
-      AND b_end.FulfillmentCenterId = b_start.FulfillmentCenterId
-      AND b_end.SnapshotDate        = DATEADD(MONTH, 1, b_start.SnapshotDate)
-LEFT JOIN #out_monthly o
-       ON o.UserId             = b_start.UserId
-      AND o.FulfillmentCenterId = b_start.FulfillmentCenterId
-      AND o.MonthStart          = b_start.SnapshotDate
+    n.MonthStart,
+    n.Start_Inv_Units,
+    n.End_Inv_Units,
+    n.Delta_Inv_Units,
+    n.Outbound_Units,
+    -- net the following month's deficit against this month, then clamp
+    CASE WHEN n.Raw_Inbound_Units
+              + CASE WHEN ISNULL(n.Next_Raw, 0) < 0 THEN n.Next_Raw ELSE 0 END < 0
+         THEN 0
+         ELSE n.Raw_Inbound_Units
+              + CASE WHEN ISNULL(n.Next_Raw, 0) < 0 THEN n.Next_Raw ELSE 0 END
+    END                                                           AS Inbound_Units,
+    -- mass still dropped after netting, so it is visible rather than silent
+    CASE WHEN n.Raw_Inbound_Units
+              + CASE WHEN ISNULL(n.Next_Raw, 0) < 0 THEN n.Next_Raw ELSE 0 END < 0
+         THEN -(n.Raw_Inbound_Units
+              + CASE WHEN ISNULL(n.Next_Raw, 0) < 0 THEN n.Next_Raw ELSE 0 END)
+         ELSE 0
+    END                                                           AS Discarded_Units
+FROM netted n
 JOIN dbo.DIM_FulfillmentCenter fc
-       ON fc.FulfillmentCenterId  = b_start.FulfillmentCenterId
+       ON fc.FulfillmentCenterId = n.FulfillmentCenterId
 WHERE fc.FulfillmentCenterTypeId IN (1, 2)
   AND fc.IsTestFulfillmentCenter  = 0
-  -- Skip the still-in-progress current month (no valid end-of-month inventory yet)
-  AND b_start.SnapshotDate < DATEFROMPARTS(YEAR(GETDATE()), MONTH(GETDATE()), 1)
-OPTION (LABEL = 'CapacityDash:HistInboundV2:v1');
+  -- (the incomplete current month is already excluded in `balanced`, above)
+  -- drop spine rows for a pair that genuinely had nothing either side
+  AND NOT (n.Start_Inv_Units = 0 AND n.End_Inv_Units = 0 AND n.Outbound_Units = 0)
+OPTION (LABEL = 'CapacityDash:HistInboundV2:v2');
 
 DROP TABLE #month_dates;
 DROP TABLE #inv_boundary;

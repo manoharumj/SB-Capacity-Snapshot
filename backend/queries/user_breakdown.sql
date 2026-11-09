@@ -101,7 +101,26 @@ SELECT
     fi.LengthDec,
     fi.WidthDec,
     fi.HeightDec,
-    ISNULL(df.CaseDivisor, 1.0) AS DimsFixDivisor
+    ISNULL(df.CaseDivisor, 1.0) AS DimsFixDivisor,
+    -- IMPOSSIBLE-UNIT RULE (2026-11-03). The case-pack rule above needs a pack
+    -- row to supply a divisor. 289 of 295 physically-impossible SKUs have none
+    -- (6 rows / 212 cu ft of 1,048,427), so they passed straight through.
+    -- This test needs no divisor: a SINGLE unit's recorded volume is compared
+    -- against the physical capacity of the location type it is actually stored
+    -- in. A Bin is 0.91 cu ft; one unit recorded at 62.2 cu ft in a bin slot is
+    -- not dense, it is wrong. Only the small types are tested, where the
+    -- ceiling is unambiguous — a genuinely oversize unit on a pallet is real.
+    -- Caught live: True Classic Tees InventoryId 24345233 at DFW-14, recorded
+    -- 48.0 x 40.0 x 56.0 in = 62.2 cu ft/unit (a pallet footprint on an each)
+    -- across Bin locations, carrying 999,289 cu ft on its own. On the
+    -- 2026-11-02 snapshot that one SKU moved the merchant-site from 139,793 to
+    -- 1,535,790 cu ft (ACU 0.1093 -> 1.2289) and lifted NETWORK VolumeStored by
+    -- 8.6% while its unit count fell.
+    CASE WHEN a.TypeId IN (1, 3, 6, 7, 10, 11)
+              AND ((fi.LengthDec * fi.WidthDec * fi.HeightDec) / 1728.0) >
+                  CASE a.TypeId WHEN 1 THEN 0.91 WHEN 3 THEN 6.71 WHEN 6 THEN 0.91
+                                WHEN 7 THEN 6.71 ELSE 0.91 END
+         THEN 1 ELSE 0 END                                       AS ImpossibleSku
 FROM dbo.Fact_InventoryDailySnapshot fis
 JOIN dbo.DIM_Shelf             a  ON a.ShelfId             = fis.ShelfId
 JOIN dbo.DIM_FulfillmentCenter fc ON fc.FulfillmentCenterId = a.FulfillmentCenterId
@@ -167,8 +186,23 @@ SELECT
     -- divisor (#dims_case_fix) AND its merchant-site stores physically
     -- impossible cube per location (#impossible_density). Either alone is
     -- circumstantial; together they are conclusive.
-    SUM((b.Quantity * (b.LengthDec * b.WidthDec * b.HeightDec)) / 1728
-        / CASE WHEN imp.UserId IS NOT NULL THEN b.DimsFixDivisor ELSE 1.0 END) AS Product_cube_stored,
+    -- Impossible-unit SKUs contribute their LOCATION FOOTPRINT instead of
+    -- their recorded cube: locations held x that type's physical capacity.
+    -- This follows the project's existing rule ("when dims are suspect, prefer
+    -- type-loc-based cube over VolumeStored-derived numbers") applied at the
+    -- grain where the fault is provable, and it needs no divisor — which is
+    -- what makes it work where the case-pack rule cannot. It is an upper bound
+    -- (it assumes those locations are full), so it cannot understate.
+    SUM(CASE WHEN b.ImpossibleSku = 1 THEN 0.0
+             ELSE (b.Quantity * (b.LengthDec * b.WidthDec * b.HeightDec)) / 1728
+                  / CASE WHEN imp.UserId IS NOT NULL THEN b.DimsFixDivisor ELSE 1.0 END
+        END)
+      + COUNT(DISTINCT CASE WHEN b.ImpossibleSku = 1 THEN b.BinNumber END)
+        * CASE b.TypeId WHEN 1 THEN 0.91 WHEN 2 THEN 60.0 WHEN 3 THEN 6.71
+                        WHEN 4 THEN 30.0 WHEN 5 THEN 120.0 WHEN 6 THEN 0.91
+                        WHEN 7 THEN 6.71 WHEN 8 THEN 80.0 WHEN 9 THEN 240.0
+                        WHEN 10 THEN 0.91 WHEN 11 THEN 0.91 ELSE 0.0 END  AS Product_cube_stored,
+    SUM(CAST(b.ImpossibleSku AS INT))                                      AS impossible_sku_rows,
     SUM(b.Quantity)                                                                  AS units_stored,
     COUNT(DISTINCT b.InventoryId)                                                    AS dist_SKUs,
     MAX(st.true_dist_SKUs)                                                           AS true_dist_SKUs,
