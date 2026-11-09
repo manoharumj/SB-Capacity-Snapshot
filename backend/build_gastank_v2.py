@@ -396,20 +396,30 @@ MAX_SLOPE_FRACTION_OF_LEVEL = 0.05
 # directly inflates pallet projections ~60×. Lookup is by DIM_PackageType.TypeName
 # (so "Pallette" misspelling stays). Default for unknown types: 60 cu ft.
 CUBE_PER_LOC_BY_TYPE: dict[str, float] = {
-    "Bin":          0.91,
+    "Bin":          0.94,   # chart: 21x7x11 = 0.936; was 0.91
     "Pallette":    60.00,
     "Shelf":        6.71,
     "HalfPallet":  30.00,
     "DoublePallet":120.00,
     "Tote":         0.11,
     "Cart":         2.00,
-    # Variants — treat similarly to their parent type
-    "RingBin":      0.91,
-    "ShoeShelf":    6.71,
-    "TallPallet":  60.00,
+    # MEASURED, not inferred from the parent type (2026-11-06). These five were
+    # "treat similarly to their parent type" — a ring bin sized as a bin, a shoe
+    # shelf as a shelf — which the capacity team's storage chart contradicts on
+    # all but TallPallet: ShoeShelf is 2.00 not 6.71, RingBin 0.11 not 0.91,
+    # DrawerBinL 2.19 and DrawerBinS 1.12, not 0.91 apiece. The chart is
+    # self-verifying (L x W x H / 1728 == its Cube column) and its Bin / Pallet /
+    # Shelf rows already matched this table, which is how the guessed ones stood
+    # out. See pe_factors.py for the full table and the PE side.
+    # This divisor governs how many locations an incremental cubic foot mints, so
+    # an over-stated cu ft minted too FEW: a merchant growing into shoe shelves
+    # was credited 6.71 cu ft per location against a real 2.00.
+    "RingBin":      0.11,
+    "ShoeShelf":    2.00,
+    "TallPallet":  60.00,   # NOT on the chart; still unreconciled (60/75/80)
     "BulkPallet": 240.00,
-    "DrawerBinS":   0.91,
-    "DrawerBinL":   0.91,
+    "DrawerBinS":   1.12,
+    "DrawerBinL":   2.19,
     "N/A":          0.00,
 }
 # BulkPallet was 60.00 until 2026-10-12 — i.e. the allocator believed a bulk
@@ -1089,6 +1099,17 @@ def load_excel_state() -> dict[str, pd.DataFrame]:
         sheets["universe"] = sheets["universe"][~sheets["universe"][
             "FulfillmentCenterTypeDesc"].isin({"Hub", "Long Term Storage"})].copy()
 
+    # The WRO book prefers the Power BI "Est Pallets" basis over the sheet's dims-derived
+    # cube — same WROs (units agree to 0.1%), sound PE. See backend/wro_book.py for the
+    # reconciliation and for the overdue-dating policy. Falls back to the sheet just read.
+    try:
+        from backend.wro_book import load_wro_book, log_wro_book
+        _wro_df, _wro_meta = load_wro_book(universe=sheets["universe"])
+        sheets["inbound_wro"] = _wro_df
+        log_wro_book(_wro_meta)
+    except Exception as e:
+        logger.warning("WRO book: %s — keeping the inbound_wro sheet as read", e)
+
     # Accumulating sidecar — see docstring.
     try:
         from backend.db import read_big_sheet
@@ -1558,7 +1579,21 @@ def fit_trend(values: pd.Series, n: int = TREND_MONTHS) -> tuple[float, float]:
     x = np.arange(len(tail))
     slope, intercept = np.polyfit(x, tail.values.astype(float), 1)
     level_at_last = intercept + slope * (len(tail) - 1)
-    return float(max(level_at_last, 0)), float(slope)
+    # A linear fit that extrapolates BELOW ZERO has left its valid range; it has
+    # not forecast zero. Clamping it to 0 asserted "this merchant receives
+    # nothing for the next eight months" for 638 established merchant-sites
+    # holding 10,896 PE — every one of which has non-zero receipts inside the
+    # very window being fitted (the all-zero case returns earlier, above). Those
+    # rows then showed as perfectly flat lines held up only by
+    # INVENTORY_FLOOR_AT_CURRENT: the model had no opinion while presenting one.
+    # Fall back to an OBSERVED statistic instead of an asserted zero — the mean
+    # of the window's non-zero months, which is what the merchant actually
+    # received when they received anything. Still well below the fitted level
+    # for a declining merchant, so it does not undo the decline.
+    if level_at_last <= 0:
+        _nz = tail[tail > 0]
+        return float(_nz.mean()) if len(_nz) else 0.0, float(slope)
+    return float(level_at_last), float(slope)
 
 
 def _clip_seasonality_idx(idx: float) -> float:
@@ -1589,10 +1624,28 @@ def merchant_seasonality(
     out: dict[pd.Period, float] = {}
     for fm in future_months:
         prior = fm - 12
-        if prior in history_pivot_row.index:
-            v = history_pivot_row[prior]
-            if pd.notna(v) and v > 0:
-                out[fm] = _clip_seasonality_idx(float(v) / float(avg))
+        if prior not in history_pivot_row.index:
+            continue            # genuinely no observation — caller uses network idx
+        v = history_pivot_row[prior]
+        if pd.isna(v):
+            continue            # ditto
+        if v > 0:
+            out[fm] = _clip_seasonality_idx(float(v) / float(avg))
+        else:
+            # OBSERVED ZERO (2026-11-03). A zero prior-year month used to be
+            # skipped like a missing one, so the caller fell back to the network
+            # index of ~1.0 and projected an AVERAGE month of receipts into a
+            # month this merchant historically received nothing. Measured on the
+            # 2026-11-02 build: 32% of all projected organic inbound —
+            # 143,956 PE — landed in months with zero prior-year receipts, while
+            # the months they genuinely do receive were projected at 0.808x of
+            # what actually happened. The total roughly survived and the PHASING
+            # did not, which is the only thing a seasonal index is for.
+            # Zero is the MODAL observation for inbound (median 10 of 12 months
+            # across all merchant-sites), because it is the weeks between
+            # trucks — not a data gap. An intermittent merchant should project
+            # intermittently.
+            out[fm] = 0.0
     return out
 
 
@@ -1803,7 +1856,7 @@ def aggregate_wro_by_month(
     """Future-scheduled WRO units, per (UserId, FCId, MonthStart)."""
     if wro.empty:
         return pd.DataFrame(columns=["UserId", "FulfillmentCenterId",
-                                      "MonthStart", "wro_units"])
+                                      "MonthStart", "wro_units", "wro_cube"])
     df = wro.copy()
     df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
     today = pd.Timestamp(datetime.today().date())
@@ -1811,17 +1864,22 @@ def aggregate_wro_by_month(
     df = df[(df["Date"] >= today) & (df["Date"] <= cutoff)]
     if df.empty:
         return pd.DataFrame(columns=["UserId", "FulfillmentCenterId",
-                                      "MonthStart", "wro_units"])
+                                      "MonthStart", "wro_units", "wro_cube"])
     df["UserId"] = pd.to_numeric(df["UserId"], errors="coerce").astype("Int64")
     df["FulfillmentCenterId"] = pd.to_numeric(
         df["FulfillmentCenterId"], errors="coerce"
     ).astype("Int64")
     df["Inbound_Units"] = pd.to_numeric(df["Inbound_Units"], errors="coerce").fillna(0.0)
+    # Cube is carried alongside units because the two are INDEPENDENT observations
+    # of the same booking and must not be derived from one another — see the
+    # WRO_BOOKED_CUBE note at the volume loop.
+    df["Inbound_Cube"] = (pd.to_numeric(df.get("Inbound_Cube"), errors="coerce")
+                          .fillna(0.0) if "Inbound_Cube" in df.columns else 0.0)
     df["MonthStart"] = df["Date"].dt.to_period("M")
     df = df[df["MonthStart"].isin(future_months)]
     g = df.groupby(["UserId", "FulfillmentCenterId", "MonthStart"], as_index=False)[
-        "Inbound_Units"
-    ].sum().rename(columns={"Inbound_Units": "wro_units"})
+        ["Inbound_Units", "Inbound_Cube"]
+    ].sum().rename(columns={"Inbound_Units": "wro_units", "Inbound_Cube": "wro_cube"})
     return g
 
 
@@ -1909,6 +1967,13 @@ def build_projections(
         (r["UserId"], r["FulfillmentCenterId"], r["MonthStart"]): r["wro_units"]
         for _, r in wro_by_month.iterrows()
     }
+    # Booked CUBE for the same key. The WRO book's cube is Est Pallets x 60 from
+    # the Power BI model (see backend/wro_book.py) — a counted pallet position,
+    # not a dims-derived figure.
+    wro_cube_lookup: dict[tuple[int, int, pd.Period], float] = {
+        (r["UserId"], r["FulfillmentCenterId"], r["MonthStart"]): r.get("wro_cube", 0.0)
+        for _, r in wro_by_month.iterrows()
+    } if "wro_cube" in wro_by_month.columns else {}
 
     # New_lite partial-arrival ramp target (see NEW_LITE_PIPELINE_RAMP for the
     # full history). Two candidate sources, merged per (UserId, Region) — max
@@ -2092,11 +2157,27 @@ def build_projections(
     )
 
     rows_out: list[dict[str, Any]] = []
+    # A row with no resolvable FulfillmentCenterId cannot be projected — the
+    # month lookups are keyed on (uid, fc). It used to be dropped in silence,
+    # which is the same failure CLAUDE.md records for the universe sheet, just
+    # from the other side: a merchant-site holding REAL inventory leaves the
+    # build and nothing says so. Caught 2026-11-02 — AMOS SWEETS at ONT-11 San
+    # Bernardino, 349,066 units / 37,224 cu ft, vanished from one build to the
+    # next because ONT-11 had dropped out of `universe` (it is still in
+    # `historical` with 746 rows). The FC id resolves from universe, then Site
+    # Plan by airport prefix; when a live site leaves universe and Site Plan is
+    # absent, both miss. Still dropped — projecting a site the universe has
+    # retired is a bigger decision than this loop should make — but never
+    # quietly, and the stored position is reported so the size is visible.
+    unresolved: list[tuple[str, Any, float]] = []
 
     for _, row in all_merchants.iterrows():
         uid = row.get("UserId")
         fc = row.get("FulfillmentCenterId")
         if pd.isna(uid) or pd.isna(fc):
+            vol = float(row.get("VolumeStored") or 0.0)
+            if vol > 0 or float(row.get("StoredUnits") or 0.0) > 0:
+                unresolved.append((str(row.get("SiteName")), uid, vol))
             continue
 
         bucket = classify_bucket(row, today_period, out_pivot, in_pivot)
@@ -2293,6 +2374,7 @@ def build_projections(
         #   "+wroactual"— a clamp above tried to cut inbound BELOW the booked
         #                 WRO and was overruled (see WRO_ACTUALS_PRIORITY)
         in_units, out_units, out_source, in_source = {}, {}, {}, {}
+        wro_booked_cube: dict[pd.Period, float] = {}
         for fm in future_months:
             if bucket == "deadwood":
                 # A booked WRO overrules the deadwood lock. Deadwood means
@@ -2340,6 +2422,53 @@ def build_projections(
                 in_units[fm] = organic_in[fm]
                 in_source[fm] = "organic"
 
+            # ── Outbound: prefer the Analytics-DB unit forecast where it
+            # exists (per-(UserId, FC_Id, Month)). Falls back to organic
+            # for months past the forecast horizon, or merchants with no
+            # forecast row (e.g. pipeline_only — they don't have a UserId
+            # in unit_forecast_merchant yet).
+            uid_int = int(uid) if pd.notna(uid) else None
+            fc_int  = int(fc)  if pd.notna(fc)  else None
+            forecasted = None
+            if uid_int is not None and fc_int is not None:
+                forecasted = unit_forecast_lookup.get((uid_int, fc_int, fm))
+            if forecasted is not None and forecasted > 0:
+                val = float(forecasted)
+                # Clamp the demand forecast to a sane multiple of the merchant's
+                # own trailing-actual outbound — the forecast runs ~2x hot vs
+                # fulfilled reality and was over-draining merchants to zero.
+                if (OUTBOUND_FORECAST_MAX_MULT > 0 and trailing_out_actual > 0
+                        and val > OUTBOUND_FORECAST_MAX_MULT * trailing_out_actual):
+                    out_units[fm]  = OUTBOUND_FORECAST_MAX_MULT * trailing_out_actual
+                    out_source[fm] = "fcap"   # forecast capped to trailing-actual
+                else:
+                    out_units[fm]  = val
+                    out_source[fm] = "forecast"
+            else:
+                out_units[fm]  = organic_out[fm]
+                out_source[fm] = "organic"
+
+            # OUTBOUND IS RESOLVED FIRST (moved above the inbound clamps,
+            # 2026-11-03). Every clamp below reasons FROM outbound to decide how
+            # much inbound is plausible, and until this move they all read
+            # `organic_out` while the row actually shipped `out_units` — which
+            # prefers the Analytics forecast whenever one exists. 20,668 of
+            # 88,296 future merchant-months ship a forecast figure, so on all of
+            # them the clamps bound against a number the row never uses.
+            # Measured on the 2026-11-02 canonical before this change:
+            #   * 4,420 rows labelled `organic+floor` had In Units < Out Units —
+            #     15.9% of all +floor rows, 10.8M units of drawdown on rows whose
+            #     provenance says the in>=out floor RAISED them. Their Out Source
+            #     was forecast/fcap on every one and `organic` on none.
+            #   * 6,782 rows sat above the demand cap's own 2x line carrying no
+            #     +capped label at all; of the rows that WERE +capped, only 51.9%
+            #     landed within 1% of 2x the outbound actually shown.
+            # The flow floor was inert and INVENTORY_FLOOR_AT_CURRENT (a level
+            # clamp, unlabelled) was silently doing its job instead.
+            # `organic_out` is still the right basis for pipeline_only and for
+            # months past the forecast horizon — in both cases out_units falls
+            # back to it, so the clamps below now simply read the figure the row
+            # ships, whatever produced it.
             # Steady-state semantics:
             #   apply_lock  — explicitly listed merchants (RYZE et al.) where
             #                 the user has confirmed steady-state. Force in =
@@ -2358,11 +2487,11 @@ def build_projections(
             if bucket in {"established", "new_lite"} and in_overrides:
                 apply_lock = True
             if apply_lock:
-                in_units[fm] = organic_out[fm]
+                in_units[fm] = out_units[fm]
                 in_source[fm] = in_source.get(fm, "organic") + "+steady"
             elif apply_floor:
-                if organic_out[fm] > in_units[fm]:
-                    in_units[fm] = organic_out[fm]
+                if out_units[fm] > in_units[fm]:
+                    in_units[fm] = out_units[fm]
                     in_source[fm] = in_source.get(fm, "organic") + "+floor"
 
             # Demand-anchored per-month cap. Inbound at any month can't exceed
@@ -2373,8 +2502,8 @@ def build_projections(
             # inbound for months — vol then flat-tops at the volume cap and
             # the chart looks like a hard ceiling rather than a forecast.
             # Pipeline_only is exempt — bounded by EstimatedCube already.
-            if bucket in {"established", "new_lite"} and organic_out[fm] > 0:
-                _demand_cap = MONTHLY_IN_OUT_RATIO * organic_out[fm]
+            if bucket in {"established", "new_lite"} and out_units[fm] > 0:
+                _demand_cap = MONTHLY_IN_OUT_RATIO * out_units[fm]
                 if _demand_cap < in_units[fm]:
                     in_units[fm] = _demand_cap
                     in_source[fm] = in_source.get(fm, "organic") + "+capped"
@@ -2413,7 +2542,7 @@ def build_projections(
                 if (pd.notna(trailing_3mo) and pd.notna(baseline_12mo)
                         and baseline_12mo > 0
                         and (trailing_3mo / baseline_12mo) < WIND_DOWN_TRAILING_RATIO):
-                    in_cap = max(baseline_12mo, organic_out[fm])
+                    in_cap = max(baseline_12mo, out_units[fm])
                     if in_units[fm] > in_cap:
                         in_units[fm] = in_cap
                         in_source[fm] = in_source.get(fm, "organic") + "+winddown"
@@ -2454,31 +2583,31 @@ def build_projections(
                          if f"+{m}" in in_source.get(fm, "")]
                 in_source[fm] = "+".join([_base] + _kept + ["wroactual"])
 
-            # ── Outbound: prefer the Analytics-DB unit forecast where it
-            # exists (per-(UserId, FC_Id, Month)). Falls back to organic
-            # for months past the forecast horizon, or merchants with no
-            # forecast row (e.g. pipeline_only — they don't have a UserId
-            # in unit_forecast_merchant yet).
-            uid_int = int(uid) if pd.notna(uid) else None
-            fc_int  = int(fc)  if pd.notna(fc)  else None
-            forecasted = None
-            if uid_int is not None and fc_int is not None:
-                forecasted = unit_forecast_lookup.get((uid_int, fc_int, fm))
-            if forecasted is not None and forecasted > 0:
-                val = float(forecasted)
-                # Clamp the demand forecast to a sane multiple of the merchant's
-                # own trailing-actual outbound — the forecast runs ~2x hot vs
-                # fulfilled reality and was over-draining merchants to zero.
-                if (OUTBOUND_FORECAST_MAX_MULT > 0 and trailing_out_actual > 0
-                        and val > OUTBOUND_FORECAST_MAX_MULT * trailing_out_actual):
-                    out_units[fm]  = OUTBOUND_FORECAST_MAX_MULT * trailing_out_actual
-                    out_source[fm] = "fcap"   # forecast capped to trailing-actual
-                else:
-                    out_units[fm]  = val
-                    out_source[fm] = "forecast"
-            else:
-                out_units[fm]  = organic_out[fm]
-                out_source[fm] = "organic"
+            # ── WRO_BOOKED_CUBE (2026-11-03). A booked WRO is TWO observations:
+            # how many units are coming, and how many pallet positions they will
+            # occupy (Est Pallets from the Power BI model). The loop carries state
+            # in units and converts with the merchant's own ACU
+            # (VolumeStored / StoredUnits), so until now a booking's cube came out
+            # as `booked_units x standing ACU` — the dims-derived quantity
+            # backend/wro_book.py exists to stop using, and a quantity that is in
+            # any case the wrong converter: a truckload's pallet density is not the
+            # merchant's standing on-hand density.
+            # Measured on the 2026-11-02 build, 1,678 pairs with WRO-sourced
+            # months: booked 48,677 PE, engine booked 95,569 PE — 1.96x,
+            # +46,892 PE. Median pair 1.08x, so the typical merchant was fine and
+            # 462 pairs above 2x carried 44,574 PE of the excess. Only 24 of those
+            # were formally dims_suspect, i.e. this was never confined to the known
+            # dims-poisoned merchants. Worst: Vuori @ ARR-1 3,778 -> 7,999 PE,
+            # AMOS @ ABE-5 341 -> 3,193, Truvani @ MDW-14 114 -> 215.
+            # Recorded ONLY where the booking is what the month ships (In Source
+            # base == "wro"). Where organic inbound exceeds the booking the month
+            # is a mix and the merchant's ACU remains the right converter for the
+            # excess, so those are deliberately left alone.
+            if wro_cube_lookup and in_source.get(fm, "").split("+")[0] == "wro":
+                _bc = float(wro_cube_lookup.get((uid, fc, fm), 0.0) or 0.0)
+                if _bc > 0:
+                    wro_booked_cube[fm] = _bc
+
 
         # Volume projection — outbound capped at available stock,
         # total volume capped at MAX_VOLUME_GROWTH_MULTIPLE × start_vol
@@ -2552,22 +2681,71 @@ def build_projections(
         floor_lift_end = 0.0
         vol_series: dict[pd.Period, float] = {}
         for fm in future_months:
-            # Inbound first (so today's arrival is shippable next month)
-            running_units += in_units[fm]
+            # Inbound first (so today's arrival is shippable next month).
+            # On a month the booking drives, advance the position by the BOOKED
+            # cube rather than units x standing ACU (see WRO_BOOKED_CUBE above).
+            # The loop is unit-denominated, so the booked cube is expressed as the
+            # units-equivalent that reproduces it exactly at this merchant's ACU:
+            # `running_units` then carries the right cube, and the per-type
+            # location allocation downstream (which reads vol_series) stays
+            # consistent with it. `in_units[fm]` is NOT overwritten — the booked
+            # units are a real observation and remain what the Occ tab reports;
+            # the difference between the two is the truck's density, and it is
+            # surfaced on the export sheet as Booked_WRO_Cuft.
+            # SPLIT THE MONTH (corrected 2026-11-03, same day): the booked
+            # portion converts at the booking's own density, the inferred
+            # remainder at the merchant's ACU. The first cut of this block
+            # replaced in_units[fm] outright whenever the In Source BASE was
+            # "wro" — but "wro+floor" has base "wro", and on those months the
+            # steady-state floor has already raised inbound ABOVE the booking
+            # because organic replenishment exceeds the truck. Replacing the
+            # whole figure silently discarded that lift: 690 months on the
+            # 2026-11-02 labels, where floored inbound ran 2.55x the booked
+            # units (27.16M vs 10.66M), worth -31,617 PE — 79% of the block's
+            # total effect, and in the wrong direction. The comment above
+            # already said those months were "deliberately left alone"; now the
+            # code does it. "+wroactual" months need no special case: the
+            # restore sets in_units == the booking, so _excess is 0.
+            _add_units = in_units[fm]
+            _bc = wro_booked_cube.get(fm, 0.0)
+            if _bc > 0 and cube_per_unit > 0:
+                _booked_u = float(wro_lookup.get((uid, fc, fm), 0.0) or 0.0)
+                _excess = max(in_units[fm] - _booked_u, 0.0)
+                _add_units = _bc / cube_per_unit + _excess
+            running_units += _add_units
             # Cap outbound at available units — can't ship what's not there
             requested = out_units[fm]
             shipped = min(requested, max(running_units, 0))
             if requested > shipped + 0.5:  # got materially capped
-                out_source[fm] = "capped"
+                # Append rather than overwrite (2026-11-03): assigning "capped"
+                # destroyed whether the underlying outbound was `forecast`,
+                # `fcap` or `organic` on 2,431 rows — the same provenance loss
+                # `In Source` exists to prevent.
+                out_source[fm] = (out_source.get(fm) or "organic") + "+stockout"
             out_units[fm] = shipped
             running_units -= shipped
             running_vol = max(running_units * cube_per_unit, 0.0)
             # Apply volume-growth cap. If we hit the cap, also clip running_units
             # back so loc projections stay consistent with capped volume.
             if running_vol > vol_cap:
+                # LEVEL CLAMPS ARE NOW LABELLED AND In Units IS REDUCED TO WHAT
+                # ACTUALLY ENTERED (2026-11-03). The volume cap is the most
+                # binding clamp in the engine — 13,840 future merchant-months
+                # across 1,512 merchant-sites (22% of the book) sit exactly on
+                # it — and it was invisible twice over: it clipped
+                # `running_units` without touching the `In Units` the Occ tab
+                # reports, and `In Source` had no token for it (nor for the
+                # inventory floor), so a row could read `organic+floor,
+                # In Units 2.1M` while the position never received those units.
+                # 511,501 PE-months were cut this way with no trace on the row.
+                _before_u = running_units
                 running_vol = vol_cap
                 if cube_per_unit > 0:
                     running_units = running_vol / cube_per_unit
+                _cut = min(max(_before_u - running_units, 0.0), in_units[fm])
+                if _cut > 0.5:
+                    in_units[fm] = in_units[fm] - _cut
+                    in_source[fm] = (in_source.get(fm) or "organic") + "+volcap"
             # Recent-baseline floor LAST, after the growth cap so it can't be
             # clipped away. This is a LEVEL clamp on the displayed series
             # (vol_series, which the loc-type allocation reads) and deliberately
@@ -2588,6 +2766,16 @@ def build_projections(
                 floor_lift_max = max(floor_lift_max, lift)
                 floor_lift_end = lift                # prop at the last bound month
                 running_vol = _floor_this_month
+                # Labelled from 2026-11-03. This is the clamp most people mean
+                # by "the floor", and it was the only major one with no token:
+                # 10,923 merchant-months were propped by it (324,563 PE-months)
+                # with nothing on the row to say so, while the `+floor` token
+                # refers to the entirely different FLOW floor (in >= out). A
+                # reader could not tell a merchant genuinely holding its level
+                # from one being held there. `In Units` is deliberately NOT
+                # raised to match — see the note above on why re-injecting
+                # floored units compounds into false growth.
+                in_source[fm] = (in_source.get(fm) or "organic") + "+invfloor"
             else:
                 floor_lift_end = 0.0                 # natural caught up this month
             vol_series[fm] = running_vol
@@ -2847,6 +3035,15 @@ def build_projections(
             # and the recent-baseline floor held them flat. Cross-ref
             # trailing_out_cuft_mo to isolate high-outbound fast-shippers we've
             # put a ceiling on (the ones most worth a manual sanity check).
+            # Booked cube that drove the position instead of units x ACU, and
+            # what the old units x ACU route would have produced — so the change
+            # is auditable per row rather than silent (see WRO_BOOKED_CUBE).
+            "Booked_WRO_Cuft":      round(sum(wro_booked_cube.values()), 1),
+            "Booked_WRO_Months":    int(len(wro_booked_cube)),
+            "WRO_ACU_Cuft_Was":     round(sum(min(in_units[m],
+                                                  float(wro_lookup.get((uid, fc, m), 0.0) or 0.0))
+                                              * cube_per_unit
+                                              for m in wro_booked_cube), 1),
             "floor_applied":        bool(floor_bound_months > 0),
             "floor_months":         int(floor_bound_months),
             "floor_lift_max_cuft":  round(floor_lift_max, 1),
@@ -2889,6 +3086,16 @@ def build_projections(
                 sum(loc_series[fm].values()) * reach_ratio, 1)
         rows_out.append(rec)
 
+    if unresolved:
+        unresolved.sort(key=lambda t: -t[2])
+        tot = sum(v for _, _, v in unresolved)
+        logger.warning(
+            "DROPPED %d merchant-site row(s) holding real inventory: no FulfillmentCenterId "
+            "(site absent from `universe` and from Site Plan). %.0f cu ft (~%.0f PE) is NOT in "
+            "this projection. Add the site back to universe, or restore data/Site Plan.xlsx.",
+            len(unresolved), tot, tot / RAMP_CUFT_PER_PE)
+        for site, uid, vol in unresolved[:10]:
+            logger.warning("    %-32s uid=%-9s %12s cu ft", site[:32], uid, f"{vol:,.0f}")
     return pd.DataFrame(rows_out)
 
 
