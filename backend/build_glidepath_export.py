@@ -241,8 +241,19 @@ def main() -> int:
     sh_r = _fullness_frame(rch, present, cap_r, "Reach_Total PE", "Reach_Free Space")
 
     occ = mm.copy()
-    if "Code" not in occ.columns:
-        occ["Code"] = occ["SiteName"].astype(str).str.split(" ").str[0]
+    # Code is the airport-code key most pivots of this tab group on, and it comes
+    # from universe.SC_SiteCode — which is NULL for brand-new sites (5 of 73 on the
+    # 2026-11-02 build: DFW-16, MKE-3, ONT-20, ONT-21, SYD-4). The old guard only
+    # created the column when it was absent ENTIRELY, so a column that existed but
+    # carried blanks was left alone and those sites silently fell out of every
+    # Code-keyed pivot while still being present in the sheet — 999 rows / 80
+    # merchants / 12,093 PE at the horizon on that build, ONT-21 among them.
+    # Fill per-row instead, from SiteName, whose leading token IS the code:
+    # site_key() reproduces all 68 populated codes exactly. Rows with no SiteName
+    # (unrouted pipeline) keep a blank Code, because they genuinely have no site.
+    from backend.pe_factors import site_key
+    _derived = occ["SiteName"].map(lambda v: site_key(v) if pd.notna(v) else None)
+    occ["Code"] = (occ["Code"].fillna(_derived) if "Code" in occ.columns else _derived)
     occ = occ[[c for c in OCC_COLS if c in occ.columns]]
 
     tag = f" {ENGINE.upper()} build"
