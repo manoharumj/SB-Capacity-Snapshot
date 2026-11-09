@@ -40,6 +40,39 @@ Network effect of the correction: -57 PE (-0.02%), but site-level effects are
 material where those types concentrate — MDW-14 Bolingbrook 5 -13.5%,
 MKE-2 Kenosha +9.7%, FTW-1 Fort Worth +3.4%, ARR-1 North Aurora +2.5%.
 
+FOUR OF THESE CAME FROM A NAME, NOT A MEASUREMENT (corrected 2026-11-06).
+RingBin, ShoeShelf and DrawerBinS/L were set by CLASS — "RingBin/ShoeShelf/
+DrawerBin use bin/shelf-class sizes" — i.e. a ring bin was treated as a bin and
+a shoe shelf as a shelf because of what the type is called. The capacity team's
+storage chart gives the actual dimensions and pallet equivalents, and the chart
+is self-verifying: L x W x H / 1728 reproduces its own Cube column on every row.
+
+    type          dims        cu ft   per 2 pallets   PE/loc     was
+    Bin           21x7x11      0.94        72          1/36      1/36    ok
+    Pallet        48x40x54    60.00         2          1/1       1/1     ok
+    Shelf         42x12x23     6.71        21          1/10.5    1/10.5  ok
+    ShoeShelf     12x12x24     2.00        32          1/16      1/10.5  WRONG
+    RingBin       4x12x4       0.11       108          1/54      1/36    WRONG
+    DrawerBinL    23x17x10     2.19        55          1/27.5    1/10.5  WRONG
+    DrawerBinS    23x14x7      1.12       107          1/53.5    1/10.5  WRONG
+
+A shoe shelf is a THIRD of a shelf's cube and fits 16 to a pallet, not 10.5; a
+ring bin is an EIGHTH of a bin and fits 54, not 36. Measured effect on the
+2026-11-06 location master: **-4,643 PE of network capacity** — ShoeShelf
+-2,047 (62,537 locations), DrawerBinL -1,610 (27,354), DrawerBinS -986
+(12,876), RingBin 0 (none built yet, so it is free to fix now). Site-level is
+where it bites: ORD-1 Yorkville -7.2%, MDW-10 Bolingbrook 3 -5.4%, PHL-2
+Trenton -4.4%, DFW-11 Denton -3.1%.
+
+Bin, Pallet and Shelf already agreed with the chart, which is the tell that the
+other four were inferred rather than looked up: the three types someone had a
+real number for are right, and the four they had to guess a class for are not.
+
+TallPallet and BulkPallet are NOT on this chart and are unchanged. TallPallet's
+cu ft remains unreconciled (80 in TYPE_CUFT_CAP, 60 in CUBE_PER_LOC_BY_TYPE,
+75 implied by 1.25 x 60); all 2,988 of them are at MDW-14, so beam spacing
+there settles it.
+
 NOT the same thing as cu-ft per location. `build_gastank_v2.CUBE_PER_LOC_BY_TYPE`
 and `data_quality.TYPE_CUFT_CAP` hold physical cu-ft/loc and are a different
 quantity — do not "fix" them with these numbers. (Note they also disagree with
@@ -55,12 +88,12 @@ PE_FACTOR: dict[str, float] = {
     "Shelf":        1 / 10.5,
     "HalfPallet":   0.5,
     "DoublePallet": 2.0,
-    "RingBin":      1 / 36.0,
-    "ShoeShelf":    1 / 10.5,
+    "RingBin":      1 / 54.0,
+    "ShoeShelf":    1 / 16.0,
     "TallPallet":   1.25,      # raw 0.8  (override — DIM_PackageType stores 0)
     "BulkPallet":   4.0,       # raw 0.25 (override — DIM_PackageType stores 0)
-    "DrawerBinS":   1 / 10.5,  # raw 10.5 (override — DIM_PackageType stores 0)
-    "DrawerBinL":   1 / 10.5,  # raw 10.5 (override — DIM_PackageType stores 0)
+    "DrawerBinS":   1 / 53.5,  # raw 10.5 (override — DIM_PackageType stores 0)
+    "DrawerBinL":   1 / 27.5,  # raw 10.5 (override — DIM_PackageType stores 0)
 }
 
 # Alias — several consumers historically called it PE_FACTORS (plural).

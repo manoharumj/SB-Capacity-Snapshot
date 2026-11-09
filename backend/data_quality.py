@@ -28,11 +28,16 @@ import pandas as pd
 # Physical cuft per occupied location, by DIM_PackageType.Type name.
 # RingBin/ShoeShelf/DrawerBin use bin/shelf-class sizes (DIM_PackageType is
 # authoritative for names; historical.sql's 6=Tote/7=Cart comment is stale).
+# Physical cu ft per location. Bin / Pallette / Shelf / ShoeShelf / RingBin /
+# DrawerBinS / DrawerBinL are the capacity team's storage chart (2026-11-06),
+# where L x W x H / 1728 reproduces the chart's own Cube column on every row —
+# see pe_factors.py for the full table and what it corrected. The four that
+# changed had been set by TYPE NAME rather than by measurement.
 TYPE_CUFT_CAP = {
-    "N/A": 0.0, "Bin": 0.91, "Pallette": 60.0, "Shelf": 6.71,
-    "HalfPallet": 30.0, "DoublePallet": 120.0, "RingBin": 0.91,
-    "ShoeShelf": 6.71, "TallPallet": 80.0, "BulkPallet": 240.0,
-    "DrawerBinS": 0.91, "DrawerBinL": 0.91,
+    "N/A": 0.0, "Bin": 0.94, "Pallette": 60.0, "Shelf": 6.71,
+    "HalfPallet": 30.0, "DoublePallet": 120.0, "RingBin": 0.11,
+    "ShoeShelf": 2.0, "TallPallet": 80.0, "BulkPallet": 240.0,
+    "DrawerBinS": 1.12, "DrawerBinL": 2.19,
 }
 # BulkPallet was 120.0 until 2026-10-07. CLAUDE.md recorded this table as
 # disagreeing with pe_factors.PE_FACTOR on BulkPallet and marked it unresolved;
