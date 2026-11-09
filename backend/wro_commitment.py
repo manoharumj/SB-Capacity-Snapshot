@@ -44,17 +44,29 @@ Only OPEN WROs are counted. `inbound_wro` is a full-replace open-orders
 snapshot (not a key-merge — see CLAUDE.md "Large-sheet pickle sidecars"), so
 nothing in it has been received yet and none of it is already inside `Now`.
 
-DIMS-SUSPECT ROWS GET NO FLOOR. The floor is derived from `Inbound_Cube`,
-which is the SAME cube quantity that is corrupted for merchants with inflated
-item dims — so applying it to those rows is circular: bad cube would be used to
-justify releasing the cap that exists to contain bad cube. Measured on the
-2026-10-05 data before this exclusion was added, the floor handed AMOS SWEETS
-+1,751 PE of peak at ONT-11 and +1,015 at ABE-5, which is exactly backwards:
-the cap is load-bearing there. `data_quality.py` already states the rule —
-"when dims_suspect, prefer PE / type-loc-based cube over VolumeStored-derived
-numbers" — and a WRO floor is a VolumeStored-derived number, so it is excluded
-under the project's existing convention rather than a new one. Those merchants
-keep the plain 12% ladder until their dims are fixed at source.
+DIMS-SUSPECT ROWS GET NO FLOOR — *WHEN THE BOOK IS DIMS-DERIVED*. The floor used
+to be derived from `Inbound_Cube` as `queries/inbound_wro.sql` computes it, which
+is the SAME cube quantity that is corrupted for merchants with inflated item
+dims — so applying it to those rows was circular: bad cube justifying release of
+the cap that exists to contain bad cube. Measured on the 2026-10-05 data before
+the exclusion was added, the floor handed AMOS SWEETS +1,751 PE of peak at
+ONT-11 and +1,015 at ABE-5, which is exactly backwards: the cap is load-bearing
+there. `data_quality.py` already states the rule — "when dims_suspect, prefer
+PE / type-loc-based cube over VolumeStored-derived numbers".
+
+THE EXCLUSION LIFTS AUTOMATICALLY ON THE POWER BI BASIS (2026-11-02). `wro_book`
+now prefers the IB Forecast model's `Est Pallets`, which counts pallet positions
+from each SKU's recorded pallet pack and never touches item dims. The
+circularity argument is specific to dims-derived cube, so on that basis it does
+not apply and the exclusion would be throwing away a sound floor: 17 flagged
+pairs carry 2,478 PE of booked-but-unfloored WRO on the 2026-11-02 book, led by
+LTN-1 uid=412550 (869 PE) and MDW-11 uid=415285 (690 PE). The other floor input,
+`now_pe`, comes from the PE pivot (location counts), so with a pallet-pack book
+no part of the floor is dims-derived.
+
+`floor_exclusions()` makes that decision ONCE and both cap implementations call
+it, rather than each deciding for itself — the 2026-09-08 ramp exemption had to
+be written twice because they diverge otherwise.
 """
 from __future__ import annotations
 
@@ -98,6 +110,39 @@ def dims_suspect_pairs(export: pd.DataFrame | None) -> set[tuple[str, int]]:
     return out
 
 
+def _book(source: pd.DataFrame | None) -> tuple[pd.DataFrame | None, str]:
+    """The open-WRO frame and the basis its cube is on ("pallets" or "dims").
+
+    A frame handed in by a caller is used as given and assumed to be whatever that caller
+    loaded; only the default path knows which source it read.
+    """
+    if source is not None:
+        return source, "caller"
+    try:
+        from backend.wro_book import load_wro_book
+        df, meta = load_wro_book()
+        return df, ("pallets" if meta["source"] == "powerbi" else "dims")
+    except Exception:
+        pass
+    try:
+        return pd.read_excel(EXCEL_FILE, sheet_name="inbound_wro"), "dims"
+    except Exception:
+        return None, "dims"
+
+
+def floor_exclusions(export: pd.DataFrame | None) -> set[tuple[str, int]]:
+    """(SiteName, UserId) pairs the WRO floor must skip, given the book actually in use.
+
+    Dims-suspect rows are excluded only while the book's cube is dims-derived. On the Power
+    BI pallet-pack basis nothing about the floor comes from item dims, so the exclusion is
+    dropped — see the module docstring. Both cap implementations call this; neither decides.
+    """
+    _, basis = _book(None)
+    if basis == "pallets":
+        return set()
+    return dims_suspect_pairs(export)
+
+
 def booked_wro_pe_by_month(
     months: list[str],
     *,
@@ -114,11 +159,8 @@ def booked_wro_pe_by_month(
     uses, so a WRO dated outside the window — including the 9999-12-31 sentinel
     rows that carry no real date — simply never matches and is ignored.
     """
-    try:
-        df = source if source is not None else pd.read_excel(
-            EXCEL_FILE, sheet_name="inbound_wro"
-        )
-    except Exception:
+    df, _ = _book(source)
+    if df is None:
         return {}
 
     need = {"Date", "SiteName", "UserId", "Inbound_Cube"}
@@ -188,11 +230,8 @@ def booked_wro_units_by_month(
     restoration has to be month-matched. Cumulative would let an earlier
     month's booking prop up a later one.
     """
-    try:
-        df = source if source is not None else pd.read_excel(
-            EXCEL_FILE, sheet_name="inbound_wro"
-        )
-    except Exception:
+    df, _ = _book(source)
+    if df is None:
         return {}
 
     need = {"Date", "SiteName", "UserId", "Inbound_Units"}

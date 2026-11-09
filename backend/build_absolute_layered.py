@@ -62,7 +62,11 @@ def main() -> int:
     cur["current_pal"] = cur["current_cube"] / CUBE_PER_PALLET
 
     # ── 2. WRO future arrivals per (Site, UserId, MonthStart) ───────────
-    wro = pd.read_excel(FB_PATH, sheet_name="inbound_wro")
+    # This view's whole claim is "observable, committed inflows only", so it takes the
+    # same Power BI pallet-pack book the chain projects on rather than dims-derived cube.
+    from backend.wro_book import load_wro_book, log_wro_book
+    wro, _wro_meta = load_wro_book()
+    log_wro_book(_wro_meta, prefix="absolute-layered WRO book")
     wro["Date"] = pd.to_datetime(wro["Date"], errors="coerce")
     cutoff = today + pd.Timedelta(days=400)  # ignore 9999-12-31 placeholders
     wro = wro[(wro["Date"] >= today) & (wro["Date"] <= cutoff)].copy()
