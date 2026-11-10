@@ -256,6 +256,32 @@ def main() -> int:
     occ["Code"] = (occ["Code"].fillna(_derived) if "Code" in occ.columns else _derived)
     occ = occ[[c for c in OCC_COLS if c in occ.columns]]
 
+    # ---- Divergence screen (2026-11-10) ----
+    # Evidence sheet, not a correction: it moves no PE. Four columns per
+    # merchant-site -- what they SIGNED for (SF/JIRA), what they HOLD, what is
+    # BOOKED to arrive, what we PROJECT -- so a row that stops making sense is
+    # visible without reading a model. The commitment comes from
+    # pipeline_recent_commitments, which (unlike merchant_pipeline) keeps a
+    # merchant's signed figure after they go live; the gastank chain already
+    # loads and caches it for the new_lite ramp, and this is its second reader.
+    from backend.divergence_screen import build_screen, load_commitments
+    try:
+        from backend.wro_book import load_wro_book
+        _book, _ = load_wro_book()
+    except Exception as exc:
+        print(f"  ! divergence screen: no WRO book ({exc}) - WRO columns blank", flush=True)
+        _book = None
+    _com = load_commitments()
+    if _com is None or _com.empty:
+        print("  ! divergence screen: no commitments - nothing to reconcile", flush=True)
+    screen = build_screen(mm, _com, _book, as_of=args.build_date)
+    if len(screen):
+        print(f"  divergence screen: {len(screen)} merchant-site(s); "
+              + ", ".join(f"{k} {v}" for k, v in screen["Verdict"].value_counts().items()),
+              flush=True)
+    else:
+        print("  divergence screen: nothing flagged", flush=True)
+
     tag = f" {ENGINE.upper()} build"
     d = args.build_date.replace("-", ".")
     dst = Path(args.out) if args.out else DATA / f"Gastank GlidePath {d[5:]}.{d[:4]} Floored Reach{tag}.xlsx"
@@ -263,6 +289,7 @@ def main() -> int:
         sh_t.to_excel(xw, sheet_name="Total Fullness", index=False, header=False)
         sh_r.to_excel(xw, sheet_name="Reachable Fullness", index=False, header=False)
         occ.to_excel(xw, sheet_name="Occ", index=False)
+        screen.to_excel(xw, sheet_name="Divergence", index=False)
 
     n_t = float(pd.to_numeric(sh_t.loc[1, "Now"]))
     c_t = float(pd.to_numeric(sh_t.loc[1, "Total PE"]))

@@ -63,7 +63,11 @@ SELECT
     SUM(TRY_CAST(SiteAccessRequest_TotalPallet AS FLOAT))      AS [ticket_PEs],
     SUM(TRY_CAST(SiteAccessRequest_NumberOf_SKUs AS FLOAT))    AS [ticket_SKUs],
     TRY_CONVERT(DATE, MIN(SiteAccessRequest_InventoryArrival)) AS [ticket_arrival_date],
-    MIN(created)                                                AS [ticket_created_date]
+    MIN(created)                                                AS [ticket_created_date],
+    -- The ticket KEY (e.g. SCO-39591), not a surrogate id, so a consumer can
+    -- link straight to the record. Same column merchant_pipeline.sql aggregates
+    -- into its own ticket_ids.
+    STRING_AGG(CAST(ticketid AS NVARCHAR(50)), ',')             AS [ticket_ids]
 FROM sco.FACT_JiraSCOPSTickets
 WHERE TRY_CAST(requestType AS NVARCHAR(200)) = 'Site Access Requests'
       AND TRY_CAST(currentStatus AS NVARCHAR(200)) NOT IN ('Canceled')
@@ -87,10 +91,17 @@ GROUP BY
 -- copied verbatim for consistency, minus the live-exclusion join. Region comes
 -- straight from o.Region_s__c (same field + normalization #sfoppdata uses) —
 -- no FC-name join needed.
-IF OBJECT_ID('tempdb.dbo.#sf_commit') IS NOT NULL DROP TABLE #sf_commit;
-CREATE TABLE #sf_commit WITH (HEAP, DISTRIBUTION=HASH(UserId)) AS
+-- PER-OPPORTUNITY first (2026-11-10), so the winning opportunity's Id can be
+-- carried out for linking. The PE expression below is unchanged and still
+-- evaluated once per opportunity row; #sf_commit then takes MAX() over this
+-- temp exactly as it previously took MAX() over the base table, so the figures
+-- the ramp consumes are identical. Verified row-for-row against the prior
+-- cache on 2026-11-10 before this was committed.
+IF OBJECT_ID('tempdb.dbo.#sf_rows') IS NOT NULL DROP TABLE #sf_rows;
+CREATE TABLE #sf_rows WITH (HEAP, DISTRIBUTION=HASH(UserId)) AS
 SELECT
     TRY_CAST(o.Shipbob_User_ID__c AS BIGINT)                    AS [UserId],
+    CAST(o.Id AS NVARCHAR(32))                                  AS [sf_opp_id],
     CASE
         WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('West Region','West')                          THEN 'West Coast'
         WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Netherlands','Poland')                        THEN 'Europe'
@@ -101,7 +112,7 @@ SELECT
         WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Canada','Toronto(CA)','Vancouver(CA)')        THEN 'Canada'
         ELSE TRY_CAST(o.Region_s__c AS NVARCHAR(200))
     END                                                          AS [Region],
-    MAX(
+    (
       CASE
           WHEN (CASE WHEN COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0) >= COALESCE(TRY_CAST(o.Number_of_Pallets_sent_in_First_WRO__c AS FLOAT), 0)
                       AND COALESCE(TRY_CAST(o.Number_of_SKUs_2__c AS FLOAT), 0) >= COALESCE(TRY_CAST(o.Pallet_on_Hand__c AS FLOAT), 0)
@@ -131,8 +142,8 @@ SELECT
                END
       END
     )                                                            AS [sf_PEs],
-    MAX(TRY_CAST(o.Expected_Inventory_Arrival_Date__c AS DATE))  AS [sf_arrival_date],
-    MAX(TRY_CAST(o.LastModifiedDate AS DATETIME))                AS [sf_last_modified]
+    TRY_CAST(o.Expected_Inventory_Arrival_Date__c AS DATE)       AS [sf_arrival_date],
+    TRY_CAST(o.LastModifiedDate AS DATETIME)                     AS [sf_last_modified]
 FROM SalesForceOpportunity o
 LEFT JOIN dbo.DIM_User du_sf ON du_sf.UserId = TRY_CAST(o.Shipbob_User_ID__c AS BIGINT)
 WHERE o.StageName IN (
@@ -145,18 +156,34 @@ WHERE o.StageName IN (
   AND COALESCE(o.Opportunity_Record_Type_Name__c, '') NOT IN ('Contract', 'Freight')
   AND (du_sf.Email IS NULL OR du_sf.Email NOT LIKE '%shipbob.com')
   AND TRY_CAST(o.Shipbob_User_ID__c AS BIGINT) IS NOT NULL
-GROUP BY
-    TRY_CAST(o.Shipbob_User_ID__c AS BIGINT),
-    CASE
-        WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('West Region','West')                          THEN 'West Coast'
-        WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Netherlands','Poland')                        THEN 'Europe'
-        WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Midwest Region')                              THEN 'Midwest'
-        WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Northeast Region','North East')               THEN 'Northeast'
-        WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Southeast Region','South East')               THEN 'Southeast'
-        WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Southwest Region','South West')               THEN 'Southwest'
-        WHEN TRY_CAST(o.Region_s__c AS NVARCHAR(200)) IN ('Canada','Toronto(CA)','Vancouver(CA)')        THEN 'Canada'
-        ELSE TRY_CAST(o.Region_s__c AS NVARCHAR(200))
-    END;
+;
+
+-- Winning opportunity per (UserId, Region): the one whose PE the MAX() below
+-- selects. Tie broken on Id so the pick is deterministic across runs.
+IF OBJECT_ID('tempdb.dbo.#sf_top') IS NOT NULL DROP TABLE #sf_top;
+CREATE TABLE #sf_top WITH (HEAP, DISTRIBUTION=HASH(UserId)) AS
+SELECT UserId, Region, sf_opp_id
+FROM (
+    SELECT UserId, Region, sf_opp_id,
+           ROW_NUMBER() OVER (PARTITION BY UserId, Region
+                              ORDER BY sf_PEs DESC, sf_opp_id) AS rn
+    FROM #sf_rows
+) z
+WHERE rn = 1;
+
+-- Same grain and same aggregates as before, now over the per-row temp.
+IF OBJECT_ID('tempdb.dbo.#sf_commit') IS NOT NULL DROP TABLE #sf_commit;
+CREATE TABLE #sf_commit WITH (HEAP, DISTRIBUTION=HASH(UserId)) AS
+SELECT
+    r.UserId,
+    r.Region,
+    MAX(r.sf_PEs)             AS [sf_PEs],
+    MAX(r.sf_arrival_date)    AS [sf_arrival_date],
+    MAX(r.sf_last_modified)   AS [sf_last_modified],
+    MAX(tp.sf_opp_id)         AS [sf_opp_id]
+FROM #sf_rows r
+LEFT JOIN #sf_top tp ON tp.UserId = r.UserId AND tp.Region = r.Region
+GROUP BY r.UserId, r.Region;
 
 -- Combine: take the GREATER of SF vs JIRA PER (UserId, Region); keep the
 -- winning source's date (fall back to the other source's date if null).
@@ -172,7 +199,14 @@ SELECT
          THEN COALESCE(s.sf_arrival_date, t.ticket_arrival_date)
          ELSE COALESCE(t.ticket_arrival_date, s.sf_arrival_date) END  AS [committed_arrival_date],
     CASE WHEN COALESCE(s.sf_PEs, 0) >= COALESCE(t.ticket_PEs, 0)
-         THEN 'salesforce' ELSE 'jira' END                          AS [committed_source]
+         THEN 'salesforce' ELSE 'jira' END                          AS [committed_source],
+    -- The record the figure came from, so a consumer can link to it. BOTH are
+    -- emitted, not only the winner's: where the two disagree, the losing record
+    -- is exactly what someone reconciling the row needs to see next.
+    s.sf_opp_id                                                     AS [sf_opp_id],
+    t.ticket_ids                                                    AS [ticket_ids],
+    COALESCE(s.sf_PEs, 0)                                           AS [sf_PEs],
+    COALESCE(t.ticket_PEs, 0)                                       AS [ticket_PEs]
 FROM #ticket_commit t
 FULL OUTER JOIN #sf_commit s ON s.UserId = t.UserId AND s.Region = t.Region
 WHERE COALESCE(t.ticket_PEs, 0) > 0 OR COALESCE(s.sf_PEs, 0) > 0;
