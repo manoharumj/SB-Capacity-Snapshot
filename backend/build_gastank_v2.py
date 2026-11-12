@@ -2067,6 +2067,41 @@ def build_projections(
             if cube > combined_by_region.get(key, (0.0, None))[0]:
                 combined_by_region[key] = (cube, date)
 
+        # ALREADY-PLACED COMMITMENTS ARE SPOKEN FOR (2026-11-11, SIRAATSKITCHEN
+        # /LAS-1 vs ONT-21). A commitment that carries only a Region reaches
+        # this engine twice: extract_pipeline_only() resolves it to a specific
+        # site and projects it there, and this ramp — which keys on
+        # (UserId, Region) — ALSO floors the merchant's stocked FCs in that
+        # region with the same cube. The region-grain fix (2026-09-04,
+        # Baerskin) stopped one region's commitment leaking into another, and
+        # the proportional split (2026-09-07, Truvani) stopped it being floored
+        # at full value on several stocked FCs at once; neither covers a
+        # commitment resolved to an UNSTOCKED site in the same region, because
+        # that site is invisible to the split below by construction — having no
+        # inventory yet is exactly what makes it the pipeline_only destination.
+        # SIRAATSKITCHEN's SCO-47031 (1,000 PE, West Coast, no site on the
+        # ticket) landed correctly at ONT-21 and was ALSO pinned onto LAS-1,
+        # a site holding 278.9 cuft / 3 locations whose own open WRO is 6
+        # units — projecting it flat at 1,000 PE for the whole horizon.
+        # The pipeline_only row wins: it carries a resolved destination, this
+        # lookup carries only a region. Network effect on the 2026-11-11 build:
+        # 2 (uid, region) pairs, 1,020 PE (1,000 of it this merchant).
+        if pipeline_only is not None and not pipeline_only.empty \
+                and "Region" in pipeline_only.columns:
+            _po = pipeline_only.copy()
+            _po["UserId"] = pd.to_numeric(_po["UserId"], errors="coerce").astype("Int64")
+            _placed = {(int(u), r) for u, r in
+                       _po.loc[_po["UserId"].notna(), ["UserId", "Region"]].itertuples(
+                           index=False, name=None)}
+            _dropped = {k: combined_by_region[k][0]
+                        for k in list(combined_by_region) if k in _placed}
+            for k in _dropped:
+                del combined_by_region[k]
+            if _dropped:
+                logger.info("new_lite ramp: skipped %d (uid,region) commitment(s) already "
+                            "placed as pipeline_only rows (%.0f PE)",
+                            len(_dropped), sum(_dropped.values()) / RAMP_CUFT_PER_PE)
+
         if combined_by_region:
             if "Region" in cur.columns:
                 actual_by_region = cur.groupby(["UserId", "Region"])["VolumeStored"].sum()
@@ -2608,6 +2643,48 @@ def build_projections(
                 if _bc > 0:
                     wro_booked_cube[fm] = _bc
 
+        # ── PARTIAL FIRST MONTH (2026-11-09, user directive) ────────────────
+        # Every forward column is END-of-month state, and the pin convention
+        # puts the CURRENT month first (GASTANK_TODAY = the 15th of last month).
+        # But `Now` is the latest user_breakdown snapshot, which is mid-month —
+        # so the engine was adding a FULL month of flows on top of a position
+        # that already contained part of that month. The days elapsed between
+        # the snapshot and month end were counted twice.
+        #
+        # Proof it was not pro-rated: the Now -> first-month step held at
+        # ~25,000 PE across builds with 29, 28 and 25 days remaining
+        # (2026-11-02 +33,057 / 11-03 +24,648 / 11-06 +25,314). Pro-rated, the
+        # 11-06 build should have stepped ~21,800. The error grows through the
+        # month — a refresh on the 28th would add a whole November to a position
+        # already holding almost all of it — and every later month inherits the
+        # inflated base.
+        #
+        # INFERRED flows are monthly RATES, so they pro-rate. COMMITTED inbound
+        # does not: `inbound_wro` is an open-orders snapshot, so nothing in it
+        # has landed yet and all of it is still to come regardless of today's
+        # date. Hence booked units/cube pass through whole and only the organic
+        # excess above the booking is scaled. Outbound always pro-rates — the
+        # days already shipped are in `Now`.
+        if future_months:
+            _fm0 = future_months[0]
+            _snap = row.get("snapshot_date")
+            _frac = 1.0
+            try:
+                _sd = pd.Timestamp(_snap) if _snap and _snap != "(pipeline_only)" else None
+            except Exception:
+                _sd = None
+            if _sd is not None and _sd.to_period("M") == _fm0:
+                _dim = _fm0.days_in_month
+                _frac = max(0.0, min(1.0, (_dim - _sd.day) / float(_dim)))
+            if _frac < 1.0:
+                _booked_u = float(wro_lookup.get((uid, fc, _fm0), 0.0) or 0.0)
+                _inf = max(in_units.get(_fm0, 0.0) - _booked_u, 0.0)
+                if _inf > 0:
+                    in_units[_fm0] = _booked_u + _inf * _frac
+                    in_source[_fm0] = (in_source.get(_fm0) or "organic") + "+partial"
+                if out_units.get(_fm0, 0.0) > 0:
+                    out_units[_fm0] = out_units[_fm0] * _frac
+                    out_source[_fm0] = (out_source.get(_fm0) or "organic") + "+partial"
 
         # Volume projection — outbound capped at available stock,
         # total volume capped at MAX_VOLUME_GROWTH_MULTIPLE × start_vol
