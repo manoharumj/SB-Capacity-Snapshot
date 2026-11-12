@@ -2,7 +2,7 @@
 
 > **Status:** Living document — captures the reasoning trail behind V3, not just the conclusions.
 > **Owner:** Manohar U (mu@shipbob.com)
-> **Last updated:** 2026-09-08 (ramp target now splits correctly by region and multi-FC share, AND stays exempt from the generic over-projection cap while active — see Investigation 8)
+> **Last updated:** 2026-09-14 (universe sheet was never being refreshed; PE factors corrected + centralized; Excel->live-query migration attempted and reverted — see Investigation 9)
 
 ---
 
@@ -636,6 +636,162 @@ Full 7-step chain re-run end to end after each fix (Baerskin fix validated 2026-
 
 ---
 
+## Investigation 9: the cached `universe` sheet nobody refreshed, and a PE factor that was wrong in 15 places
+
+### Trigger
+
+Cross-validating the gastank's occupied-PE total against the user's Power BI
+`PALLET_EQUIVALENCE_STORED` measure. Three numbers for "now" that should have
+agreed: 224K (Power BI), 254K (cube ÷ 60), 263K (type-weighted). The
+type-weighted figure was confirmed correct, which turned the question into
+"why doesn't Power BI match" — and reproducing 263,393 from raw fact tables
+surfaced two unrelated defects plus a third that was already known but
+mis-diagnosed.
+
+### Bug 1 — `universe` was never refreshed by anything in the operational path
+
+Reproducing the number from raw fact tables gave **264,514 PE**; the gastank
+reported **263,393**. The 1,121 PE gap was exactly three sites — RTM-2 Rilland
+(694 PE), LTN-2 Kettering 2 (291), ATL-14 Conyers (135) — plus ~1 PE of
+trace inventory at two closed sites.
+
+First hypothesis was wrong and worth recording: `universe.sql`'s `active_fc`
+CTE requires `fc.IsActive = 1`, so a not-yet-activated site would enter only
+via the scorecard/building-info UNION with a NULL `SiteName`, and
+`attach_merchant_attrs` joins on `SiteName`. The user disproved it in one
+screenshot — all three sites had `IsActive=1`, a valid `FulfillmentCenterId`
+(316/325/317), and a populated `SiteName` in the **live** query.
+
+The real cause: `build_gastank_v2.load_excel_state()` reads `universe` from
+**`data/fallback.xlsx`**, and *nothing in the operational path ever wrote that
+sheet*. `/api/refresh` pulls universe live but never persists it;
+`_refresh_gastank_inputs` refreshed `user_breakdown`, `merchant_dim`,
+`inbound_wro`, `merchant_pipeline`, `unit_forecast_merchant` — not `universe`.
+The only writer was `build_fallback.py`, which CLAUDE.md explicitly calls a
+dead bootstrap not to be used for refreshes.
+
+A purpose-built `backend/refresh_universe_sheet.py` already existed, and its
+own docstring documents this exact failure for the *previous* generation of
+sites (MDW-13, MDW-14, MKE-2, ONT-17, ONT-18). It was run once by hand and
+never wired in — so it re-broke for the next generation. Same bug, second
+occurrence.
+
+**Fix:** refactored that script from top-level code into a callable
+`refresh_universe()` (empty-pull guard, graceful handling of an Excel/OneDrive
+lock) and wired it in as **step 1/6 of `_refresh_gastank_inputs`** — first,
+since it's the dimension everything else joins against.
+
+**Validated:** universe went to 72 rows with all three sites resolved, and the
+next build recovered more than the current-position gap — previously invisible
+ramp commitments surfaced too: LTN-2 uid 428658 at 90,000 cuft (1,500 PE),
+RTM-2 uid 423677 at 60,000 cuft (1,000 PE), RTM-2 uid 421936 at 36,000 cuft
+(600 PE), ATL-14 uid 426210 at 600 cuft. Final export: ATL-14 261 PE, LTN-2
+492 PE, RTM-2 791 PE.
+
+**Still open:** `historical` has the *identical* refresh gap (CLAUDE.md already
+documents it as lagging "by weeks"), which is why those same three sites report
+real occupancy with a blank fill % — occupancy known, capacity denominator
+missing. `upsert_historical_to_excel` exists in `db.py` and just needs the same
+wiring, but see Bug 3 for why the obvious fix isn't safe yet.
+
+### Bug 2 — `PEConversionFactor` overrides were wrong, in ~15 copies
+
+`DIM_PackageType.PEConversionFactor` is **locations per PE** (so
+`PE = loc_count / factor`), not PE-per-location and not cu-ft-per-location.
+`dim_packagetype.sql`'s own header comment claims "cu-ft equivalent per
+location, e.g. 60 for a Pallette" — stale and wrong; the stored value for
+Pallette is `1.0`. HalfPallet `2.0` and DoublePallet `0.5` prove the reciprocal
+reading unambiguously.
+
+Four types store `0` and need hardcoded overrides or their PE silently
+vanishes. The capacity team supplied the authoritative values, and three of
+the four in use were wrong:
+
+| type | raw | PE/loc was | PE/loc correct |
+|---|---|---|---|
+| BulkPallet | 0.25 | 4.0 | 4.0 (unchanged) |
+| TallPallet | 0.8 | 2.0 | **1.25** |
+| DrawerBinS | 10.5 | 1/36 | **1/10.5** (shelf-class, not bin-class) |
+| DrawerBinL | 10.5 | 1/36 | **1/10.5** |
+
+Network effect is small (−57 PE, −0.02%) but **site-level effect is material**:
+MDW-14 Bolingbrook 5 **−13.5%** (9,080 → 8,216 PE), MKE-2 Kenosha **+9.7%**,
+FTW-1 +3.4%, ARR-1 +2.5%.
+
+The dict was copy-pasted into ~15 backend files, all carrying the wrong values
+— the same duplication that made the 12% MoM cap need the identical fix twice
+(Investigation 8).
+
+**Fix:** new **`backend/pe_factors.py`** as single source of truth (the
+`status.py` convention), with the units trap and the override provenance
+documented inline. Nine live-chain consumers repointed to import from it:
+`add_pe_to_amos_overlay`, `build_floor_audit`, `build_glidepath_export`,
+`build_growth_split_dashboard`, `build_normalized_canonical` (re-exports, since
+`build_momentum_overlay` imports `PE_FACTOR` from it), `merchant_forecast`,
+`network_planner`, `normalize_over_projected`, `score_forecast_accuracy`.
+
+Seven retired/on-demand scripts still hold stale local copies and will
+disagree if anyone runs them: `add_pe_to_merchant_mom`,
+`build_capacity_dashboard`, `build_ne_scenarios_pdf`, `fix_pipeline_only_pe`,
+`ne_scenarios_pe`, `ne_scenarios_pe_normalized`, `normalize_amos_pe`.
+
+Separately unresolved: the **cu-ft** dicts are a different quantity and now
+demonstrably disagree with these factors and with each other —
+`build_gastank_v2.CUBE_PER_LOC_BY_TYPE` says TallPallet 60 / BulkPallet 60,
+`data_quality.TYPE_CUFT_CAP` says 80 / 120, while the PE factors imply 75 / 240.
+
+### Bug 3 — attempted Excel → live-query migration, reverted by its own A/B
+
+Per a directive to "get away from the UI and rely on live queries", the five
+Excel-sourced datasets (`universe`, `merchant_dim`, `merchant_pipeline`,
+`inbound_wro`, `historical`) were switched to `_load_or_query` (live SQL + 12h
+pickle cache). An A/B against the Excel path before trusting it found three
+material mismatches, and the change was **reverted the same day**:
+
+| dataset | live | excel | issue |
+|---|---|---|---|
+| `historical` | 0 | 41,288 | query fails — ODBC 241 date/time conversion. Root cause unknown; no `__FROM_DATE__` placeholder involved |
+| `universe` | 110 | 72 | a hand-rolled Hub/LTS filter was used instead of `transform.clean_universe`, which also drops null/blank SiteName and de-dupes on SiteName |
+| `merchant_dim` | 3,719 | 4,429 | Excel is an accumulating key-merge; live-only loses ~710 merchants' name/tenure/category |
+| `merchant_pipeline` | 9,605 | 8,286 | +1,319 post-dedup, unexplained (may be live SF/JIRA churn) |
+
+`load_excel_state` carries a `MIGRATION PARKED` comment listing each blocker.
+**Lesson: A/B a data-foundation swap against the path it replaces before
+trusting it** — all three defects were invisible in code review and obvious in
+a row-count comparison.
+
+**Kept from the attempt:** a **stale-cache fallback** in `_load_or_query` — if
+Synapse exhausts its retry budget, the build now degrades onto the last good
+pickle with a loud warning instead of dying. Benefits the six queries already
+going live, and the staleness is *logged*, deliberately unlike the silent
+`fallback.xlsx` staleness that hid Bug 1 for weeks.
+
+### Chain shortened (same day)
+
+The refresh ran the engine **twice** — once clean for the dashboard (step 2)
+and once with the AMOS outbound override (step 4a) — while steps 4b→7 read
+only the overridden build. Since `build_projections` treats each
+(site, merchant) row independently, the AMOS override's effect is confined to
+its 5 rows plus containing rollups. With the dashboard no longer in use, the
+clean canonical and `build_normalized_canonical` are pure overhead for an
+export-only workflow: **7 steps → 6, two engine runs → one, ~40 min → ~25.**
+Consequence to accept deliberately: `gastank_v3.xlsx` and
+`gastank_v3_normalized.xlsx` stop updating, so the dashboard and
+`/api/capacity-outlook` serve stale data silently rather than erroring.
+
+### Bonus — RDG-1 "falling off" the GlidePath was correct
+
+HRBeauty LLC (uid 417299) carried the same 30,000 cuft commitment on three
+sites (RDG-1, FTW-1, ONT-1) from a stale SF assignment.
+`resolve_pipeline_sites()` found they'd begun receiving at ABE-1 Bethlehem
+(2 cuft — trace, but enough to identify the real site) and re-routed all three
+into a single 500-PE ramp target there — consolidated, not tripled. RDG-1 then
+had no inventory and no pipeline, so it correctly dropped out. Same metro, so
+the re-route is geographically sane (contrast the SBLY cross-region false
+positive in Investigation 3).
+
+---
+
 ## Decisions — resolved 2026-08-19
 
 ### Decision 1: promote V3, or shelve it? → PROMOTED
@@ -704,3 +860,6 @@ standalone, on-demand scripts per Decision 2 (punted, not consolidated).
 | Where does the Network Planner's relief-plan sizing get live PE capacity? | `backend/site_occupancy.py` (search `load_live_pe_capacity`), consumed by `backend/network_planner.py`'s `build_glidepath()` — see Investigation 7 |
 | How does the new_lite ramp split a commitment across region/FC? | `backend/build_gastank_v2.py` (search `pf_by_region`, `rc_by_region`, `combined_by_region`, `actual_by_region_fc`) — region grain fixed 2026-09-04 (Baerskin), per-FC proportional split fixed 2026-09-07 (Truvani), see Investigation 8 |
 | Why doesn't the generic 12% cap throttle an active ramped commitment? | TWO independent implementations, both fixed 2026-09-08: `backend/normalize_over_projected.py` (GlidePath-export branch) and `backend/build_normalized_canonical.py` (live-dashboard branch) — both search `ramp_active`/`_ramp_active_pairs`; same pattern as the pre-existing `plan_covered_pairs` (MerchForecast) exclusion. See Investigation 8 |
+| Where do PE-per-location factors come from? | `backend/pe_factors.py` — SINGLE SOURCE OF TRUTH. Raw `DIM_PackageType.PEConversionFactor` is locations-per-PE (reciprocal); four types store 0 and are overridden there. Do not redeclare the dict; see Investigation 9 |
+| Why would a site with real inventory be missing from the gastank? | Stale `universe` sheet in `fallback.xlsx`. Fixed by `backend/refresh_universe_sheet.refresh_universe()`, now step 1/6 of `_refresh_gastank_inputs`. `historical` still has the same gap (blank fill % on new sites) — see Investigation 9 |
+| Why is the gastank still reading fallback.xlsx instead of live queries? | Migration attempted 2026-09-14 and reverted — see the `MIGRATION PARKED` comment in `build_gastank_v2.load_excel_state()` and Investigation 9 Bug 3 |
