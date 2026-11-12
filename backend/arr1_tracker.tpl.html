@@ -1,0 +1,494 @@
+<title>ARR-1 Daily Position</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;600;800&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: an executive read first (one headline, four numbers, where it is tight, the trend), with every detail behind an i icon or a closed section. */
+:root{
+  --bg:#f3f5f6; --card:#ffffff; --fg:#14232b; --muted:#5d6f78; --line:#d9e0e3;
+  --vuori:#0e6e78; --b2b:#6d3fa8; --d2c:#0e6e78; --empty:#e6ebed;
+  --up:#b4570a; --up-bg:#fbe7d2; --down:#2f7d4f; --down-bg:#d8efe0;
+  --y:#c99700; --y-bg:#fff0b8; --y-fg:#6b5000; --m:#c2188f; --m-bg:#f9cfe7; --m-fg:#7d0a5a; --r:#d92d20; --r-bg:#f9cdc8; --r-fg:#8e1409;
+  --ok:#2f7d4f; --ok-bg:#d8efe0; --ok-fg:#1f5a38;
+  --warn-soft:#fbe7d2; --warn:#b4570a;
+  --disp:"Schibsted Grotesk",system-ui,sans-serif; --mono:"IBM Plex Mono",ui-monospace,monospace;
+}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){
+  --bg:#0f1a1f; --card:#17262d; --fg:#e6eef1; --muted:#92a5ad; --line:#2a3d46;
+  --vuori:#3fb7c2; --b2b:#c9a0f0; --d2c:#3fb7c2; --empty:#22343c;
+  --up:#f0a35e; --up-bg:#3a2a17; --down:#6bc690; --down-bg:#173a26;
+  --y:#f2c640; --y-bg:#4a3d0b; --y-fg:#ffe9a0; --m:#f06ac0; --m-bg:#4d1439; --m-fg:#ffc2e8; --r:#ff6b5e; --r-bg:#521a15; --r-fg:#ffb4ac;
+  --ok:#6bc690; --ok-bg:#173a26; --ok-fg:#a7e3c0;
+  --warn-soft:#3a2a17; --warn:#f0a35e; color-scheme:dark;}}
+:root[data-theme="dark"]{
+  --bg:#0f1a1f; --card:#17262d; --fg:#e6eef1; --muted:#92a5ad; --line:#2a3d46;
+  --vuori:#3fb7c2; --b2b:#c9a0f0; --d2c:#3fb7c2; --empty:#22343c;
+  --up:#f0a35e; --up-bg:#3a2a17; --down:#6bc690; --down-bg:#173a26;
+  --y:#f2c640; --y-bg:#4a3d0b; --y-fg:#ffe9a0; --m:#f06ac0; --m-bg:#4d1439; --m-fg:#ffc2e8; --r:#ff6b5e; --r-bg:#521a15; --r-fg:#ffb4ac;
+  --ok:#6bc690; --ok-bg:#173a26; --ok-fg:#a7e3c0;
+  --warn-soft:#3a2a17; --warn:#f0a35e; color-scheme:dark;}
+body{background:var(--bg);color:var(--fg);font-family:var(--disp);font-size:16px;line-height:1.5;padding-inline:16px;padding-block:28px 72px}
+.wrap{max-width:980px;margin:0 auto;display:flex;flex-direction:column;gap:36px}
+h1{font-size:clamp(28px,5vw,42px);font-weight:800;letter-spacing:-.02em;line-height:1.1;margin:0;text-wrap:balance}
+h2{font-size:20px;font-weight:800;margin:0 0 12px;display:flex;align-items:center;gap:8px}
+h3{font-size:15px;font-weight:600;margin:0 0 6px}
+p{margin:0}
+.kick{font-family:var(--mono);font-size:12px;letter-spacing:.07em;color:var(--muted);margin-bottom:6px}
+.lead{font-size:clamp(18px,2.6vw,22px);line-height:1.4;max-width:60ch;margin-top:14px;text-wrap:pretty}
+.lead b{font-weight:800}
+.num{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px;min-width:0}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px;min-width:0}
+.tile .k{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);display:flex;align-items:center;gap:6px}
+.tile .v{font-family:var(--mono);font-size:34px;font-weight:500;margin-top:4px;font-variant-numeric:tabular-nums;line-height:1.1}
+.tile .d{font-size:14px;margin-top:4px}
+.up{color:var(--up)} .down{color:var(--down)} .flat{color:var(--muted)}
+.chip{display:inline-block;padding:2px 10px;border-radius:99px;font-size:12.5px;font-weight:600}
+.chip.ok{background:var(--ok-bg);color:var(--ok-fg)} .chip.y{background:var(--y-bg);color:var(--y-fg)} .chip.m{background:var(--m-bg);color:var(--m-fg)} .chip.r{background:var(--r-bg);color:var(--r-fg)}
+.rows{display:flex;flex-direction:column;gap:6px}
+.prow{display:grid;grid-template-columns:170px 1fr 64px 84px 110px;gap:14px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}
+.prow:last-child{border-bottom:0}
+.prow .nm{font-weight:600;display:flex;align-items:center;gap:6px}
+.prow .nm small{display:block;font-weight:400;color:var(--muted);font-size:12.5px}
+.bar{height:14px;background:var(--empty);border-radius:7px;overflow:hidden;position:relative}
+.bar b{display:block;height:100%;border-radius:7px;background:var(--vuori)}
+.bar.y b{background:var(--y)} .bar.m b{background:var(--m)} .bar.r b{background:var(--r)}
+.prow .pc{font-family:var(--mono);font-size:20px;text-align:right}
+.prow .dl{font-family:var(--mono);font-size:13px;text-align:right}
+.prow .ch{text-align:right}
+@media(max-width:680px){.prow{grid-template-columns:1fr auto;grid-template-areas:"nm pc" "bar bar" "dl ch"}.prow .nm{grid-area:nm}.prow .bar{grid-area:bar}.prow .pc{grid-area:pc}.prow .dl{grid-area:dl;text-align:left}.prow .ch{grid-area:ch}}
+.chartbox{overflow-x:auto}
+.chartbox svg{display:block;min-width:560px;width:100%;height:auto}
+.chartbox text{font-family:var(--mono);font-size:11px;fill:var(--muted)}
+.lg{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:13px;margin-bottom:8px}
+.lg i{display:inline-block;width:22px;height:3px;border-radius:2px;margin-right:6px;vertical-align:3px}
+.alert{background:var(--warn-soft);border-radius:10px;padding:10px 14px;font-size:14px;border-left:4px solid var(--warn)}
+.story{margin:0;padding-left:20px;display:flex;flex-direction:column;gap:10px;font-size:17px;line-height:1.45}
+.story b{font-weight:800}
+button.chip{font:inherit;font-size:13.5px;font-weight:600;padding:5px 14px;border-radius:99px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}
+button.chip.on{background:var(--fg);color:var(--bg);border-color:var(--fg)}
+.tt{position:absolute;z-index:25;pointer-events:none;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;box-shadow:0 8px 24px rgba(0,0,0,.2);font-size:13px;min-width:200px}
+.tt .dt{font-family:var(--mono);color:var(--muted);margin-bottom:6px}
+.tt .r{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:2px 0}
+.tt .r i{display:inline-block;width:14px;height:3px;border-radius:2px;margin-right:6px;vertical-align:3px}
+.tt .r b{font-family:var(--mono);font-weight:500;margin-left:auto}
+.tt .r em{font-style:normal;font-family:var(--mono);font-size:12px;min-width:48px;text-align:right}
+.modebar{position:sticky;top:0;z-index:40;display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 16px;box-shadow:0 4px 14px rgba(0,0,0,.08)}
+.modebar .mlabel{font-size:13px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
+.modebar .mnote{font-size:13px;color:var(--muted);flex:1 1 260px}
+button.chip.off{opacity:.45;cursor:not-allowed}
+.note{font-size:13.5px;color:var(--muted);margin-top:10px;max-width:70ch}
+details{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:4px 18px}
+details+details{margin-top:10px}
+summary{cursor:pointer;font-weight:600;padding:14px 0;list-style:none;display:flex;align-items:center;gap:10px}
+summary::-webkit-details-marker{display:none}
+summary::before{content:"›";display:inline-block;font-size:20px;line-height:1;color:var(--muted);transition:transform .15s}
+details[open]>summary::before{transform:rotate(90deg)}
+summary small{font-weight:400;color:var(--muted);font-size:13px}
+details .body{padding:0 0 16px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{font-weight:600;text-align:right;color:var(--muted);font-size:12px;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{text-align:right;padding:7px 8px;border-bottom:1px solid var(--line);font-family:var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+th:first-child,td:first-child{text-align:left;font-family:var(--disp)}
+tr.sum td{font-weight:600}
+td.txt{text-align:left;font-family:var(--disp);white-space:normal}
+.scroll{overflow-x:auto}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}
+.mv td.item{text-align:left;font-family:var(--mono)}
+/* info icon + tooltip */
+.info{position:relative;display:inline-flex;align-items:center;justify-content:center;width:19px;height:19px;border-radius:50%;border:1.5px solid var(--muted);color:var(--muted);font:italic 700 12px/1 Georgia,serif;cursor:help;flex:none;text-transform:none;letter-spacing:0}
+.info:hover,.info:focus,.info.open{border-color:var(--vuori);color:var(--vuori);outline:none}
+.info .tip{display:none;position:absolute;left:-6px;top:27px;z-index:30;width:min(360px,calc(100vw - 40px));background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:12px 14px;box-shadow:0 8px 24px rgba(0,0,0,.2);font:400 13px/1.5 var(--disp);font-style:normal;text-align:left}
+.info:hover .tip,.info:focus .tip,.info.open .tip{display:block}
+.info .tip b{font-weight:600}
+.info .tip dl{margin:6px 0 0;display:grid;grid-template-columns:auto 1fr;gap:3px 12px}
+.info .tip dt{color:var(--muted)} .info .tip dd{margin:0;font-family:var(--mono);text-align:right}
+.info .tip ul{margin:6px 0 0;padding-left:18px;display:flex;flex-direction:column;gap:4px}
+</style>
+
+<div class="wrap">
+
+<div class="modebar">
+  <span class="mlabel">Measure fullness</span>
+  <span id="modeChips" style="display:flex;gap:8px"></span>
+  <span class="mlabel" style="margin-left:6px">Compare to</span>
+  <span id="cmpChips" style="display:flex;gap:8px"></span>
+  <span class="mlabel" style="margin-left:6px">Pick slots</span>
+  <span id="pkChips" style="display:flex;gap:8px"></span>
+  <span class="mnote" id="modeNote"></span>
+</div>
+
+<header>
+  <div class="kick" id="kick"></div>
+  <h1 id="h1">ARR-1 position</h1>
+  <p class="lead" id="lead"></p>
+</header>
+
+<section id="alerts"></section>
+
+<section>
+  <div class="tiles" id="tiles"></div>
+</section>
+
+<section>
+  <h2>What is driving it</h2>
+  <div class="card"><ul class="story" id="story"></ul></div>
+</section>
+
+<section>
+  <h2>Where it is tight <span id="tipFull"></span></h2>
+  <div class="card">
+    <div class="rows" id="bars"></div>
+  </div>
+</section>
+
+<section>
+  <h2>How fast it is filling <span id="tipTrend"></span></h2>
+  <div class="card">
+    <div class="lg"><span><i style="background:var(--fg)"></i>Building</span><span><i style="background:var(--d2c)"></i>Left · D2C side</span><span><i style="background:var(--b2b)"></i>Right · B2B side</span></div>
+    <div class="chartbox" style="position:relative"><svg id="trend" viewBox="0 0 900 280" role="img" aria-label="Fullness of the building, left and right sides over time. Hover a day for the values."></svg><div id="tt" class="tt" style="display:none"></div></div>
+  </div>
+</section>
+
+<section>
+  <h2>Pick faces <span id="tipPick"></span></h2>
+  <div class="tiles" id="pfTiles"></div>
+  <p class="note" id="pfNote"></p>
+</section>
+
+<section id="cmgSec">
+  <h2>Comingle cube fullness <span id="tipCmg"></span></h2>
+  <div class="card">
+    <p class="note" style="margin:0 0 10px" id="cmgLead"></p>
+    <div class="chartbox"><svg id="cmgChart" viewBox="0 0 900 320" role="img" aria-label="Reachable Comingle locations on the left by how full they are by cube, with a cumulative line"></svg></div>
+    <div class="scroll" style="margin-top:10px"><table id="cmgTbl"></table></div>
+    <p class="note" id="cmgNote"></p>
+  </div>
+</section>
+
+<section>
+  <h2>Details</h2>
+  <details><summary>Every part, in numbers <small>units, boxes, locations, pick faces</small></summary><div class="body"><div class="scroll"><table id="parts"></table></div><div class="scroll" style="margin-top:14px"><table id="pf"></table></div></div></details>
+  <details><summary>B2B and D2C <small>units and boxes by part</small></summary><div class="body"><div class="scroll"><table id="lots"></table></div></div></details>
+  <details><summary>SKUs behind the change <small id="mvSum"></small></summary><div class="body"><div class="two"><div><h3>Largest increases</h3><div class="scroll"><table class="mv" id="up"></table></div></div><div><h3>Largest decreases</h3><div class="scroll"><table class="mv" id="down"></table></div></div></div></div></details>
+  <details><summary>Locations behind the change <small id="locSum"></small></summary><div class="body" id="locs"></div></details>
+  <details><summary>Daily snapshots <small>one row per day</small></summary><div class="body"><div class="scroll"><table id="daily"></table></div><p class="note" id="dailyNote"></p></div></details>
+</section>
+
+</div>
+
+<script>
+/*DATA*/
+(function(){
+  var $=function(id){return document.getElementById(id)};
+  var f=function(n){return Math.round(n).toLocaleString("en-US")};
+  var sgn=function(n){return (n>0?"+":n<0?"−":"")+f(Math.abs(n))};
+  var sgn1=function(n){return (n>0?"+":n<0?"−":"")+Math.abs(n).toFixed(1)};
+  var level=function(p){return p>100?"r":p>90?"m":p>80?"y":""};
+  var word=function(p){return p>100?"Over capacity":p>90?"Very tight":p>80?"Tight":"OK"};
+  var dcls=function(d,goodUp){if(!d)return"flat";return (d>0)===!!goodUp?"down":"up"};
+  var arrow=function(d){return d>0?"▲ ":d<0?"▼ ":""};
+  var NAMES={building:"Building",left:"Left · D2C side",left_vna:"Left VNA",left_non:"Left non-VNA",right:"Right · B2B side",temp:"Temp · aisles 190, 213",elf:"ELF zone"};
+  var SUBS={left:"VNA and the pick area",left_vna:"replenishment racks",left_non:"Comingle and Regular",right:"pallets and shelves",temp:"temporary pallet positions, not part of the left side"};
+  var P=T.parts, B=P.building, Q, BQ, PREV, MV, LC, CMP="day", CMPD=T.compare||{};
+  function setCmp(k){
+    var c=CMPD[k];
+    if(!c){c=CMPD.day||{date:T.prev,parts:T.prev_parts,movers:T.movers,locations:T.locations};k="day";}
+    CMP=k;Q=c.parts;BQ=Q&&Q.building;PREV=c.date;MV=c.movers;LC=c.locations;
+  }
+  function CL(){return CMP==="week"?"vs same day last week ("+PREV+")":"since "+PREV}
+  setCmp("day");
+  // Pick-slot rule toggle: "c80" = a Comingle location is open until 80% full by cube (default); "any" = open only while it holds no SKU
+  var PK="c80", PKT={c80:"A Comingle location stays open until it is 80% full by cube.",any:"A location is in use as soon as it holds any SKU, Comingle included; only empty locations are open."};
+  function applyPK(){
+    var objs=[P,T.prev_parts].filter(Boolean);
+    Object.keys(CMPD).forEach(function(k){if(CMPD[k]&&CMPD[k].parts)objs.push(CMPD[k].parts)});
+    var rows=[];objs.forEach(function(o){Object.keys(o).forEach(function(n){rows.push(o[n])})});
+    (T.series||[]).forEach(function(r){rows.push(r)});
+    rows.forEach(function(r){
+      if(!r||r.pick_empty_any===undefined||r.pick_empty_any!==r.pick_empty_any)return;
+      if(r._pe80===undefined){r._pe80=r.pick_empty;r._pf80=r.pick_faces}
+      if(PK==="any"){r.pick_empty=r.pick_empty_any;r.pick_faces=r.pick_faces_any}else{r.pick_empty=r._pe80;r.pick_faces=r._pf80}
+    });
+  }
+  var tipHTML=function(inner){return '<span class="info" tabindex="0" role="button" aria-label="More detail">i<span class="tip" role="tooltip">'+inner+'</span></span>'};
+  var dl=function(rows){return '<dl>'+rows.map(function(r){return '<dt>'+r[0]+'</dt><dd>'+r[1]+'</dd>'}).join('')+'</dl>'};
+
+
+  var MODE="std";
+  var ZN={zf_building:"Building",zf_left:"Left · D2C side",zf_left_vna:"Left VNA",zf_left_comingle:"Left Comingle",zf_left_rest:"Left, everything else",zf_right:"Right · B2B side"};
+  var ZS={zf_building:"all locations except ELF",zf_left:"VNA, Comingle and the rest",zf_left_vna:"bay fill",zf_left_comingle:"cube and SKU slots",zf_left_rest:"occupied or not",zf_right:"occupied or not"};
+  var ZT={
+    zf_left_vna:'<b>Bay fill.</b> Boxes in VNA divided by bays times 12 boxes per bay (the grid fit of a case in a VNA opening).',
+    zf_left_comingle:'<b>Cube and SKU slots.</b> For each reachable Comingle location, take the larger of its cube share (stock cube against the bin or shelf) and its SKUs out of 3. Fullness is the average over all of those locations, empty ones included.',
+    zf_left_rest:'<b>Occupied or not.</b> Locations holding any SKU divided by all locations: Regular and unreachable Comingle pallets.',
+    zf_right:'<b>Occupied or not.</b> Locations holding any SKU divided by all right-side locations.',
+    zf_left:'<b>Roll-up.</b> Left VNA, Comingle and the rest, weighted by their number of locations.',
+    zf_building:'<b>Roll-up.</b> Left and right, weighted by their number of locations. The ELF zone is left out.'
+  };
+
+  // one place that knows which measure is selected
+  function cfg(){
+    if(MODE==="std") return {names:NAMES,parts:["left_vna","left_non","right"],b:"building",left:"left",right:"right",unitsParts:["left_vna","left_non","right"]};
+    return {names:ZN,parts:["zf_left_vna","zf_left_comingle","zf_left_rest","zf_right"],b:"zf_building",left:"zf_left",right:"zf_right",unitsParts:["left_vna","left_non","right"]};
+  }
+  function renderTop(){
+    $("kick").textContent="ARR-1 NORTH AURORA (IL) · VUORI · REACHABLE LOCATIONS IN OTAY RETURN AISLES 100–103 EXCLUDED · "+T.asof+(PREV?" VS "+PREV+(CMP==="week"?" (SAME DAY LAST WEEK)":""):"");
+    var C=cfg(), B2=P[C.b], B2Q=Q&&Q[C.b];
+    var tight=C.parts.filter(function(n){return P[n]}).reduce(function(a,n){return P[n].fullness>P[a].fullness?n:a},C.parts[0]);
+    var dB=B2Q?B2.fullness-B2Q.fullness:0;
+    var dU=BQ?B.units-BQ.units:0;
+    var pr=P.right||{}, prq=(Q&&Q.right)||{}, pl0=P.left||{}, plq0=(Q&&Q.left)||{};
+    var openNow=(pr.pick_empty||0)+(pl0.pick_empty||0), openPrev=(prq.pick_empty||0)+(plq0.pick_empty||0);
+    // headline
+    var lead='The building is <b>'+B2.fullness.toFixed(0)+'% full</b>'+(B2Q?', '+(dB>=0?"up ":"down ")+Math.abs(dB).toFixed(1)+' points '+CL():'')+'. '
+      +'The tightest part is <b>'+C.names[tight]+' at '+P[tight].fullness.toFixed(0)+'%</b>. ';
+    if(pr.pick_faces!==undefined) lead+='Open pick slots: <b>'+f(pr.pick_empty)+'</b> on the right and <b>'+f(pl0.pick_empty||0)+'</b> on the left.';
+    $("lead").innerHTML=lead;
+    $("h1").textContent=(dB>0?"ARR-1 is filling up":dB<0?"ARR-1 is freeing up":"ARR-1 is holding steady")+", and "+C.names[tight]+" is the tightest";
+    // what is driving it
+    if(BQ){
+      var dD=B.units_D2C-BQ.units_D2C, dBb=B.units_B2B-BQ.units_B2B;
+      var move=C.unitsParts.filter(function(n){return P[n]&&Q[n]}).map(function(n){return [n,P[n].units-Q[n].units]}).sort(function(a,b){return Math.abs(b[1])-Math.abs(a[1])})[0];
+      var fm=C.parts.filter(function(n){return P[n]&&Q[n]}).map(function(n){return [n,P[n].fullness-Q[n].fullness]}).sort(function(a,b){return b[1]-a[1]})[0];
+      var st='<li><b>D2C is doing the filling.</b> D2C units moved <b>'+sgn(dD)+'</b> '+CL()+' and B2B <b>'+sgn(dBb)+'</b>.</li>';
+      st+='<li><b>The biggest swing in units is '+NAMES[move[0]]+'</b>, '+sgn(move[1])+'. <b>'+C.names[fm[0]]+'</b> gained the most fullness, '+sgn1(fm[1])+' points.</li>';
+      if(pr.pick_faces!==undefined) st+='<li><b>Pick faces are the pinch.</b> The right side has <b>'+f(pr.pick_empty)+'</b> open slots, and the left has <b>'+f(P.left.pick_empty)+'</b>, '+(PK==='any'?'locations that hold no SKU.':'mostly Comingle locations still under 80% full by cube.')+'</li>';
+      $("story").innerHTML=st;
+    } else { $("story").innerHTML='<li>First snapshot, so there is nothing to compare against yet.</li>'; }
+    // tiles
+    function tile(k,v,d,goodUp,unit,tipInner,sub){
+      return '<div class="tile"><div class="k">'+k+(tipInner?tipHTML(tipInner):'')+'</div><div class="v">'+v+'</div>'
+        +(BQ?'<div class="d '+dcls(d,goodUp)+'">'+arrow(d)+(unit==="pt"?sgn1(d)+" pts":sgn(d))+' '+CL()+'</div>':'')+(sub?'<div class="d flat">'+sub+'</div>':'')+'</div>';
+    }
+    var tq=Q&&Q[tight]?Q[tight].fullness:P[tight].fullness;
+    var bTip=MODE==="std"
+      ?'<b>Boxes against the box ceiling.</b>'+dl([["Boxes",f(B.boxes)],["Ceiling",f(B.ceiling)],["Locations occupied",f(B.occupied)],["Locations empty",f(B.empty)]])
+      :'<b>Zone view roll-up.</b> VNA by bay fill, Comingle by cube and SKU slots, everything else occupied or not, weighted by locations (ELF left out).'+dl([["Locations",f(B2.locations)],["Occupied",f(B2.occupied)]]);
+    $("tiles").innerHTML=
+      tile("Building fullness",B2.fullness.toFixed(0)+"%",dB,false,"pt",bTip)
+     +tile("Units on hand",f(B.units),dU,false,"n",'<b>Everything Vuori holds at ARR-1.</b>'+dl([["B2B units",f(B.units_B2B)],["D2C units",f(B.units_D2C)],["Boxes",f(B.boxes)]]))
+     +tile("Tightest part",P[tight].fullness.toFixed(0)+"%",P[tight].fullness-tq,false,"pt",null,C.names[tight])
+     +tile("Open pick slots",f(openNow),openNow-openPrev,true,"n",'<b>Where another SKU can still be added, left and right.</b> Each reachable location is one pick face. '+PKT[PK]+dl([["Left, open",f(pl0.pick_empty||0)],["Left, in use",f(pl0.pick_faces||0)],["Right, open",f(pr.pick_empty||0)],["Right, in use",f(pr.pick_faces||0)]]),"Left "+f(pl0.pick_empty||0)+" · Right "+f(pr.pick_empty||0));
+    wireInfos();
+  }
+
+  // ---------- alerts
+  var al="";
+  if(T.unmapped&&T.unmapped.length){var ai={};T.unmapped.forEach(function(u){ai[u.Aisle]=(ai[u.Aisle]||0)+1});
+    Object.keys(ai).forEach(function(a){al+='<div class="alert"><b>Aisle '+a+' is new.</b> '+ai[a]+' locations need a building side and zone. They are in the building totals but not in Left or Right.</div>'});}
+  $("alerts").innerHTML=al?'<div style="display:flex;flex-direction:column;gap:10px">'+al+'</div>':'';
+
+  // ---------- where it is tight: two ways to measure fullness
+  function ais(k){return (typeof AIS!=="undefined"&&AIS[k])?'<div style="font-size:11px;line-height:1.4;color:var(--muted);margin-top:8px;font-weight:400">Aisles: '+AIS[k]+'</div>':''}
+  function rowHTML(name,sub,tip,a,p){
+    var d=p?a.fullness-p.fullness:0, lv=level(a.fullness);
+    return '<div class="prow"><div class="nm"><span>'+name+(sub?'<small>'+sub+'</small>':'')+'</span>'+tipHTML(tip)+'</div>'
+      +'<div class="bar '+lv+'"><b style="width:'+Math.min(a.fullness,100).toFixed(0)+'%"></b></div>'
+      +'<div class="pc">'+a.fullness.toFixed(0)+'%</div><div class="dl '+dcls(d,false)+'">'+(p?arrow(d)+sgn1(d)+' pts':'')+'</div>'
+      +'<div class="ch"><span class="chip '+(lv||"ok")+'">'+word(a.fullness)+'</span></div></div>';
+  }
+  function renderBars(){
+    var bh="";
+    if(MODE==="std"){
+      ["building","left","left_vna","left_non","right","temp"].forEach(function(n){
+        var a=P[n], p=Q&&Q[n]; if(!a||a.fullness===undefined)return;
+        var tip='<b>'+NAMES[n]+'</b>'+dl([["Boxes",f(a.boxes)+(p?" ("+sgn(a.boxes-p.boxes)+")":"")],["Ceiling",f(a.ceiling)],["Units",f(a.units)+(p?" ("+sgn(a.units-p.units)+")":"")],["Locations occupied",f(a.occupied)+(p?" ("+sgn(a.occupied-p.occupied)+")":"")],["Locations empty",f(a.empty)+(p?" ("+sgn(a.empty-p.empty)+")":"")]]);
+        bh+=rowHTML(NAMES[n],SUBS[n],tip+ais(n),a,p);});
+      $("tipFull").innerHTML=tipHTML('<b>Fullness</b> is boxes on hand against the most boxes the part can hold: today\'s boxes plus every empty location that takes a case. Boxes are units divided by units per case, with 20 where a SKU has none.<ul><li>Over 80% is tight</li><li>Over 90% is very tight</li><li>Over 100% is over capacity</li></ul>');
+      $("modeNote").textContent="Standard view: every part is measured the same way, boxes against a box ceiling.";
+    } else {
+      ["zf_building","zf_left","zf_left_vna","zf_left_comingle","zf_left_rest","zf_right"].forEach(function(k){
+        var a=P[k], p=Q&&Q[k]; if(!a)return;
+        var rows=[["Locations",f(a.locations)],["Occupied",f(a.occupied)]];
+        if(a.cube_full!==undefined){rows.push(["Cube 80% or more",f(a.cube_full)]);rows.push(["3 SKUs",f(a.sku_full)]);}
+        bh+=rowHTML(ZN[k],ZS[k],ZT[k]+dl(rows)+ais(k),a,p);});
+      $("tipFull").innerHTML=tipHTML('<b>Zone view.</b> Each zone is measured its own way: VNA by bay fill, Comingle by cube and SKU slots, everything else by whether a location is occupied. Parts roll up by number of locations. These percentages differ from the standard view because they count locations, so bins and drawers weigh heavily.');
+      $("modeNote").textContent="Zone view: VNA by bay fill, Comingle by cube and SKU slots, everything else occupied or not. Left Comingle is low because most of its bins are empty.";
+    }
+    $("bars").innerHTML=bh;
+    var cs=document.querySelectorAll?document.querySelectorAll("#modeChips button"):[];
+    for(var i=0;i<cs.length;i++){cs[i].className="chip"+(cs[i].getAttribute("data-m")===MODE?" on":"")}
+    wireInfos();
+  }
+  $("modeChips").innerHTML='<button type="button" class="chip on" data-m="std">Boxes vs ceiling</button><button type="button" class="chip" data-m="zone">By zone</button>';
+  $("cmpChips").innerHTML='<button type="button" class="chip on" data-c="day">Yesterday</button><button type="button" class="chip'+(CMPD.week?'':' off')+'" data-c="week"'+(CMPD.week?'':' disabled title="No snapshot from 7 days earlier"')+'>Same day last week</button>';
+  $("cmpChips").addEventListener("click",function(e){var b=e.target.closest?e.target.closest("button"):null;if(!b||b.disabled)return;setCmp(b.getAttribute("data-c"));
+    var cs=document.querySelectorAll?document.querySelectorAll("#cmpChips button"):[];for(var i=0;i<cs.length;i++)cs[i].className="chip"+(cs[i].getAttribute("data-c")===CMP?" on":"")+(cs[i].disabled?" off":"");
+    renderTop();renderBars();renderDetails();});
+  $("pkChips").innerHTML='<button type="button" class="chip on" data-p="c80">Comingle 80% rule</button><button type="button" class="chip" data-p="any">Empty locations only</button>';
+  $("pkChips").addEventListener("click",function(e){var b=e.target.closest?e.target.closest("button"):null;if(!b)return;PK=b.getAttribute("data-p");applyPK();
+    var cs=document.querySelectorAll?document.querySelectorAll("#pkChips button"):[];for(var i=0;i<cs.length;i++)cs[i].className="chip"+(cs[i].getAttribute("data-p")===PK?" on":"");
+    renderTop();renderBars();renderDetails();});
+  $("modeChips").addEventListener("click",function(e){var b=e.target.closest?e.target.closest("button"):null;if(!b)return;MODE=b.getAttribute("data-m");renderTop();renderBars();renderTrend();});
+
+  // ---------- trend (fullness over time, follows the view)
+  function renderTrend(){
+    var names=MODE==="std"?{building:"building",left:"left",right:"right"}:{building:"zf_building",left:"zf_left",right:"zf_right"};
+    var ser=(T.series||[]).filter(function(r){return r.fullness!==undefined&&r.fullness!==null&&r.fullness===r.fullness&&[names.building,names.left,names.right].indexOf(r.part)>-1});
+    var byPart={building:[],left:[],right:[]};
+    ser.forEach(function(r){var k=r.part===names.building?"building":r.part===names.left?"left":"right";byPart[k].push([Date.parse(r.date),r.fullness,r.date])});
+    Object.keys(byPart).forEach(function(k){byPart[k].sort(function(a,b){return a[0]-b[0]})});
+    var all=[].concat(byPart.building,byPart.left,byPart.right);
+    if(!all.length){$("trend").innerHTML="";return;}
+    var t0=Math.min.apply(null,all.map(function(p){return p[0]})),t1=Math.max.apply(null,all.map(function(p){return p[0]}));if(t1===t0)t1=t0+864e5;
+    var ymin=Math.max(Math.floor(Math.min.apply(null,all.map(function(p){return p[1]}))/10)*10-10,0), ymax=Math.max(100,Math.ceil(Math.max.apply(null,all.map(function(p){return p[1]}))/10)*10);
+    var W=900,H=280,ml=44,mr=50,mt=14,mb=32;
+    var X=function(t){return ml+(W-ml-mr)*(t-t0)/(t1-t0)},Y=function(v){return mt+(H-mt-mb)*(1-(v-ymin)/(ymax-ymin))};
+    var s='';
+    var band=function(a,b,c){var lo=Math.max(a,ymin),hi=Math.min(b,ymax);if(hi>lo)s+='<rect x="'+ml+'" y="'+Y(hi)+'" width="'+(W-ml-mr)+'" height="'+(Y(lo)-Y(hi))+'" fill="'+c+'"/>'};
+    band(80,90,'var(--y-bg)');band(90,100,'var(--m-bg)');band(100,ymax+1,'var(--r-bg)');
+    for(var v=Math.ceil(ymin/10)*10;v<=ymax;v+=10){s+='<line x1="'+ml+'" x2="'+(W-mr)+'" y1="'+Y(v)+'" y2="'+Y(v)+'" stroke="var(--line)" opacity=".7"/><text x="'+(ml-8)+'" y="'+(Y(v)+4)+'" text-anchor="end">'+v+'%</text>';}
+    var days=Math.round((t1-t0)/864e5),stepD=days>21?7:days>10?2:1;
+    for(var t=t0;t<=t1;t+=stepD*864e5){var dd=new Date(t);s+='<text x="'+X(t)+'" y="'+(H-10)+'" text-anchor="middle">'+(dd.getUTCMonth()+1)+"/"+dd.getUTCDate()+'</text>';}
+    [["building","var(--fg)",2.4],["left","var(--d2c)",2.4],["right","var(--b2b)",2.4]].forEach(function(c){
+      var a=byPart[c[0]];if(!a.length)return;
+      s+='<path d="'+a.map(function(p,i){return (i?"L":"M")+X(p[0]).toFixed(1)+" "+Y(p[1]).toFixed(1)}).join(" ")+'" fill="none" stroke="'+c[1]+'" stroke-width="'+c[2]+'"/>';
+      a.forEach(function(p){s+='<circle cx="'+X(p[0])+'" cy="'+Y(p[1])+'" r="3" fill="'+c[1]+'"/>'});});
+    // end labels at the right edge, pushed apart so they never overlap
+    var ends=[["building","var(--fg)"],["left","var(--d2c)"],["right","var(--b2b)"]].map(function(c){var a=byPart[c[0]];return a.length?{y:Y(a[a.length-1][1]),v:a[a.length-1][1],c:c[1]}:null}).filter(Boolean).sort(function(a,b){return a.y-b.y});
+    for(var q=1;q<ends.length;q++){if(ends[q].y-ends[q-1].y<13)ends[q].y=ends[q-1].y+13;}
+    ends.forEach(function(e){s+='<text x="'+(W-mr+8)+'" y="'+(e.y+4)+'" style="fill:'+e.c+'">'+e.v.toFixed(0)+'%</text>'});
+    // hover layer: crosshair, one dot per line, and a transparent catcher over the plot
+    var dset={};all.forEach(function(p){dset[p[2]]=p[0]});
+    var dates=Object.keys(dset).sort();
+    CH={X:X,Y:Y,W:W,H:H,mt:mt,mb:mb,dates:dates,time:dset,byPart:byPart,
+        series:[["building","Building","var(--fg)"],["left","Left · D2C side","var(--d2c)"],["right","Right · B2B side","var(--b2b)"]]};
+    s+='<line id="xh" x1="0" x2="0" y1="'+mt+'" y2="'+(H-mb)+'" stroke="var(--muted)" stroke-dasharray="3 3" style="display:none"/>';
+    CH.series.forEach(function(sr,i){s+='<circle id="hd'+i+'" r="5.5" fill="var(--card)" stroke="'+sr[2]+'" stroke-width="2.5" style="display:none"/>'});
+    s+='<rect id="hc" x="'+ml+'" y="'+mt+'" width="'+(W-ml-mr)+'" height="'+(H-mt-mb)+'" fill="transparent" style="cursor:crosshair"/>';
+    $("trend").innerHTML=s;
+  }
+  var CH=null;
+  function hoverAt(clientX){
+    if(!CH)return;
+    var svg=$("trend"), box=svg.getBoundingClientRect(), sc=CH.W/box.width, x=(clientX-box.left)*sc;
+    var best=null,bd=1e9;CH.dates.forEach(function(d){var dx=Math.abs(CH.X(CH.time[d])-x);if(dx<bd){bd=dx;best=d}});
+    if(!best)return;
+    var px=CH.X(CH.time[best]), lines='';
+    $("xh").setAttribute("x1",px);$("xh").setAttribute("x2",px);$("xh").style.display="";
+    CH.series.forEach(function(sr,i){
+      var a=CH.byPart[sr[0]], idx=-1;a.forEach(function(p,k){if(p[2]===best)idx=k});
+      var dot=$("hd"+i);
+      if(idx<0){dot.style.display="none";return;}
+      dot.setAttribute("cx",px);dot.setAttribute("cy",CH.Y(a[idx][1]));dot.style.display="";
+      var d=idx>0?a[idx][1]-a[idx-1][1]:null;
+      lines+='<div class="r"><span><i style="background:'+sr[2]+'"></i>'+sr[1]+'</span><b>'+a[idx][1].toFixed(1)+'%</b>'+(d===null?'':'<em class="'+(d>0?'up':d<0?'down':'flat')+'">'+(d>0?'▲ ':d<0?'▼ ':'')+Math.abs(d).toFixed(1)+'</em>')+'</div>';
+    });
+    var tt=$("tt");tt.innerHTML='<div class="dt">'+best+'</div>'+lines;tt.style.display="block";
+    var w=svg.clientWidth, left=px/sc;
+    tt.style.left=(left>w*0.62?left-tt.offsetWidth-14:left+14)+"px";tt.style.top="8px";
+  }
+  function hoverOff(){var xh=$("xh");if(xh)xh.style.display="none";for(var i=0;i<3;i++){var d=$("hd"+i);if(d)d.style.display="none"}$("tt").style.display="none"}
+  (function(){var svg=$("trend");
+    svg.addEventListener("mousemove",function(e){hoverAt(e.clientX)});
+    svg.addEventListener("mouseleave",hoverOff);
+    svg.addEventListener("touchstart",function(e){if(e.touches[0])hoverAt(e.touches[0].clientX)},{passive:true});
+    svg.addEventListener("touchmove",function(e){if(e.touches[0])hoverAt(e.touches[0].clientX)},{passive:true});
+  })();
+  $("tipTrend").innerHTML=tipHTML('<b>One point per daily snapshot.</b> Hover or tap a day for the three values and the change from the day before. Shaded bands mark 80%, 90% and 100%. The lines follow the view chosen above. Days before Oct 7 were rebuilt from the WMS daily inventory history.');
+  function wireInfos(){
+    var infos=document.querySelectorAll?document.querySelectorAll(".info"):[];
+    for(var i=0;i<infos.length;i++){(function(el){if(el._w)return;el._w=1;el.addEventListener("click",function(e){e.stopPropagation();var o=el.classList.contains("open");for(var j=0;j<infos.length;j++)infos[j].classList.remove("open");if(!o)el.classList.add("open")})})(infos[i])}
+  }
+  renderTop();renderBars();renderTrend();
+
+  function renderDetails(){
+  // ---------- pick faces
+  function tile(k,v,d,goodUp,unit,tipInner,sub){
+    return '<div class="tile"><div class="k">'+k+(tipInner?tipHTML(tipInner):'')+'</div><div class="v">'+v+'</div>'
+      +(BQ?'<div class="d '+dcls(d,goodUp)+'">'+arrow(d)+(unit==="pt"?sgn1(d)+" pts":sgn(d))+' '+CL()+'</div>':'')+(sub?'<div class="d flat">'+sub+'</div>':'')+'</div>';
+  }
+  var pr=P.right||{}, prq=(Q&&Q.right)||{};
+  var pb=P.building, pq=Q&&Q.building, has=pq&&pq.pick_faces!==undefined, pl=P.left, plq=Q&&Q.left;
+  if(pb&&pb.pick_faces!==undefined){
+    $("pfTiles").innerHTML=
+      tile("Pick faces in use",f(pb.pick_faces),has?pb.pick_faces-pq.pick_faces:0,false,"n",null,"")
+     +tile("Open slots, left",f(pl.pick_empty),plq&&plq.pick_empty!==undefined?pl.pick_empty-plq.pick_empty:0,true,"n",(PK==='any'?'<b>Empty locations only.</b> ':'<b>Mostly Comingle.</b> ')+'Each reachable location is one pick face. '+PKT[PK],"")
+     +tile("Open slots, right",f(pr.pick_empty),prq.pick_empty!==undefined?pr.pick_empty-prq.pick_empty:0,true,"n",null,"")
+     +tile("Locations over the rule",f(pb.over_locs),has?pb.over_locs-pq.over_locs:0,false,"n",'<b>Holding more SKUs than the WMS allows</b> (3 in Comingle, 1 elsewhere). '+f(pb.over_faces)+' extra SKUs in total.',"");
+    $("pfNote").textContent="Left VNA has no reachable locations, so it has no pick faces.";
+  } else { $("pfTiles").innerHTML=""; }
+  $("tipPick").innerHTML=tipHTML('<b>How pick faces are counted, so nothing is counted twice</b><ul><li><b>Pick face:</b> one SKU stored in a reachable location.</li><li><b>Locations:</b> counted once each.</li><li><b>Slots:</b> one per reachable location, Comingle included.</li><li><b>In use:</b> a Comingle location is in use only when its stock is 80% or more of its cube; below that it is open, even if it already holds a SKU. Every other location is in use when it holds any SKU.</li><li><b>Open slots:</b> slots minus pick faces in use.</li></ul>');
+
+  // ---------- details: parts table
+  var h='<tr><th>Part</th><th>Units</th><th>Δ</th><th>Boxes</th><th>Δ</th><th>Fullness</th><th>Δ pts</th><th>Occupied</th><th>Δ</th><th>Empty</th><th>Δ</th></tr>';
+  ["building","left","left_vna","left_non","right","temp","elf"].forEach(function(n){var a=P[n],p=Q&&Q[n];if(!a)return;var d=function(k){return p?a[k]-p[k]:0};
+    var fl=a.fullness!==undefined?a.fullness:null;
+    h+='<tr class="'+(n==="building"?"sum":"")+'"><td>'+NAMES[n]+'</td><td>'+f(a.units)+'</td><td class="'+dcls(d("units"),false)+'">'+(p?sgn(d("units")):"")+'</td><td>'+f(a.boxes)+'</td><td class="'+dcls(d("boxes"),false)+'">'+(p?sgn(d("boxes")):"")+'</td><td>'+(fl===null?"n/a":fl.toFixed(1)+"%")+'</td><td class="'+(fl===null?"flat":dcls(fl-(p?p.fullness:fl),false))+'">'+(p&&fl!==null?sgn1(fl-p.fullness):"")+'</td><td>'+f(a.occupied)+'</td><td class="'+dcls(d("occupied"),false)+'">'+(p?sgn(d("occupied")):"")+'</td><td>'+f(a.empty)+'</td><td class="'+dcls(d("empty"),true)+'">'+(p?sgn(d("empty")):"")+'</td></tr>'});
+  $("parts").innerHTML=h;
+  var ph='<tr><th>Pick faces</th><th>Reachable locations</th><th>Pick slots</th><th>Pick faces in use</th><th>Pick-face fullness</th><th>B2B faces</th><th>D2C faces</th><th>Empty slots</th><th>Locations over rule</th></tr>';
+  ["building","left","right","temp","elf"].forEach(function(n){var a=P[n];if(!a||a.pick_faces===undefined)return;
+    ph+='<tr class="'+(n==="building"?"sum":"")+'"><td>'+NAMES[n]+'</td><td>'+f(a.reach_locs)+'</td><td>'+f(a.pick_slots)+'</td><td>'+f(a.pick_faces)+'</td><td>'+(n==='building'?((P.left.pick_faces+P.right.pick_faces)/(P.left.pick_slots+P.right.pick_slots)*100).toFixed(1)+'% (left + right)':(a.pick_slots?(a.pick_faces/a.pick_slots*100).toFixed(1)+'%':''))+'</td><td>'+f(a.pick_faces_B2B)+'</td><td>'+f(a.pick_faces_D2C)+'</td><td>'+f(a.pick_empty)+'</td><td>'+f(a.over_locs)+'</td></tr>'});
+  $("pf").innerHTML=ph;
+
+  // lots
+  var h2='<tr><th>Part</th><th>B2B units</th><th>Δ</th><th>B2B boxes</th><th>D2C units</th><th>Δ</th><th>D2C boxes</th></tr>';
+  ["building","left","left_vna","left_non","right"].forEach(function(n){var a=P[n],p=Q&&Q[n],d=function(k){return p?a[k]-p[k]:0};
+    h2+='<tr class="'+(n==="building"?"sum":"")+'"><td>'+NAMES[n]+'</td><td>'+f(a.units_B2B)+'</td><td class="'+dcls(d("units_B2B"),false)+'">'+(p?sgn(d("units_B2B")):"")+'</td><td>'+f(a.boxes_B2B)+'</td><td>'+f(a.units_D2C)+'</td><td class="'+dcls(d("units_D2C"),false)+'">'+(p?sgn(d("units_D2C")):"")+'</td><td>'+f(a.boxes_D2C)+'</td></tr>'});
+  $("lots").innerHTML=h2;
+
+  // daily
+  var pickBy={};
+  (T.series||[]).forEach(function(r){if((r.part==="left"||r.part==="right")&&r.pick_slots!==undefined&&r.pick_slots===r.pick_slots){var o=pickBy[r.date]=pickBy[r.date]||{slots:0,faces:0,empty:0};o.slots+=r.pick_slots;o.faces+=r.pick_faces;o.empty+=r.pick_empty;}});
+  var dRows=(T.series||[]).filter(function(r){return r.part==="building"}).sort(function(a,b){return a.date<b.date?1:-1});
+  var dh='<tr><th>Snapshot</th><th>Units</th><th>Boxes</th><th>Fullness</th><th>Occupied</th><th>Empty</th><th>B2B units</th><th>D2C units</th><th>Pick faces in use</th><th>Open pick slots</th><th>Pick-face fullness</th></tr>';
+  dRows.forEach(function(r){var pk=pickBy[r.date];
+    dh+='<tr><td>'+r.date+'</td><td>'+f(r.units)+'</td><td>'+f(r.boxes)+'</td><td>'+(r.fullness!=null?r.fullness.toFixed(1)+"%":"")+'</td><td>'+f(r.occupied)+'</td><td>'+f(r.empty)+'</td><td>'+f(r.units_B2B)+'</td><td>'+f(r.units_D2C)+'</td>'
+      +(pk?'<td>'+f(pk.faces)+'</td><td>'+f(pk.empty)+'</td><td>'+(pk.faces/pk.slots*100).toFixed(1)+'%</td>':'<td></td><td></td><td></td>')+'</tr>'});
+  $("daily").innerHTML=dh;
+  $("dailyNote").textContent="Pick faces count Left and Right only (the ELF zone is left out). Pick-face fullness is faces in use divided by pick slots, and each reachable location is one slot. A Comingle location counts as in use only at 80% cube or more, so the left reads low.";
+
+  // movers + locations
+  var M=MV;
+  if(M){
+    $("mvSum").textContent=f(M.items_up)+" SKUs up, "+f(M.items_down)+" down";
+    var row=function(arr){var x='<tr><th>SKU</th><th>Change</th><th>On hand</th><th>Lot</th></tr>';arr.forEach(function(r){x+='<tr><td class="item">'+r.item+'</td><td class="'+(r.change>0?"up":"down")+'">'+sgn(r.change)+'</td><td>'+f(r.now)+'</td><td class="txt">'+r.lot+'</td></tr>'});return x};
+    $("up").innerHTML=row(M.up);$("down").innerHTML=row(M.down);
+  }
+  var L=LC;
+  if(L){
+    $("locSum").textContent=f(L.became_occupied)+" became occupied, "+f(L.became_empty)+" became empty";
+    var grp=function(arr,title){if(!arr.length)return"";var x='<div><h3>'+title+'</h3><table><tr><th>Side</th><th>Zone</th><th>Type</th><th>Locations</th></tr>';arr.forEach(function(r){x+='<tr><td>'+r.side+'</td><td class="txt">'+r.zone+'</td><td class="txt">'+r.type+'</td><td>'+f(r.n)+'</td></tr>'});return x+'</table></div>'};
+    $("locs").innerHTML='<p class="note" style="margin:0 0 12px">'+f(L.added)+' locations entered the Vuori-usable set and '+f(L.removed)+' left it (new or deleted locations, or another merchant taking or releasing one).</p><div class="two">'+grp(L.added_by,"Entered")+grp(L.removed_by,"Left")+'</div>';
+  }
+
+  // ---------- Comingle cube Pareto
+  (function(){
+    var C=P.zf_left_comingle, Cq=Q&&Q.zf_left_comingle;
+    if(!C||C.cb_0===undefined){$("cmgSec").style.display="none";return;}
+    $("cmgSec").style.display="";
+    var K=[["cb_0","0% (empty)","var(--muted)"],["cb_50","Under 50%","var(--vuori)"],["cb_75","50% to under 75%","var(--y)"],["cb_100","75% to 100%","var(--m)"],["cb_over","Over 100%","var(--r)"]];
+    var tot=K.reduce(function(a,k){return a+C[k[0]]},0), W=900,H=320,ml=46,mr=46,mt=26,mb=70, n=K.length, bw=(W-ml-mr)/n;
+    var mx=Math.max.apply(null,K.map(function(k){return C[k[0]]})), top=Math.ceil(mx/2000)*2000||1;
+    var Y=function(v){return mt+(H-mt-mb)*(1-v/top)}, YP=function(p){return mt+(H-mt-mb)*(1-p/100)};
+    var s='',cum=0,pts=[];
+    for(var g=0;g<=4;g++){var gv=top*g/4;s+='<line x1="'+ml+'" x2="'+(W-mr)+'" y1="'+Y(gv)+'" y2="'+Y(gv)+'" stroke="var(--line)" opacity=".7"/><text x="'+(ml-6)+'" y="'+(Y(gv)+4)+'" text-anchor="end">'+f(gv)+'</text><text x="'+(W-mr+6)+'" y="'+(YP(g*25)+4)+'">'+(g*25)+'%</text>'}
+    K.forEach(function(k,i){
+      var v=C[k[0]], x=ml+i*bw+14, w=bw-28;
+      s+='<rect x="'+x+'" y="'+Y(v)+'" width="'+w+'" height="'+(H-mb-Y(v))+'" rx="5" fill="'+k[2]+'"/>';
+      s+='<text x="'+(x+w/2)+'" y="'+(H-mb+34)+'" text-anchor="middle" style="fill:var(--fg);font-weight:600;font-size:13px">'+f(v)+'</text>';
+      s+='<text x="'+(x+w/2)+'" y="'+(H-mb+18)+'" text-anchor="middle" style="fill:var(--fg)">'+k[1]+'</text>';
+      cum+=v;pts.push([x+w/2,YP(cum/tot*100),cum/tot*100]);
+    });
+    s+='<polyline fill="none" stroke="var(--fg)" stroke-width="2" points="'+pts.map(function(p){return p[0]+','+p[1]}).join(' ')+'"/>';
+    pts.forEach(function(p){s+='<circle cx="'+p[0]+'" cy="'+p[1]+'" r="4" fill="var(--fg)"/><text x="'+p[0]+'" y="'+(p[1]-9)+'" text-anchor="middle" style="fill:var(--fg);stroke:var(--card);stroke-width:4px;paint-order:stroke">'+p[2].toFixed(0)+'%</text>'});
+    s+='<text x="'+(W/2)+'" y="'+(H-4)+'" text-anchor="middle">Cube fullness of the location (stock cube against its bin or shelf)</text>';
+    $("cmgChart").innerHTML=s;
+    var h='<tr><th>Cube full</th><th>Locations</th><th>Share</th><th>Running total</th>'+(Cq&&Cq.cb_0!==undefined?'<th>Change</th>':'')+'</tr>';cum=0;
+    K.forEach(function(k){var v=C[k[0]];cum+=v;
+      h+='<tr><td>'+k[1]+'</td><td>'+f(v)+'</td><td>'+(v/tot*100).toFixed(1)+'%</td><td>'+(cum/tot*100).toFixed(1)+'%</td>'+(Cq&&Cq.cb_0!==undefined?'<td class="'+dcls(v-Cq[k[0]],k[0]==="cb_0")+'">'+sgn(v-Cq[k[0]])+'</td>':'')+'</tr>'});
+    h+='<tr class="sum"><td>Reachable Comingle</td><td>'+f(tot)+'</td><td>100%</td><td></td>'+(Cq&&Cq.cb_0!==undefined?'<td></td>':'')+'</tr>';
+    $("cmgTbl").innerHTML=h;
+    var low=C.cb_0+C.cb_50, hi=C.cb_100+C.cb_over;
+    $("cmgLead").innerHTML='<b>'+(low/tot*100).toFixed(0)+'%</b> of the '+f(tot)+' reachable Comingle locations are under 50% full by cube, and <b>'+f(hi)+'</b> ('+(hi/tot*100).toFixed(0)+'%) are 75% or more full, of which <b>'+f(C.cb_over)+'</b> are over 100%. That is why the Comingle zone reads low on the by-zone view.';
+    $("cmgNote").textContent=(Cq&&Cq.cb_0!==undefined?'Change is '+CL()+'. ':'')+f(C.cb_nocube)+' locations hold a SKU with no recorded dimensions, so they read 0% and the empty bar is slightly overstated. Left side only.';
+    $("tipCmg").innerHTML=tipHTML('<b>How it is counted</b><ul><li>Reachable Comingle locations on the left only (bins and shelves).</li><li>Cube fullness is the stock cube of the SKUs in the location divided by the cube of the bin or shelf.</li><li>Over 100% means more stock cube than the location is rated for: a few oversized items, or inflated recorded dimensions.</li><li>At 80% or more, a location counts as full for open pick slots.</li></ul>');
+  })();
+
+  wireInfos();
+  }
+  renderDetails();
+  document.addEventListener("click",function(){var o=document.querySelectorAll?document.querySelectorAll(".info.open"):[];for(var j=0;j<o.length;j++)o[j].classList.remove("open")});
+})();
+</script>
