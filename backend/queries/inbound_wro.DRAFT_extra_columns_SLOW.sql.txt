@@ -1,0 +1,309 @@
+-- Inbound WRO Forecast: open WROs awaiting arrival
+-- Based on working query — minimal changes:
+--   1. Final SELECT uses Units * Cuft (raw cu ft) instead of /60 (PEs)
+--   2. SiteName resolved via DIM_FulfillmentCenter for frontend matching
+--   3. Overdue WROs (past ExpectedDateOfArrival) snapped to current week start
+
+-- DIMS CORRECTION LOOKUP (derived, no hardcoded InventoryIds — 2026-09-22).
+-- Two independent recording faults inflate FACT_Item-derived cube. Both are
+-- corrected by a divisor, and in both cases THE PRECONDITION IS THE VALIDATION:
+-- a row is only corrected when the raw value is impossible for a single unit
+-- AND the corrected value lands in a physically sane range. A fault that fails
+-- either side is left alone rather than force-fitted.
+--
+--   1. CASE-vs-EACH. L/W/H holds the MASTER CASE dimensions while quantity
+--      counts eaches. Divisor = that SKU's own Master Case / Case pack qty
+--      from Hist_InventoryManagement.dbo_PackDescription. Mirrors the rule in
+--      user_breakdown.sql — see that file's header for the full proof.
+--   2. MILLIMETRES-AS-INCHES. L/W/H captured in mm but this formula
+--      (x0.00058 = 1/1728) assumes inches, so cube is 25.4^3 = 16387.064x too
+--      large. Found at Paperlike GmbH (UK): raw dims like 330 x 240 x 4 imply
+--      183-350 cuft for a screen protector; /16387.064 gives 0.011-0.021
+--      cuft/unit, landing among that product line's correctly-entered siblings.
+--      Gate is deliberately far above any real single sellable unit (the
+--      largest legitimate item seen is a 22.3 cuft Walmart display stand).
+--
+-- Both are SELF-HEALING: keyed on live dims, so a source correction by Item
+-- Management drops the row out of the lookup automatically.
+IF OBJECT_ID('tempdb..#wro_dims_fix') IS NOT NULL DROP TABLE #wro_dims_fix;
+CREATE TABLE #wro_dims_fix
+WITH (DISTRIBUTION = HASH(InventoryId), HEAP)
+AS
+SELECT InventoryId, CAST(Divisor AS DECIMAL(18,4)) AS Divisor
+FROM (
+    -- 1. case-vs-each. Gated on PHYSICAL IMPOSSIBILITY, not pack data alone:
+    --    the merchant must be storing more cube per occupied location than the
+    --    largest location type can hold (DoublePallet, 120 cu ft), which cannot
+    --    be true of correctly recorded dims. Pack config alone matched 2,684
+    --    SKUs / 117 merchants — an order of magnitude past the validated set —
+    --    because plenty of legitimate each-level items are big enough to divide
+    --    into a plausible-looking number.
+    SELECT  fi.InventoryId,
+            COALESCE(p.mc_qty, p.case_qty) AS Divisor
+    FROM dbo.FACT_Item fi
+    JOIN (
+            SELECT InventoryId,
+                   MAX(CASE WHEN PackName = 'Master Case' THEN PackTotalQuantity END) AS mc_qty,
+                   MAX(CASE WHEN PackName = 'Case'        THEN PackTotalQuantity END) AS case_qty
+            FROM [Hist_InventoryManagement].[dbo_PackDescription]
+            WHERE DWIsCurrent = 1 AND IsHidden = 0
+              AND PackName IN ('Master Case', 'Case')
+            GROUP BY InventoryId
+         ) p ON p.InventoryId = fi.InventoryId
+    JOIN (
+            SELECT fi2.UserId
+            FROM dbo.Fact_InventoryDailySnapshot fis2
+            JOIN dbo.DIM_Shelf  a2  ON a2.ShelfId     = fis2.ShelfId
+            JOIN dbo.fact_item  fi2 ON fi2.InventoryId = fis2.InventoryId
+            WHERE fis2.SnapshotDate >= CAST(GETDATE() - 3 AS DATE)
+              AND a2.BinTypeId IN (1, 2)
+              AND a2.Deleted    = 0
+            GROUP BY fi2.UserId
+            HAVING SUM((fis2.Quantity
+                        * (fi2.LengthDec * fi2.WidthDec * fi2.HeightDec)) / 1728)
+                   / NULLIF(COUNT(DISTINCT a2.BinNumber), 0) > 120.0
+         ) imp ON imp.UserId = fi.UserId
+    WHERE COALESCE(p.mc_qty, p.case_qty) > 1
+      AND ((fi.LengthDec * fi.WidthDec * fi.HeightDec) * 0.00058) > 0.05
+      AND (((fi.LengthDec * fi.WidthDec * fi.HeightDec) * 0.00058)
+            / COALESCE(p.mc_qty, p.case_qty)) BETWEEN 0.001 AND 0.05
+
+    UNION ALL
+
+    -- 2. millimetres recorded into an inches formula. The decisive test is a
+    --    LINEAR dimension over 100 inches (8+ feet) — impossible for a storable
+    --    unit, and the actual signature of a mm value sitting in an inches
+    --    field (Paperlike: 330 x 240 x 4). A raw-cuft threshold alone is NOT
+    --    safe here: a real pallet is ~60 cu ft, so a >50 cu ft gate wrongly
+    --    caught legitimate pallet-sized SKUs ("Mental Boost - PALLET" at 65.7
+    --    cu ft) and would have crushed them by 16,387x.
+    SELECT  fi.InventoryId,
+            16387.064 AS Divisor
+    FROM dbo.FACT_Item fi
+    WHERE (fi.LengthDec > 100 OR fi.WidthDec > 100 OR fi.HeightDec > 100)
+      AND ((fi.LengthDec * fi.WidthDec * fi.HeightDec) * 0.00058) > 50.0
+      AND (((fi.LengthDec * fi.WidthDec * fi.HeightDec) * 0.00058)
+            / 16387.064) BETWEEN 0.0005 AND 0.5
+) u;
+
+-- SKUs already stocked at each site, from ONE day of Fact_InventoryDailySnapshot.
+-- WHY: a WRO's pick-face cost is driven by how many of its SKUs are NEW TO THE SITE, not by
+-- its cube — an existing SKU refills a face the site already owns, a new one claims a free
+-- face. (The `new_skus` CTE below, MIN(SnapshotDate) over all history, is the cost trap:
+-- it scans every snapshot ever taken for each WRO SKU and answers "new to the network",
+-- which is the wrong question for face consumption.) One date partition is cheap.
+-- The date is the latest populated one in the last 5 days, not "yesterday": see
+-- hist_outbound.sql — a not-yet-loaded yesterday yields an empty set and every SKU
+-- would read as new.
+IF OBJECT_ID('tempdb..#site_stock') IS NOT NULL DROP TABLE #site_stock;
+CREATE TABLE #site_stock WITH (DISTRIBUTION = HASH(InventoryId), HEAP) AS
+SELECT DISTINCT fis.InventoryId, fis.FulfillmentCenterId
+FROM dbo.Fact_InventoryDailySnapshot fis
+WHERE fis.SnapshotDate = (SELECT MAX(SnapshotDate) FROM dbo.Fact_InventoryDailySnapshot
+                          WHERE SnapshotDate >= CAST(GETDATE() - 5 AS DATE))
+  AND fis.Quantity > 0;
+
+IF OBJECT_ID('tempdb.dbo.#awaiting_arrival_WROs') IS NOT NULL DROP TABLE #awaiting_arrival_WROs;
+CREATE TABLE #awaiting_arrival_WROs WITH (HEAP, DISTRIBUTION=ROUND_ROBIN) AS
+
+WITH live_wro
+AS (SELECT wro.UserId,
+           pc.Industry,
+           wro.RequestID [WRO ID],
+           wro.PurchaseOrderNumber,
+           wroid.InventoryId,
+           i.ItemName,
+           SUM(wroip.ItemQuantity) [Qty],
+           u.CompanyName,
+           u2.Email [CreatedBy],
+           CONCAT(fc.NearestAirport_Code_SequenceNumber, ' ', fc.CenterName) [First Destination],
+           wro.FulfillmentCenterId [HubFC],
+           CAST(wro.ExpectedDateOfArrival AS DATE) [expecteddateofarrival],
+           CASE
+               WHEN wro.PackageType = 1 THEN 'Parcel'
+               WHEN wro.PackageType = 2 THEN 'Pallet'
+               WHEN wro.PackageType = 3 THEN 'FLC'
+               ELSE 'Other'
+           END [LoadType]
+    FROM Hist_ShipbobLive.dbo_WarehouseReceivingOrder wro
+        JOIN Hist_ShipbobLive.dbo_WarehouseReceivingOrderInventoryDetails wroid
+            ON wroid.DWIsCurrent = 1 AND wroid.RequestId = wro.RequestID
+        JOIN hist_shipboblive.dbo_WarehouseReceivingOrderInventoryPackaging wroip
+            ON wroip.InventoryDetailsId = wroid.Id AND wroip.DWIsCurrent = 1
+        JOIN Hist_ShipbobLive.dbo_WarehouseReceivingOrderPackagingDetails wropd
+            ON wropd.Id = wroip.PackagingDetailsId AND wropd.DWIsCurrent = 1
+        LEFT JOIN dbo.DIM_User u
+            ON u.UserId = wro.UserId
+        LEFT JOIN dbo.DIM_FulfillmentCenter fc
+            ON wro.FulfillmentCenterId = fc.FulfillmentCenterId
+        LEFT JOIN dbo.DIM_User u2
+            ON u2.UserId = wro.Createdbyuserid
+        LEFT JOIN fact_item i
+            ON wroid.inventoryid = i.inventoryid
+        LEFT JOIN product_analysts.vw_users pc
+            ON wro.UserId = pc.UserId
+    WHERE wro.DWIsCurrent = 1
+          AND wro.STATUS = 0
+          AND wro.InsertDate > DATEADD(MONTH, -4, GETDATE())
+          AND wro.userid <> 323936
+          AND fc.FulfillmentCenterTypeId <> 3
+          AND fc.IsTestFulfillmentCenter = 0
+    GROUP BY wro.UserId, pc.Industry, wro.RequestID, wro.PurchaseOrderNumber,
+             u.CompanyName, u2.Email, wroid.InventoryId, i.ItemName,
+             CONCAT(fc.NearestAirport_Code_SequenceNumber, ' ', fc.CenterName),
+             wro.FulfillmentCenterId, CAST(wro.ExpectedDateOfArrival AS DATE),
+             CASE WHEN wro.PackageType = 1 THEN 'Parcel'
+                  WHEN wro.PackageType = 2 THEN 'Pallet'
+                  WHEN wro.PackageType = 3 THEN 'FLC'
+                  ELSE 'Other' END),
+transfers AS (
+    SELECT DISTINCT tp.ReferenceId, tpl.TransferPlanLineId, tpl.InventoryId,
+           i.ItemName, tpl.quantity [TransferUnits],
+           tpl.DestinationFulfillmentCenterId,
+           CONCAT(fc2.NearestAirport_Code_SequenceNumber, ' ', fc2.CenterName) [Final Destination]
+    FROM Hist_InboundManagement.dbo_TransferPlan tp
+        LEFT JOIN Hist_InboundManagement.dbo_TransferPlanLine tpl
+            ON tpl.TransferPlanId = tp.TransferPlanId AND tpl.IsDeleted = 0 AND tpl.DWIsCurrent = 1
+        LEFT JOIN dbo.DIM_FulfillmentCenter fc2
+            ON fc2.FulfillmentCenterId = tpl.DestinationFulfillmentCenterId
+        LEFT JOIN fact_item i ON i.InventoryId = tpl.InventoryId
+    WHERE tp.ReferenceId IN (
+        SELECT wro.RequestID
+        FROM Hist_ShipbobLive.dbo_WarehouseReceivingOrder wro
+            JOIN Hist_ShipbobLive.dbo_WarehouseReceivingOrderInventoryDetails wroid
+                ON wroid.DWIsCurrent = 1 AND wroid.RequestId = wro.RequestID
+            JOIN hist_shipboblive.dbo_WarehouseReceivingOrderInventoryPackaging wroip
+                ON wroip.InventoryDetailsId = wroid.Id AND wroip.DWIsCurrent = 1
+            JOIN Hist_ShipbobLive.dbo_WarehouseReceivingOrderPackagingDetails wropd
+                ON wropd.Id = wroip.PackagingDetailsId AND wropd.DWIsCurrent = 1
+            LEFT JOIN dbo.DIM_FulfillmentCenter fc
+                ON fc.FulfillmentCenterId = wro.FulfillmentCenterId
+        WHERE wro.DWIsCurrent = 1 AND wro.STATUS = 0
+              AND wro.UserId <> 323936
+              AND wro.InsertDate > DATEADD(MONTH, -4, GETDATE())
+              AND fc.FulfillmentCenterTypeDesc LIKE ('Hub'))
+),
+transfer_units AS (
+    SELECT t.ReferenceId, t.InventoryId, t.ItemName,
+           t.DestinationFulfillmentCenterId, t.[Final Destination],
+           SUM(t.TransferUnits) [Transfer Units]
+    FROM transfers t
+    GROUP BY t.ReferenceId, t.InventoryId, t.ItemName,
+             t.DestinationFulfillmentCenterId, t.[Final Destination]
+),
+pallets AS (
+    -- Units per pallet. MAX keeps one row per InventoryId: this value is now carried into
+    -- the DISTINCT below, so a SKU with two pack rows would otherwise double its units.
+    SELECT InventoryId, MAX(PackTotalQuantity) AS PackTotalQuantity
+    FROM [Hist_InventoryManagement].[dbo_PackDescription]
+    WHERE PackName = 'Pallet' AND DWIsCurrent = 1 AND IsHidden = 0
+    GROUP BY InventoryId
+),
+merch_dims AS (
+    SELECT i.UserId,
+           AVG((i.LengthDec * i.WidthDec * i.HeightDec) * 0.00058) [Vol]
+    FROM dbo.FACT_Item i
+        JOIN live_wro w ON w.UserId = i.UserId
+    WHERE i.UserId <> 323936
+    GROUP BY i.UserId
+),
+case_pick AS (
+    SELECT DISTINCT InventoryId, 'Yes' [CasePick]
+    FROM Hist_ShipbobLive.dbo_InventoryAttributeMapping
+    WHERE AttributeId = 8 AND DWIsCurrent = 1
+),
+new_skus AS (
+    SELECT w.InventoryId, CAST(MIN(i.SnapshotDate) AS DATE) [StowDate]
+    FROM live_wro w
+        LEFT JOIN dbo.Fact_InventoryDailySnapshot i ON i.InventoryId = w.InventoryId
+    GROUP BY w.InventoryId
+),
+final AS (
+    SELECT DISTINCT
+        a.UserId,
+        a.[WRO ID],
+        a.InventoryId,
+        COALESCE(t.[Transfer Units], a.Qty)              [Units],
+        COALESCE(t.DestinationFulfillmentCenterId, a.HubFC) [FC],
+        -- Dims corrections applied via #wro_dims_fix (derived, no hardcoded
+        -- InventoryIds) — see the lookup definition at the top of this file.
+        CASE
+            WHEN ((i.LengthDec * i.WidthDec * i.HeightDec) * 0.00058) = 0 THEN d.Vol
+            ELSE ((i.LengthDec * i.WidthDec * i.HeightDec) * 0.00058)
+                 / ISNULL(wdf.Divisor, 1.0)
+        END [Cuft],
+        -- Overdue WROs snapped to current week start (Sunday) instead of being dropped
+        CASE
+            WHEN a.expecteddateofarrival < CAST(GETDATE() AS DATE)
+            THEN DATEADD(DAY, -(DATEPART(WEEKDAY, GETDATE()) - 1), CAST(GETDATE() AS DATE))
+            ELSE a.expecteddateofarrival
+        END [Date],
+        -- The snap above destroys a WRO's age: two days late and abandoned for months land on
+        -- the same Date. The original ETA is kept so lateness can be bucketed downstream.
+        a.expecteddateofarrival                          [OrigDate],
+        p.PackTotalQuantity                              [PalletPack],
+        a.LoadType                                       [LoadType],
+        CASE WHEN od.refNumber IS NOT NULL THEN 1 ELSE 0 END [HasAppt],
+        CASE WHEN ss.InventoryId IS NULL THEN 1 ELSE 0 END   [NewToSite]
+    FROM live_wro a
+        LEFT JOIN (
+            SELECT DISTINCT wro.FulfillmentCenterId AS [FirstFCID], wro.UserId, 1 [Flag]
+            FROM dbo.FACT_WarehouseReceivingOrder wro
+                JOIN DIM_User u ON u.UserId = wro.UserId
+                LEFT JOIN DIM_FulfillmentCenter fc ON wro.FulfillmentCenterId = fc.FulfillmentCenterId
+            WHERE Status = 2 AND BoxStatus = 2
+                  AND ArrivedOn >= DATEADD(MONTH, -12, GETDATE())
+                  AND fc.FulfillmentCenterTypeId <> 3
+                  AND fc.IsTestFulfillmentCenter = 0
+                  AND wro.UserId <> 323936
+        ) b ON a.UserId = b.UserId AND a.HubFC = b.FirstFCID
+        LEFT JOIN FACT_Item i ON i.InventoryId = a.InventoryId
+        LEFT JOIN #wro_dims_fix wdf ON wdf.InventoryId = a.InventoryId
+        LEFT JOIN merch_dims d ON d.UserId = a.UserId
+        LEFT JOIN new_skus n ON n.InventoryId = a.InventoryId
+        LEFT JOIN pallets p ON p.InventoryId = a.InventoryId
+        LEFT JOIN case_pick c ON c.InventoryId = a.InventoryId
+        LEFT JOIN transfer_units t
+            ON a.[WRO ID] = t.ReferenceId AND a.InventoryId = t.InventoryId
+        LEFT JOIN sco.FACT_OpenDockNova od
+            ON a.PurchaseOrderNumber = od.refNumber AND od.isActive = 1
+               AND od.status IN ('NoShow', 'Scheduled', 'Completed', 'Arrived', 'Requested')
+               AND od.loadTypeDirection = 'Inbound'
+               AND od.createDateTime > DATEADD(WEEK, -7, GETDATE())
+        LEFT JOIN #site_stock ss
+            ON ss.InventoryId = a.InventoryId
+               AND ss.FulfillmentCenterId = COALESCE(t.DestinationFulfillmentCenterId, a.HubFC)
+)
+
+-- Final aggregation: raw cu ft (Units * Cuft), not PEs (/60)
+-- SiteName added for frontend FC matching
+SELECT
+    f.Date,
+    CONCAT(fc.NearestAirport_Code_SequenceNumber, ' ', fc.CenterName) [SiteName],
+    f.FC                                                               [FulfillmentCenterId],
+    f.UserId,
+    COUNT(DISTINCT f.InventoryId)                                      [Inbound_SKUs],
+    SUM(f.Units)                                                       [Inbound_Units],
+    SUM(f.Units * f.Cuft)                                              [Inbound_Cube],
+    -- ── Added columns (additive: grain and the columns above are unchanged) ──
+    COUNT(DISTINCT f.[WRO ID])                                         [Inbound_WROs],
+    -- Pallets from each SKU's own pallet pack, where one is recorded; the units behind it
+    -- are reported so a consumer can see how much of the line the figure actually covers.
+    SUM(CASE WHEN f.PalletPack > 0 THEN f.Units * 1.0 / f.PalletPack END) [Inbound_Pallets_Pack],
+    SUM(CASE WHEN f.PalletPack > 0 THEN f.Units ELSE 0 END)            [Inbound_Units_WithPalletPack],
+    -- SKUs on this line not already stocked at the destination site: the pick-face driver.
+    COUNT(DISTINCT CASE WHEN f.NewToSite = 1 THEN f.InventoryId END)   [Inbound_NewSKUs_Site],
+    SUM(CASE WHEN f.HasAppt = 1 THEN f.Units ELSE 0 END)               [Inbound_Units_Appt],
+    MIN(f.OrigDate)                                                    [OriginalETA_Min],
+    -- Lateness by ORIGINAL ETA. 9999-12-31 (no date) is negative and falls in no bucket.
+    SUM(CASE WHEN DATEDIFF(DAY, f.OrigDate, CAST(GETDATE() AS DATE)) BETWEEN 1  AND 7  THEN f.Units ELSE 0 END) [Units_Late_1_7],
+    SUM(CASE WHEN DATEDIFF(DAY, f.OrigDate, CAST(GETDATE() AS DATE)) BETWEEN 8  AND 30 THEN f.Units ELSE 0 END) [Units_Late_8_30],
+    SUM(CASE WHEN DATEDIFF(DAY, f.OrigDate, CAST(GETDATE() AS DATE)) BETWEEN 31 AND 90 THEN f.Units ELSE 0 END) [Units_Late_31_90],
+    SUM(CASE WHEN DATEDIFF(DAY, f.OrigDate, CAST(GETDATE() AS DATE)) > 90              THEN f.Units ELSE 0 END) [Units_Late_90p]
+FROM final f
+    LEFT JOIN dbo.DIM_FulfillmentCenter fc ON fc.FulfillmentCenterId = f.FC
+GROUP BY f.Date, CONCAT(fc.NearestAirport_Code_SequenceNumber, ' ', fc.CenterName), f.FC, f.UserId;
+
+-- Return the temp table so run_query can fetch the result set.
+-- Without this, CTAS above writes to #table but returns no rows to the client.
+SELECT * FROM #awaiting_arrival_WROs;
