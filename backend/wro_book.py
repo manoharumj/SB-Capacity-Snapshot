@@ -54,6 +54,15 @@ today and stay in the book. That makes this change basis-only and measurable in 
     keep                       real ETA kept. Past-due months are outside the forward window,
                                so the gastank's `Date >= today` filter drops them: -22,058 PE.
     drop                       past-due removed explicitly. Same effect as `keep`, stated.
+    phase                      past-due is spread across the months the MEASURED receiving
+                               curve says it lands in, conditioned on each WRO's own age.
+                               Nothing is created or lost (PE, units and SKUs all tie out
+                               exactly). On the 2026-11-10 book this takes 7,300 PE out of
+                               November (41,069 -> 33,769) and puts it into Dec (6,952 ->
+                               11,604) and Jan (2,786 -> 4,084). Costs row count: the book
+                               goes 9,642 -> 61,563 rows, since each past-due WRO becomes one
+                               fragment per month it may land in. Needs the cached lag curve;
+                               without it, falls back to snap rather than guessing a spread.
     snap:<days>                past-due younger than <days> is snapped, older is dropped —
                                the age cutoff `planning_v2` already applies to pipeline rows
                                (STUCK at 60 days). On this book: snap:60 keeps 21,025 PE and
@@ -126,6 +135,172 @@ def _site_fc_map(universe: pd.DataFrame | None = None) -> dict[str, int]:
     return out
 
 
+SKU_CUBE = (Path(__file__).resolve().parent.parent / "data" / ".gastank_v2_cache"
+            / "wro_sku_cube.pkl")
+# merchant (default) | sku | sku_min. See _apply_sku_cube for why plain `sku`
+# is NOT the default despite being the more principled basis.
+CUBE_BASIS = os.environ.get("WRO_CUBE_BASIS", "merchant").strip().lower()
+
+
+def _apply_sku_cube(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    """Re-price each WRO per SKU, keeping the merchant average where it must.
+
+    The Power BI `Est Pallets` applies ONE cu ft/unit per merchant, so it is
+    correct on average and wrong on every line: NewlyNamed's 110,068 units of
+    stickers and inserts price at their blended 0.168 cu ft/unit and book 309.1
+    PE against a real 10.3.
+
+    Per WRO: units we can price per-SKU use their own dims (substituted only
+    where those dims are physically impossible — see queries/wro_sku_cube.sql);
+    **every remaining unit keeps the merchant-average rate**, because a SKU new
+    to the network has no footprint and often no dims, and the merchant average
+    is then the only information there is. That is what the Power BI measure
+    does, and it is right when it is all that is available. 27.1% of booked
+    units are new-to-network and 11.7% have no usable dims at all, so the
+    fallback is load-bearing, not a corner case.
+
+    A WRO absent from the per-SKU frame keeps its book cube untouched.
+    """
+    info = {"basis": CUBE_BASIS}
+    if not SKU_CUBE.exists():
+        logger.warning("WRO_CUBE_BASIS=sku but %s is missing - keeping the "
+                       "merchant-average basis rather than guessing", SKU_CUBE)
+        return df, {"basis": "merchant (per-SKU frame missing)"}
+    try:
+        sku = pd.read_pickle(SKU_CUBE)
+    except Exception as exc:
+        logger.warning("per-SKU cube unreadable (%s) - keeping merchant basis", exc)
+        return df, {"basis": "merchant (unreadable)"}
+    if "WroId" not in df.columns:
+        return df, {"basis": "merchant (book has no WroId)"}
+
+    sku = sku.groupby("RequestID").agg(
+        units_total=("units_total", "sum"), units_priced=("units_priced", "sum"),
+        cuft_priced=("cuft_priced", "sum")).reset_index()
+    m = df.merge(sku, left_on="WroId", right_on="RequestID", how="left")
+
+    units = pd.to_numeric(m["Inbound_Units"], errors="coerce").fillna(0.0)
+    cube = pd.to_numeric(m["Inbound_Cube"], errors="coerce").fillna(0.0)
+    rate = (cube / units.where(units > 0)).fillna(0.0)      # the merchant average
+    priced = pd.to_numeric(m["units_priced"], errors="coerce").fillna(0.0)
+    total = pd.to_numeric(m["units_total"], errors="coerce").fillna(0.0)
+    have = m["cuft_priced"].notna() & (total > 0)
+
+    # Scale the per-SKU cube to the units THIS row carries: the book is one row
+    # per (WRO, site) while the per-SKU frame is one per WRO, and a WRO split
+    # across destinations must not be priced at the whole order's cube.
+    share = (units / total.where(total > 0)).clip(upper=1.0).fillna(1.0)
+    new_cube = (pd.to_numeric(m["cuft_priced"], errors="coerce").fillna(0.0) * share
+                + (units - priced * share).clip(lower=0.0) * rate)
+    if CUBE_BASIS == "sku_min":
+        # Take the per-SKU figure ONLY where it is LOWER than the merchant
+        # average. ONE-SIDED, and deliberately so: every dims failure this
+        # project has proved is an OVERSTATEMENT (AMOS case-vs-each, Paperlike
+        # millimetres, the 295 physically-impossible SKUs dims_outliers names).
+        # No understated-dims case has ever been found. So a per-SKU figure that
+        # comes in BELOW the merchant average is evidence the average is too
+        # coarse; one that comes in ABOVE it is more likely bad dims than a real
+        # oversize item. This is a judgement about which error is documented,
+        # not a symmetric rule, and it is the reason `sku` is not the default.
+        new_cube = pd.concat([new_cube, cube], axis=1).min(axis=1)
+    out = df.copy()
+    out["Inbound_Cube"] = cube.where(~have, new_cube).to_numpy()
+    info.update({
+        "repriced_rows": int(have.sum()),
+        "pe_before": float(cube.sum() / CUFT_PER_PE),
+        "pe_after": float(out["Inbound_Cube"].sum() / CUFT_PER_PE),
+    })
+    return out, info
+
+
+LAG_CURVE = (Path(__file__).resolve().parent.parent / "data" / ".gastank_v2_cache"
+             / "wro_lag_curve.pkl")
+
+
+def _load_lag_curve() -> "pd.Series | None":
+    """Measured receiving lag: P(received on day k relative to the stated ETA).
+
+    Built from 98,601 completed WROs over 12 months. The source column is
+    `LastUpdate`, NOT a receipt timestamp — `ArrivedDate` is empty on all
+    ~177,000 WROs and `ReceivingDate` has two rows, so the fields that should
+    record receipt were never populated. It is therefore a PROXY, and a later
+    edit to a WRO moves its timestamp.
+
+    What argues it is usable anyway: the distribution peaks exactly on the ETA
+    day (13,032 WROs, the single largest bucket) and decays monotonically either
+    side — 23.5% by the ETA, 47.7% by +3d, 70.4% by +7d, 85.0% by +14d, 95.2% by
+    +30d. A generic audit timestamp has no reason to mode on the expected
+    arrival date; that shape is the receiving process showing through.
+
+    Absent, the caller falls back to `snap` and says so. It is never
+    reconstructed from an assumption — the whole point of phasing is that the
+    shape is measured rather than chosen.
+    """
+    if not LAG_CURVE.exists():
+        return None
+    try:
+        d = pd.read_pickle(LAG_CURVE).sort_values("lag_days")
+        pmf = d.set_index("lag_days")["wros"].astype(float)
+        total = pmf.sum()
+        return pmf / total if total > 0 else None
+    except Exception as exc:
+        logger.warning("lag curve unreadable (%s)", exc)
+        return None
+
+
+def _phase_overdue(df: pd.DataFrame, overdue: pd.Series, today: pd.Timestamp,
+                   pmf: "pd.Series") -> pd.DataFrame:
+    """Re-date past-due rows across the months the curve says they will land in.
+
+    For a WRO already D days overdue AND STILL OPEN, the remaining arrival
+    distribution is the curve conditioned on `lag > D` — measured per row from
+    its own age, with no spread parameter chosen by hand. A WRO three days late
+    is mostly still arriving this week; one four months late has nearly
+    exhausted the curve and is pushed out or effectively written off, without
+    anyone picking a cutoff.
+
+    Split at MONTH grain, since every consumer buckets by month
+    (`aggregate_wro_by_month`); a daily split would multiply the book by several
+    hundred for no gain. `Inbound_Units` and `Inbound_Cube` divide by weight;
+    `Inbound_SKUs` is a COUNT, so it rides entirely on the largest fragment
+    rather than being split into fractions of a SKU.
+    """
+    cdf = pmf.cumsum()
+    days = pmf.index.to_numpy()
+    rows, dropped = [], []
+    for idx, row in df.loc[overdue].iterrows():
+        age = int((today - row["Date"]).days)
+        prior = cdf[cdf.index <= age]
+        surv = 1.0 - (float(prior.iloc[-1]) if len(prior) else 0.0)
+        future = days[days > age]
+        if surv <= 1e-9 or len(future) == 0:
+            dropped.append(idx)      # curve exhausted: treat as landing now
+            continue
+        w = pmf.loc[future].to_numpy() / surv
+        when = today + pd.to_timedelta((future - age).astype(int), unit="D")
+        bucket = pd.Series(w).groupby(pd.Series(when).dt.to_period("M").values).sum()
+        first = True
+        for per, weight in bucket.sort_values(ascending=False).items():
+            if weight <= 1e-9:
+                continue
+            frag = row.copy()
+            start = per.to_timestamp()
+            frag["Date"] = max(start, today)
+            for c in ("Inbound_Units", "Inbound_Cube"):
+                if c in frag.index:
+                    frag[c] = float(frag[c] or 0.0) * weight
+            if not first and "Inbound_SKUs" in frag.index:
+                frag["Inbound_SKUs"] = 0
+            first = False
+            rows.append(frag)
+    keep = df.loc[~overdue]
+    snapped = df.loc[dropped].copy()
+    if len(snapped):
+        snapped["Date"] = today
+    parts = [keep, snapped] + ([pd.DataFrame(rows)] if rows else [])
+    return pd.concat(parts, ignore_index=True)
+
+
 def _apply_overdue_policy(df: pd.DataFrame, policy: str) -> tuple[pd.DataFrame, dict]:
     """Date past-due rows per `policy`. Returns (frame, what-it-did) for the log."""
     today = pd.Timestamp(datetime.today().date())
@@ -156,6 +331,27 @@ def _apply_overdue_policy(df: pd.DataFrame, policy: str) -> tuple[pd.DataFrame, 
         info["dropped_pe"] = float(df.loc[stale, "Inbound_Cube"].sum() / CUFT_PER_PE)
         df.loc[overdue & ~stale, "Date"] = today
         return df.loc[~stale].copy(), info
+
+    if mode == "phase":
+        pmf = _load_lag_curve()
+        if pmf is None:
+            logger.warning("WRO_OVERDUE_POLICY=phase but no measured lag curve at %s "
+                           "- falling back to snap rather than inventing a spread",
+                           LAG_CURVE)
+            df.loc[overdue, "Date"] = today
+            info["policy"] = "snap (phase unavailable)"
+            return df, info
+        before = float(df["Inbound_Cube"].sum())
+        out = _phase_overdue(df, overdue, today, pmf)
+        after = float(out["Inbound_Cube"].sum())
+        if abs(after - before) > max(1.0, before * 1e-6):
+            logger.warning("phase: cube moved %.1f -> %.1f, falling back to snap",
+                           before, after)
+            df.loc[overdue, "Date"] = today
+            info["policy"] = "snap (phase failed conservation)"
+            return df, info
+        info["phased_rows"] = int(overdue.sum())
+        return out, info
 
     if mode == "drop":
         info["dropped_rows"] = int(overdue.sum())
@@ -257,7 +453,14 @@ def load_wro_book(
     df["Inbound_Cube"] = pd.to_numeric(df["Inbound_Cube"], errors="coerce").fillna(0.0)
 
     unmapped = int(df["FulfillmentCenterId"].isna().sum())
+    # Re-price per SKU BEFORE dating: phasing splits rows, and cube must be
+    # right on a whole row before any of it is divided across months.
+    if CUBE_BASIS in ("sku", "sku_min"):
+        df, basis = _apply_sku_cube(df)
+    else:
+        basis = {"basis": "merchant"}
     df, dated = _apply_overdue_policy(df, overdue)
+    meta.update(basis)
     meta.update(dated, rows=len(df), unmapped_fc=unmapped,
                 units=float(df["Inbound_Units"].sum()),
                 pe=float(df["Inbound_Cube"].sum() / CUFT_PER_PE))
