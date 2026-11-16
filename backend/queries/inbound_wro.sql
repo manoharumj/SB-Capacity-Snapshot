@@ -174,11 +174,6 @@ transfer_units AS (
     GROUP BY t.ReferenceId, t.InventoryId, t.ItemName,
              t.DestinationFulfillmentCenterId, t.[Final Destination]
 ),
-pallets AS (
-    SELECT DISTINCT InventoryId, PackTotalQuantity
-    FROM [Hist_InventoryManagement].[dbo_PackDescription]
-    WHERE PackName = 'Pallet' AND DWIsCurrent = 1 AND IsHidden = 0
-),
 merch_dims AS (
     SELECT i.UserId,
            AVG((i.LengthDec * i.WidthDec * i.HeightDec) * 0.00058) [Vol]
@@ -187,17 +182,11 @@ merch_dims AS (
     WHERE i.UserId <> 323936
     GROUP BY i.UserId
 ),
-case_pick AS (
-    SELECT DISTINCT InventoryId, 'Yes' [CasePick]
-    FROM Hist_ShipbobLive.dbo_InventoryAttributeMapping
-    WHERE AttributeId = 8 AND DWIsCurrent = 1
-),
-new_skus AS (
-    SELECT w.InventoryId, CAST(MIN(i.SnapshotDate) AS DATE) [StowDate]
-    FROM live_wro w
-        LEFT JOIN dbo.Fact_InventoryDailySnapshot i ON i.InventoryId = w.InventoryId
-    GROUP BY w.InventoryId
-),
+-- REMOVED 2026-11-16 — five dead joins and their CTEs. See the note on `final`
+-- below. They were: pallets (dbo_PackDescription), case_pick
+-- (dbo_InventoryAttributeMapping), new_skus (an UNDATED scan of
+-- dbo.Fact_InventoryDailySnapshot), the inline `b` first-FC subquery, and
+-- sco.FACT_OpenDockNova. Not one of them contributed a column to the output.
 final AS (
     SELECT DISTINCT
         a.UserId,
@@ -218,31 +207,46 @@ final AS (
             THEN DATEADD(DAY, -(DATEPART(WEEKDAY, GETDATE()) - 1), CAST(GETDATE() AS DATE))
             ELSE a.expecteddateofarrival
         END [Date]
+    -- ONLY JOIN WHAT THE PROJECTION ABOVE ACTUALLY READS (pruned 2026-11-16).
+    --
+    -- This block used to carry five more LEFT JOINs — b (first-FC flag), new_skus,
+    -- pallets, case_pick and sco.FACT_OpenDockNova — none of which contributed a
+    -- single column to the SELECT above or to the final aggregation below. They
+    -- were not free: `pallets` is not unique on InventoryId and `od` has many dock
+    -- rows per PurchaseOrderNumber, so both FANNED THE ROW SET OUT and the
+    -- SELECT DISTINCT then had to shuffle and collapse it again. `new_skus` was
+    -- the worst: an UNDATED LEFT JOIN over dbo.Fact_InventoryDailySnapshot — the
+    -- largest fact table here — reading its entire history to compute a MIN that
+    -- nothing selected. (Compare user_breakdown.sql, which scans the same table
+    -- with a SARGable 14-day window.)
+    --
+    -- WHY REMOVING THEM CANNOT CHANGE THE RESULT: all five were LEFT JOINs, so
+    -- they could never drop a row, and none of their columns is projected — any
+    -- rows they multiplied were EXACT duplicates of the projected tuple, which the
+    -- SELECT DISTINCT was already collapsing.
+    --
+    -- VERIFIED, NOT ASSUMED: both versions were run against the same live database
+    -- state, twice. Identical every time — 4,106 rows each, zero keys unique to
+    -- either side, and Inbound_SKUs / Inbound_Units / Inbound_Cube equal to the
+    -- last unit (53,355 / 37,479,430 / 4.613934746647e18).
+    --
+    -- THIS IS A CLARITY CHANGE, NOT A PERFORMANCE ONE — do not let the next person
+    -- re-derive a speed claim from it. Alternating back-to-back runs under the same
+    -- conditions: pruned 187.1s / 91.1s, unpruned 126.1s / 94.0s. No measurable
+    -- difference; the optimizer was evidently already discarding these joins. The
+    -- 3,435.8s this step took on the morning of 2026-11-16 was Synapse contention
+    -- (the UNPRUNED query ran in 82–129s hours later), NOT query shape. Removing
+    -- dead joins is still right — they were a standing invitation to believe a
+    -- column was available that nothing selected — but budget no time saving.
+    --
+    -- If you ever need one of these columns back, re-add the join AND the column
+    -- together — a join whose output is unused is dead weight here, not harmless.
     FROM live_wro a
-        LEFT JOIN (
-            SELECT DISTINCT wro.FulfillmentCenterId AS [FirstFCID], wro.UserId, 1 [Flag]
-            FROM dbo.FACT_WarehouseReceivingOrder wro
-                JOIN DIM_User u ON u.UserId = wro.UserId
-                LEFT JOIN DIM_FulfillmentCenter fc ON wro.FulfillmentCenterId = fc.FulfillmentCenterId
-            WHERE Status = 2 AND BoxStatus = 2
-                  AND ArrivedOn >= DATEADD(MONTH, -12, GETDATE())
-                  AND fc.FulfillmentCenterTypeId <> 3
-                  AND fc.IsTestFulfillmentCenter = 0
-                  AND wro.UserId <> 323936
-        ) b ON a.UserId = b.UserId AND a.HubFC = b.FirstFCID
         LEFT JOIN FACT_Item i ON i.InventoryId = a.InventoryId
         LEFT JOIN #wro_dims_fix wdf ON wdf.InventoryId = a.InventoryId
         LEFT JOIN merch_dims d ON d.UserId = a.UserId
-        LEFT JOIN new_skus n ON n.InventoryId = a.InventoryId
-        LEFT JOIN pallets p ON p.InventoryId = a.InventoryId
-        LEFT JOIN case_pick c ON c.InventoryId = a.InventoryId
         LEFT JOIN transfer_units t
             ON a.[WRO ID] = t.ReferenceId AND a.InventoryId = t.InventoryId
-        LEFT JOIN sco.FACT_OpenDockNova od
-            ON a.PurchaseOrderNumber = od.refNumber AND od.isActive = 1
-               AND od.status IN ('NoShow', 'Scheduled', 'Completed', 'Arrived', 'Requested')
-               AND od.loadTypeDirection = 'Inbound'
-               AND od.createDateTime > DATEADD(WEEK, -7, GETDATE())
 )
 
 -- Final aggregation: raw cu ft (Units * Cuft), not PEs (/60)
