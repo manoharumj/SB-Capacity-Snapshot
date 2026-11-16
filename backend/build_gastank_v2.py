@@ -69,6 +69,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from backend.db import EXCEL_FILE, load_sql, run_query, read_sheet_cached
+from backend.xl_writer import excel_writer  # xlsxwriter fast path (2026-11-16)
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -3422,7 +3423,20 @@ def write_xlsx(
         {"mode": "a", "if_sheet_exists": "replace"}
         if OUTPUT_PATH.exists() else {"mode": "w"}
     )
-    with pd.ExcelWriter(OUTPUT_PATH, engine="openpyxl", **writer_kwargs) as xw:
+    # ENGINE PINNED TO openpyxl — DO NOT "optimise" THIS TO xlsxwriter.
+    #
+    # The block at the end of this `with` reaches into `xw.book` and uses the
+    # openpyxl object model: wb[sheet_name], PatternFill/Font/Alignment on ws[1],
+    # ws.freeze_panes, and _autosize() writing ws.column_dimensions. xlsxwriter's
+    # Workbook is NOT subscriptable and has none of those, so the engine swap on
+    # 2026-11-16 made this raise
+    #     TypeError: 'Workbook' object is not subscriptable
+    # partway through the AMOS overlay — after the projection work was done.
+    # Every other writer in the chain has no post-write formatting and is on the
+    # fast path; this one pays ~14s more to keep the header styling and frozen
+    # panes people actually read this workbook with. Port the formatting to the
+    # xlsxwriter API first if you want the speed, and check the result visually.
+    with excel_writer(OUTPUT_PATH, engine="openpyxl", **writer_kwargs) as xw:
         meta.to_excel(xw,           sheet_name="readme",         index=False)
         bucket_pretty.to_excel(xw,  sheet_name="bucket_counts",  index=False)
         acu_summary.to_excel(xw,    sheet_name="acu_per_site",   index=False)
@@ -3633,7 +3647,7 @@ def detect_relocations(weeks: int = 8, min_pe: float = 50.0,
                            ascending=[True, False, False])
               .drop(columns="_k").reset_index(drop=True))
     dst = Path(out) if out else OUTPUT_PATH.parent / f"merchant_relocation_candidates_{datetime.today().date().isoformat()}.xlsx"
-    with pd.ExcelWriter(dst, engine="openpyxl", mode="w") as xw:
+    with excel_writer(dst, mode="w") as xw:
         res.to_excel(xw, sheet_name="candidates", index=False)
         pd.DataFrame([
             ["Generated", pd.Timestamp.now().isoformat(timespec="seconds")],

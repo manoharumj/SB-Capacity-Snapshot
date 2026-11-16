@@ -112,6 +112,7 @@ meta = mm.groupby(key).agg(CompanyName=("CompanyName", "first"), bucket=("bucket
 # part-empty artefact this exists to stop.
 from backend.pe_factors import PE_FACTOR as _PEF, CUFT_PER_PE as _CUFT_PE
 from backend.build_gastank_v2 import cube_per_loc_for as _cube_per_loc
+from backend.xl_writer import excel_writer  # xlsxwriter fast path (2026-11-16)
 
 MIN_PHYS_CUFT_PER_PE = 10.0
 
@@ -306,7 +307,7 @@ summary = pd.DataFrame([
     ("damp / MoM cap / ratio cap", f"{DAMP} / {MAX_MOM_GROWTH:.0%} / {RATIO_CAP}x"),
 ], columns=["metric", "value"])
 
-with pd.ExcelWriter(OUT, engine="openpyxl") as xw:
+with excel_writer(OUT) as xw:
     summary.to_excel(xw, sheet_name="summary", index=False)
     res.to_excel(xw, sheet_name="merchant_grain", index=False)
     site_roll.to_excel(xw, sheet_name="site_rollup")
@@ -737,7 +738,7 @@ def _safe_write(target: Path, write_fn):
 
 
 def _write_twin(path: Path):
-    with pd.ExcelWriter(path, engine="openpyxl") as xw:
+    with excel_writer(path) as xw:
         for sn, df_ in sheets.items():
             df_.to_excel(xw, sheet_name=sn[:31], index=False)
 

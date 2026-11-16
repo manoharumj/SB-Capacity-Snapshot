@@ -87,6 +87,7 @@ from backend.gastank_window import month_labels, describe
 DATA = Path(__file__).resolve().parent.parent / "data"
 
 from backend.pe_factors import PE_FACTOR  # single source of truth — do not redeclare
+from backend.xl_writer import excel_writer  # xlsxwriter fast path (2026-11-16)
 
 OCC_COLS = [
     "Region", "Code", "SiteName", "UserId", "CompanyName", "bucket", "SKUs",
@@ -285,7 +286,7 @@ def main() -> int:
     tag = f" {ENGINE.upper()} build"
     d = args.build_date.replace("-", ".")
     dst = Path(args.out) if args.out else DATA / f"Gastank GlidePath {d[5:]}.{d[:4]} Floored Reach{tag}.xlsx"
-    with pd.ExcelWriter(dst, engine="openpyxl", mode="w") as xw:
+    with excel_writer(dst, mode="w") as xw:
         sh_t.to_excel(xw, sheet_name="Total Fullness", index=False, header=False)
         sh_r.to_excel(xw, sheet_name="Reachable Fullness", index=False, header=False)
         occ.to_excel(xw, sheet_name="Occ", index=False)
