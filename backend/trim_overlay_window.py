@@ -32,6 +32,7 @@ from pathlib import Path
 import pandas as pd
 
 from backend.gastank_window import month_labels, describe, NOW_LABEL
+from backend.xl_writer import excel_writer  # xlsxwriter fast path (2026-11-16)
 
 DATA = Path(__file__).resolve().parent.parent / "data"
 LONG_SHEETS = ("site_mom", "merchant_mom")
@@ -49,17 +50,57 @@ def _keep_column(col: str, allowed: set[str]) -> bool:
     return m.group(1) in allowed
 
 
-def trim(path: Path, dry_run: bool = False) -> int:
+def trim_frames(sheets: dict[str, pd.DataFrame]) -> tuple[dict[str, pd.DataFrame], bool]:
+    """Trim an already-loaded workbook to the window. Returns (sheets, changed).
+
+    Split out of trim() on 2026-11-16 so backend/build_export_pipeline.py can run
+    trim -> add_pe -> normalize in ONE pass over the frames instead of three
+    passes over the file. The filtering logic is unchanged and there is only this
+    one copy of it — trim() below calls this too, so the standalone script and
+    the merged pipeline cannot diverge.
+    """
     labels = month_labels()
     allowed = set(labels)
+    out: dict[str, pd.DataFrame] = {}
+    changed = False
+
+    for sheet, df in sheets.items():
+        before = df.shape
+
+        if sheet in LONG_SHEETS and "Month" in df.columns:
+            found = list(pd.unique(df["Month"].astype(str)))
+            df = df[df["Month"].astype(str).isin(allowed)].copy()
+            dropped = [m for m in found if m not in allowed]
+            if dropped:
+                changed = True
+                print(f"  {sheet:<16} rows {before[0]:>7,} -> {len(df):>7,} "
+                      f"(dropped months: {', '.join(dropped)})", flush=True)
+            missing = [m for m in labels if m not in found]
+            if missing:
+                print(f"  {sheet:<16} !! window months ABSENT from source: "
+                      f"{', '.join(missing)}", flush=True)
+        else:
+            keep = [c for c in df.columns if _keep_column(c, allowed)]
+            if len(keep) != len(df.columns):
+                changed = True
+                cut = [str(c) for c in df.columns if c not in keep]
+                toks = sorted({_MONTH_TOKEN.search(c).group(1) for c in cut
+                               if _MONTH_TOKEN.search(c)})
+                print(f"  {sheet:<16} cols {before[1]:>4} -> {len(keep):>4} "
+                      f"(dropped {len(cut)} cols for: {', '.join(toks)})", flush=True)
+                df = df[keep]
+
+        out[sheet] = df
+
+    return out, changed
+
+
+def trim(path: Path, dry_run: bool = False) -> int:
     print(describe(), flush=True)
     print(f"[trim] {path.name}", flush=True)
     if not path.exists():
         print(f"[trim] MISSING: {path}", flush=True)
         return 1
-
-    out: dict[str, pd.DataFrame] = {}
-    changed = False
 
     # Context-managed: an unclosed pd.ExcelFile keeps a Windows file handle open
     # and makes the path.unlink() below fail with WinError 32 — which the
@@ -67,35 +108,9 @@ def trim(path: Path, dry_run: bool = False) -> int:
     # FROM the open handle also parses the workbook once instead of once per
     # sheet (18 MB x ~6 sheets).
     with pd.ExcelFile(path) as xl:
-        sheets = list(xl.sheet_names)
-        for sheet in sheets:
-            df = pd.read_excel(xl, sheet_name=sheet)
-            before = df.shape
+        loaded = {sn: pd.read_excel(xl, sheet_name=sn) for sn in xl.sheet_names}
 
-            if sheet in LONG_SHEETS and "Month" in df.columns:
-                found = list(pd.unique(df["Month"].astype(str)))
-                df = df[df["Month"].astype(str).isin(allowed)].copy()
-                dropped = [m for m in found if m not in allowed]
-                if dropped:
-                    changed = True
-                    print(f"  {sheet:<16} rows {before[0]:>7,} -> {len(df):>7,} "
-                          f"(dropped months: {', '.join(dropped)})", flush=True)
-                missing = [m for m in labels if m not in found]
-                if missing:
-                    print(f"  {sheet:<16} !! window months ABSENT from source: "
-                          f"{', '.join(missing)}", flush=True)
-            else:
-                keep = [c for c in df.columns if _keep_column(c, allowed)]
-                if len(keep) != len(df.columns):
-                    changed = True
-                    cut = [str(c) for c in df.columns if c not in keep]
-                    toks = sorted({_MONTH_TOKEN.search(c).group(1) for c in cut
-                                   if _MONTH_TOKEN.search(c)})
-                    print(f"  {sheet:<16} cols {before[1]:>4} -> {len(keep):>4} "
-                          f"(dropped {len(cut)} cols for: {', '.join(toks)})", flush=True)
-                    df = df[keep]
-
-            out[sheet] = df
+    out, changed = trim_frames(loaded)
 
     if not changed:
         print("[trim] already within window — nothing to do", flush=True)
@@ -105,7 +120,7 @@ def trim(path: Path, dry_run: bool = False) -> int:
         return 0
 
     tmp = path.with_name(f".{path.stem}.trimming.xlsx")
-    with pd.ExcelWriter(tmp, engine="openpyxl", mode="w") as xw:
+    with excel_writer(tmp, mode="w") as xw:
         for sheet, df in out.items():
             df.to_excel(xw, sheet_name=sheet, index=False)
     path.unlink()
