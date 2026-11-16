@@ -159,9 +159,23 @@ if __name__ == "__main__":
         print(f"[auth] warm-up query failed ({e!r}) — continuing; "
               f"the pool will retry per-task", flush=True)
 
-    # Longest-first: the two heavy steps should not be last to start.
-    tasks = (refresh_user_breakdown, refresh_ufm, refresh_pipeline,
-             refresh_universe, refresh_merchant_dim, refresh_inbound_wro)
+    # LONGEST-FIRST, AND IT MUST STAY THAT WAY (re-ordered 2026-11-16).
+    #
+    # The order below is a scheduling decision, not cosmetic. On a 3-wide pool the
+    # 6th task cannot start until two others finish, so whichever step is slowest
+    # must be submitted FIRST or the whole run ends waiting on it alone.
+    #
+    # The previous order was labelled "longest-first" but ranked by a stale profile
+    # and put refresh_inbound_wro LAST. Measured 2026-11-16: inbound_wro 3,435.8s,
+    # pipeline 1,982.6s, user_breakdown 1,838.5s, merchant_dim 1,367.0s, ufm 408.6s,
+    # universe 302.9s — so the longest job started ~31 min in and the run took
+    # 5,307s wall against a 3,435s critical path. ~1,870s of pure queue tail.
+    #
+    # NOTE the per-step timer starts INSIDE the worker (_run_one), so those figures
+    # are real in-task time, not queue wait. If you re-profile and the ranking
+    # changes, re-sort this tuple and update the numbers above.
+    tasks = (refresh_inbound_wro, refresh_pipeline, refresh_user_breakdown,
+             refresh_merchant_dim, refresh_ufm, refresh_universe)
 
     results = []
     with ThreadPoolExecutor(max_workers=MAX_PARALLEL,
