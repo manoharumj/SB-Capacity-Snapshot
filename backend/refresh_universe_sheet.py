@@ -67,23 +67,40 @@ def refresh_universe(verbose: bool = True) -> int:
         _say(f"      !! {fallback_path} not found — skipping universe write")
         return 0
 
-    tmp_path = fallback_path.with_suffix(".tmp.xlsx")
-    shutil.copy2(fallback_path, tmp_path)
-    with pd.ExcelWriter(tmp_path, engine="openpyxl", mode="a",
-                        if_sheet_exists="replace") as xw:
-        universe_clean.to_excel(xw, sheet_name="universe", index=False)
+    # MUST hold db._excel_write_lock for the WHOLE copy-modify-rename (2026-11-16).
+    #
+    # This is a read-modify-write of fallback.xlsx: copy2 the current file, replace
+    # one sheet in the copy, swap it back in. Every other writer of this workbook
+    # takes _excel_write_lock (db.py upserts, main.py's merchant_pipeline upsert);
+    # this one did not. Since _refresh_gastank_inputs runs its six steps 3-way
+    # parallel, universe could copy the file, another writer could land its sheet,
+    # and the rename here would then silently revert it — a lost update, invisible
+    # in the log, on every run. The copy is inside the lock because the snapshot
+    # itself is what must be consistent, not just the rename.
+    import backend.db as _db
+    with _db._excel_write_lock:
+        tmp_path = fallback_path.with_suffix(".tmp.xlsx")
+        shutil.copy2(fallback_path, tmp_path)
+        with pd.ExcelWriter(tmp_path, engine="openpyxl", mode="a",
+                            if_sheet_exists="replace") as xw:
+            universe_clean.to_excel(xw, sheet_name="universe", index=False)
 
-    try:
-        fallback_path.unlink()
-        tmp_path.rename(fallback_path)
-        _say(f"      universe sheet replaced ({len(universe_clean):,} rows)")
-    except PermissionError:
-        # fallback.xlsx open in Excel / locked by OneDrive sync.
-        alt = fallback_path.with_name("fallback_universe_refreshed.xlsx")
-        tmp_path.rename(alt)
-        _say(f"      !! {fallback_path.name} is locked (open in Excel?) — "
-             f"wrote to {alt.name} instead; universe NOT updated")
-        return 0
+        try:
+            fallback_path.unlink()
+            tmp_path.rename(fallback_path)
+            _say(f"      universe sheet replaced ({len(universe_clean):,} rows)")
+        except PermissionError:
+            # fallback.xlsx open in Excel / locked by OneDrive sync.
+            alt = fallback_path.with_name("fallback_universe_refreshed.xlsx")
+            tmp_path.rename(alt)
+            _say(f"      !! {fallback_path.name} is locked (open in Excel?) — "
+                 f"wrote to {alt.name} instead; universe NOT updated")
+            # Belongs to the PermissionError branch ONLY: 0 means "the caller
+            # should report SKIPPED". It briefly sat one level out (2026-11-16,
+            # when this block was indented under the lock), which made the success
+            # path return 0 too and log "universe SKIPPED" right after "universe
+            # sheet replaced (73 rows)". The write was fine; the report was not.
+            return 0
 
     return len(universe_clean)
 

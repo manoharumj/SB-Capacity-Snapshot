@@ -21,6 +21,11 @@ HISTORY_START_DATE = "2023-01-01"
 # inbound_wro, merchant_dim) MUST hold this lock during copy→write→move.
 _excel_write_lock = threading.Lock()
 
+# Per-query timeout in seconds, applied to pyodbc connections in run_query.
+# 0 / unset disables it (the pre-2026-11-16 behaviour: no timeout at all).
+# Override with DB_QUERY_TIMEOUT_SECONDS in the environment.
+QUERY_TIMEOUT_SECONDS = int(os.environ.get("DB_QUERY_TIMEOUT_SECONDS", "5400"))
+
 # ── Workbook-level cache ─────────────────────────────────────────────
 # fallback.xlsx is ~22 MB and openpyxl re-parses the whole zip on every
 # read_excel call. The cold startup path opens it 5–6 times (universe,
@@ -99,7 +104,11 @@ def _build_synapse_odbc() -> str:
         f"Authentication=ActiveDirectoryInteractive;"
         f"Encrypt=yes;TrustServerCertificate=no;"
         f"LoginTimeout=60;ConnectTimeout=60;"
-        f"QueryTimeout=300;"           # 5 min query timeout
+        # NB: there is deliberately no QueryTimeout here. It was present for a long
+        # time, commented "5 min query timeout", and did NOTHING — QueryTimeout is
+        # not a recognised MSODBCSQL connection keyword, so the driver ignored it
+        # silently. pyodbc sets a query timeout on the connection/cursor instead;
+        # see QUERY_TIMEOUT_SECONDS and its use in run_query below.
         f"Packet Size=32767;"          # larger packets → fewer round-trips, less TCP abort risk
     )
 
@@ -120,6 +129,19 @@ def run_query(sql: str, retries: int = 2) -> pd.DataFrame:
     for attempt in range(retries + 1):
         try:
             conn = pyodbc.connect(odbc_str, autocommit=True)
+            # Real query timeout (2026-11-16). The connection string's old
+            # QueryTimeout=300 was a no-op, so a runaway query ran until the server
+            # or TCP killed it — which is how a single step reached 57 minutes
+            # without tripping anything. conn.timeout is the setting pyodbc
+            # actually honours; cursors inherit it.
+            #
+            # The default is DELIBERATELY GENEROUS, not tight. Some steps are
+            # legitimately long (user_breakdown scans 14 days of
+            # Fact_InventoryDailySnapshot and took 1,838s on 2026-11-16). The goal
+            # is to turn an infinite hang into a loud, fast-enough failure, NOT to
+            # cap honest work. Lower it only with a measurement in hand.
+            if QUERY_TIMEOUT_SECONDS:
+                conn.timeout = QUERY_TIMEOUT_SECONDS
             try:
                 cursor = conn.cursor()
                 cursor.execute(sql)
@@ -175,15 +197,30 @@ def load_sql(filename: str) -> str:
         return f.read()
 
 
-def run_analytics_query(sql: str) -> "pd.DataFrame":
+def run_analytics_query(sql: str, retries: int = 2) -> "pd.DataFrame":
     """
     Execute a query against the Analytics DB (shipbobanalytics.database.windows.net).
     Uses the same MFA/ActiveDirectory interactive auth as the Synapse connection.
     Configure via env vars: ANALYTICS_SERVER, ANALYTICS_DATABASE,
     ANALYTICS_USERNAME, ANALYTICS_PASSWORD.
+
+    RETRY + LOGGING ADDED 2026-11-16. This function had neither, while its Synapse
+    twin run_query() has had both for a long time — so the one step in the
+    six-input refresh that could fail silently was unit_forecast_merchant, the
+    only one that comes through here. It duly did: a 10053 TCP abort mid-fetch
+    ("connection aborted by the software in your host machine", SQLGetData) killed
+    the whole refresh 461.8s in, with nothing in the log to say how far it had got
+    or that an attempt had even been made.
+
+    10053 is in run_query's TRANSIENT_ERRORS set precisely because it is worth
+    retrying, and this query is a ~1.1M row fetch, so a mid-stream abort is the
+    likeliest failure it has. Same retry policy and same log lines as run_query,
+    deliberately — two functions doing the same job should fail the same way.
     """
-    import pyodbc
+    import pyodbc, time
     from backend.config import settings
+
+    TRANSIENT_ERRORS = {10053, 10054, 10060, 258}  # TCP abort, reset, timeout
 
     server   = settings.analytics_server
     database = settings.analytics_database or "ShipBobAnalytics"
@@ -209,15 +246,36 @@ def run_analytics_query(sql: str) -> "pd.DataFrame":
             "Encrypt=yes;TrustServerCertificate=no;Connection Timeout=30;"
         )
 
-    conn = pyodbc.connect(odbc_str, autocommit=True)
-    try:
-        cursor = conn.cursor()
-        cursor.execute(sql)
-        columns = [col[0] for col in cursor.description]
-        rows    = cursor.fetchall()
-        return pd.DataFrame.from_records(rows, columns=columns)
-    finally:
-        conn.close()
+    last_err = None
+    for attempt in range(retries + 1):
+        try:
+            conn = pyodbc.connect(odbc_str, autocommit=True)
+            if QUERY_TIMEOUT_SECONDS:
+                conn.timeout = QUERY_TIMEOUT_SECONDS
+            try:
+                cursor = conn.cursor()
+                cursor.execute(sql)
+                columns = [col[0] for col in cursor.description]
+                rows    = cursor.fetchall()
+                df = pd.DataFrame.from_records(rows, columns=columns)
+                logger.info("Analytics query OK (attempt %d): %d rows, cols=%s",
+                            attempt + 1, len(df), list(df.columns))
+                return df
+            finally:
+                conn.close()
+        except Exception as e:
+            last_err = e
+            is_transient = any(str(code) in str(e) for code in TRANSIENT_ERRORS)
+            if is_transient and attempt < retries:
+                wait = 5 * (attempt + 1)
+                logger.warning("Transient Analytics DB error (attempt %d/%d), "
+                               "retrying in %ds: %s",
+                               attempt + 1, retries + 1, wait, e)
+                time.sleep(wait)
+            else:
+                raise
+
+    raise last_err
 
 
 def load_excel_fallback() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
