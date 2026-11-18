@@ -100,6 +100,13 @@ OCC_COLS = [
     "Net Units", "manual_flat", "merch_forecast", "dims_suspect",
     "momentum_lifted", "momentum_lift_pe", "Reach PE", "Δ Reach PE",
     "Site_Reach_PE_Capacity", "Site_Reach_PE_Available",
+    # Commitment provenance (2026-11-17, Hope Pass / DFW-15 double count).
+    # "Commitment Materialised" = this merchant-site's signed commitment was due
+    # on or before the build date AND they now hold stock, i.e. the PE is ALREADY
+    # in the Now/forward figures on this row. A consumer keeping its own pipeline
+    # or forecast list must suppress its row for these pairs or it counts the
+    # same signing twice. See divergence_screen.materialised_commitments.
+    "Committed PE", "Committed Date", "Committed Source", "Commitment Materialised",
 ]
 
 
@@ -255,6 +262,29 @@ def main() -> int:
     from backend.pe_factors import site_key
     _derived = occ["SiteName"].map(lambda v: site_key(v) if pd.notna(v) else None)
     occ["Code"] = (occ["Code"].fillna(_derived) if "Code" in occ.columns else _derived)
+
+    # ---- Commitment provenance (2026-11-17) ----
+    # Tag each merchant-site with its signed commitment and whether that signing
+    # has ALREADY LANDED into the numbers on this row. Merged before the OCC_COLS
+    # projection so the columns survive it. Per merchant-site, so the value
+    # repeats across that pair's month rows -- this sheet is long, that is normal.
+    # Loaded ONCE here and reused by the divergence screen below -- without a
+    # cached pickle this queries Synapse, and twice would double that cost.
+    from backend.divergence_screen import materialised_commitments, load_commitments
+    _com = load_commitments()
+    try:
+        _mat = materialised_commitments(mm, _com, as_of=args.build_date)
+        if not _mat.empty:
+            occ = occ.merge(_mat, on=["SiteName", "UserId"], how="left")
+            occ["Commitment Materialised"] = occ["Commitment Materialised"].fillna(False)
+            _pairs = _mat[_mat["Commitment Materialised"]]
+            print(f"  commitment provenance: {len(_pairs):,} merchant-site(s) carry a "
+                  f"commitment that has already landed ({_pairs['Committed PE'].sum():,.0f} PE "
+                  f"signed) — a consumer's own pipeline list must not re-count these",
+                  flush=True)
+    except Exception as exc:
+        print(f"  ! commitment provenance unavailable ({exc}) — columns omitted", flush=True)
+
     occ = occ[[c for c in OCC_COLS if c in occ.columns]]
 
     # ---- Divergence screen (2026-11-10) ----
@@ -265,14 +295,15 @@ def main() -> int:
     # pipeline_recent_commitments, which (unlike merchant_pipeline) keeps a
     # merchant's signed figure after they go live; the gastank chain already
     # loads and caches it for the new_lite ramp, and this is its second reader.
-    from backend.divergence_screen import build_screen, load_commitments
+    from backend.divergence_screen import build_screen
     try:
         from backend.wro_book import load_wro_book
         _book, _ = load_wro_book()
     except Exception as exc:
         print(f"  ! divergence screen: no WRO book ({exc}) - WRO columns blank", flush=True)
         _book = None
-    _com = load_commitments()
+    # _com was loaded above for the commitment-provenance columns; reused here
+    # so the commitment book is fetched once per run, not twice.
     if _com is None or _com.empty:
         print("  ! divergence screen: no commitments - nothing to reconcile", flush=True)
     screen = build_screen(mm, _com, _book, as_of=args.build_date)

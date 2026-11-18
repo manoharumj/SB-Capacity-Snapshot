@@ -345,6 +345,70 @@ def _committed_by_site(commitments: pd.DataFrame | None,
     return j.set_index(["SiteName", "UserId"])[cols].reindex(frame.index)
 
 
+def materialised_commitments(mm: pd.DataFrame,
+                             commitments: pd.DataFrame | None = None,
+                             as_of: pd.Timestamp | str | None = None) -> pd.DataFrame:
+    """Per (SiteName, UserId): the signed commitment, and whether it has LANDED.
+
+    Added 2026-11-17 for the Hope Pass / DFW-15 double count.
+
+    THE PROBLEM THIS ANSWERS. A commitment is counted twice the moment it
+    materialises, if two different views each claim it:
+
+      * the gastank already absorbed it -- NEW_LITE_PIPELINE_RAMP floors a
+        barely-arrived merchant at their committed cube, which is what turns
+        Hope Pass (UserId 431761, DFW-15) from 16.8 PE now into 349.4 forward;
+      * a separately-maintained pipeline/forecast list still carries the same
+        signing as FUTURE demand -- Hope Pass showed as "Planned 600 PE, lands
+        Sep 26" alongside that 349, against a 300 PE commitment dated
+        2026-09-29 that had already arrived two months earlier.
+
+    `merchant_pipeline.sql` prevents exactly this by dropping a merchant the
+    instant they hold live inventory, so OUR pipeline sheet is clean. Any
+    consumer maintaining its own list has no such guard, and nothing in the
+    export told it which signings were already in the Existing numbers. This
+    column does.
+
+    `Commitment Materialised` is True when the merchant holds stock at the site
+    AND the commitment was due on or before `as_of`. A consumer should suppress
+    its own pipeline row for those pairs: the PE is already in the projection.
+
+    MOVES NO PE. It is a label on rows that already exist. The allocation reuses
+    `_committed_by_site`, the same region->site split the ramp and the
+    divergence screen use, so this cannot disagree with either about who was
+    committed to what.
+
+    A commitment NOT yet due stays False -- that is genuine future demand and
+    belongs in a pipeline view.
+    """
+    cols = ["Committed PE", "Committed Date", "Committed Source",
+            "Commitment Materialised"]
+    if mm is None or mm.empty:
+        return pd.DataFrame(columns=["SiteName", "UserId", *cols])
+
+    df = mm.copy()
+    df["Month"] = df["Month"].astype(str)
+    df["PE"] = pd.to_numeric(df["PE"], errors="coerce").fillna(0.0)
+    key = ["SiteName", "UserId"]
+
+    frame = pd.DataFrame({"Current PE": df[df["Month"] == "Now"].groupby(key)["PE"].sum()})
+    if frame.empty:
+        return pd.DataFrame(columns=["SiteName", "UserId", *cols])
+    frame["Region"] = df.groupby(key)["Region"].first() if "Region" in df.columns else None
+
+    com = _committed_by_site(commitments, frame)
+    out = frame.join(com[[c for c in ("Committed PE", "Committed Date",
+                                      "Committed Source") if c in com.columns]])
+
+    now = pd.Timestamp(as_of) if as_of is not None else pd.Timestamp.today().normalize()
+    due = pd.to_datetime(out.get("Committed Date"), errors="coerce") <= now
+    has_pe = pd.to_numeric(out["Committed PE"], errors="coerce").fillna(0.0) > 0
+    holds = pd.to_numeric(out["Current PE"], errors="coerce").fillna(0.0) > 0
+    out["Commitment Materialised"] = (due & has_pe & holds).fillna(False)
+
+    return out.reset_index()[["SiteName", "UserId", *cols]]
+
+
 def _book_evidence(book: pd.DataFrame | None, idx) -> pd.DataFrame:
     """Open-WRO facts for each pair: how much is booked, and which WROs.
 
