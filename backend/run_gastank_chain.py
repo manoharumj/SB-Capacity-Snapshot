@@ -134,6 +134,18 @@ STEPS: list[dict] = [
     dict(name="glidepath", module="backend.build_glidepath_export",
          profiles={"glidepath", "full"},
          note="-> 'Gastank GlidePath <MM.DD.YYYY> Floored Reach V3 build.xlsx'"),
+    # Diagnostic, runs LAST and never blocks the deliverable (the module exits 0
+    # even when it cannot score). Scores the newest drop that predates a
+    # completed month against realized actuals, and appends to
+    # data/accuracy_history.csv so error is tracked build over build. Wired up
+    # 2026-11-18 -- score_forecast_accuracy had been correct and OFF the chain
+    # for a month, which meant no engine change in this project had ever been
+    # shown to reduce a measured error. First run: Oct 2026 from the 09-28 drop
+    # came in at +14.05% bias / 16.3% median site error against a persistence
+    # baseline's -5.15% / 6.8%.
+    dict(name="score", module="backend.run_accuracy_scoring",
+         profiles={"glidepath", "full"},
+         note="score the newest out-of-sample drop -> data/accuracy_history.csv"),
 ]
 
 STEP_NAMES = [s["name"] for s in STEPS]
