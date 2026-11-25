@@ -59,6 +59,7 @@ statistical cutoffs.
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -198,6 +199,10 @@ def build_screen(mm: pd.DataFrame,
     out["Verdict"] = [_verdict(c, p, a, window_days, under_review_days,
                                over_multiple, under_fraction, min_gap_pe)
                       for c, p, a in zip(committed, projected, age)]
+
+    # DUPLICATE ACCOUNT (2026-11-25). A third finding, independent of the
+    # commitment ratio, so it is applied after _verdict rather than inside it.
+    out = _flag_duplicate_accounts(out)
 
     # Rows with no live commitment are NOT findings — there is nothing to
     # reconcile them against, and a merchant holding 4,723 PE whose access
@@ -343,6 +348,106 @@ def _committed_by_site(commitments: pd.DataFrame | None,
         if c not in j.columns:
             j[c] = None
     return j.set_index(["SiteName", "UserId"])[cols].reindex(frame.index)
+
+
+# Legal-form and geography tokens stripped before comparing company names.
+# GEO IS DELIBERATELY SEPARATE and only stripped for the *candidate* test, never
+# used to merge two names that differ ONLY by geography -- "Bartesian CA" and
+# "Bartesian US", "Mixtiles BV (EU)" and "Mixtiles BV (UK)", "TREST Care (US)"
+# and "(UK)" are separate legal entities that legitimately share a site.
+_LEGAL_RE = re.compile(
+    r"\b(llc|l\.l\.c|inc|incorporated|ltd|limited|corp|corporation|co|company|"
+    r"gmbh|bv|b\.v|srl|s\.r\.l|pty|plc|ag|sa|sas|ab|aps|oy|kft|dba|the)\b")
+_GEO_RE = re.compile(
+    r"\b(us|usa|uk|eu|ca|can|canada|au|aus|australia|nz|nl|de|fr|es|it|global|"
+    r"intl|international)\b")
+
+
+def _norm_company(name: object) -> tuple[str, str]:
+    """(name without legal forms, name without legal forms AND geography).
+
+    The first is what we compare; the second only decides whether two names are
+    *candidates*. Keeping them apart is what stops Bartesian CA/US merging.
+    """
+    s = re.sub(r"[^a-z0-9 ]", " ", str(name).lower())
+    legal = re.sub(r"\s+", " ", _LEGAL_RE.sub(" ", s)).strip()
+    geo = re.sub(r"\s+", " ", _GEO_RE.sub(" ", legal)).strip()
+    return legal, geo
+
+
+def _flag_duplicate_accounts(out: pd.DataFrame) -> pd.DataFrame:
+    """Mark a zero-stock pipeline_only row whose merchant is ALREADY at that site
+    under a different UserId.
+
+    Added 2026-11-25 after a same-site/similar-name sweep. The engine treats two
+    UserIds as two merchants, so one onboarding booked under two accounts is
+    projected twice into the same building:
+
+        Saatva @ MKE-2   431973 pipeline_only 329.0 PE   (ticket SCO-45104, Done)
+                       + 434024 pipeline_only 308.8 PE   (SF opp, Implementing)
+                       = 637.8 PE projected for a ~329 PE onboarding
+
+    WHY THE TEST IS THIS NARROW. It fires only when the row has NO CURRENT STOCK
+    and is `pipeline_only` -- i.e. nothing physical backs it -- and a sibling
+    with the same legal-form-stripped name sits at the same site. Two accounts
+    that BOTH hold inventory (Containers Plus at ABE-1, Truvani at MDW-14) are
+    NOT flagged: that PE is really in the building, so it is an account-hygiene
+    problem, not a projection error, and flagging it here would be wrong.
+
+    Geography is NOT stripped when comparing, so Bartesian CA/US, Mixtiles
+    BV (EU)/(UK), Wagwear AU/(US,CA), REMplenish US/CA, Arc EU/UK and
+    TREST Care (US)/(UK) stay separate -- all real pairs that share a site.
+    Sibling brands under one parent (EZ Melts / Barimelts / Renzo's - Solara
+    Labs at EWR-9) differ in the compared part of the name and are untouched.
+
+    EVIDENCE ONLY -- MOVES NO PE. It adds a verdict so the row appears on the
+    sheet; the duplicate must be resolved by merging the merchant accounts,
+    which is a record fix, not something to net out here.
+    """
+    if out.empty or "bucket" not in out.columns:
+        return out
+
+    sites = out.index.get_level_values("SiteName")
+    uids = out.index.get_level_values("UserId")
+    cur = pd.to_numeric(out.get("Current PE"), errors="coerce").fillna(0.0)
+    bucket = out["bucket"].astype(str).str.lower()
+    names = [_norm_company(n) for n in out.get("CompanyName", pd.Series(index=out.index))]
+    legal = [n[0] for n in names]
+    geo = [n[1] for n in names]
+
+    # Index every (site, geo-stripped name) -> the legal-form names and uids there.
+    by_site: dict[tuple, list] = {}
+    for i, (s, u, lg, gg) in enumerate(zip(sites, uids, legal, geo)):
+        if s is None or (isinstance(s, float) and s != s) or len(gg) < 3:
+            continue
+        by_site.setdefault((s, gg), []).append((i, u, lg))
+
+    # NaN IS TRUTHY IN PYTHON. _verdict returns None for an unflagged row, but
+    # pandas stores an all-None column as float NaN, so `.tolist()` hands back
+    # nan -- and `not nan` is False. A `not verdict[i]` guard therefore never
+    # fires and nothing is ever flagged (observed 2026-11-25: 0 rows flagged
+    # while the data plainly contained Saatva's pair). Same family as the
+    # documented `float(x) or 0.0` trap. Normalise to None up front and test
+    # against that, rather than relying on truthiness.
+    verdict = [None if v is None or (isinstance(v, float) and v != v) else v
+               for v in out["Verdict"].tolist()]
+    hits = 0
+    for (s, gg), members in by_site.items():
+        if len({u for _, u, _ in members}) < 2:
+            continue
+        # Require the COMPARED (geography-retained) names to agree, so a pair
+        # differing only by country is not treated as one merchant.
+        if len({lg for _, _, lg in members}) > 1:
+            continue
+        for i, _u, _lg in members:
+            if (bucket.iloc[i] == "pipeline_only" and cur.iloc[i] <= 0.01
+                    and verdict[i] is None):
+                verdict[i] = "duplicate account"
+                hits += 1
+    if hits:
+        logger.info("divergence screen: %d duplicate-account row(s) flagged", hits)
+    out["Verdict"] = verdict
+    return out
 
 
 def materialised_commitments(mm: pd.DataFrame,

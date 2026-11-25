@@ -506,6 +506,47 @@ GROUP BY UserId, Region;
 
 
 -- ─────────────────────────────────────────────────────────────────────────────
+-- 4b. FC SPLIT COUNT FOR PART A  (added 2026-11-25)
+-- ─────────────────────────────────────────────────────────────────────────────
+-- WHY. #siteaccess is one row per (UserId, FulfillmentCenterId), but #ticketdata
+-- and #sfoppdata are keyed (UserId, Region). Part A joins them on Region, so a
+-- merchant with site access at TWO FCs in one region matched the SAME region-level
+-- commitment twice and emitted its FULL PEs at each FC. The commitment was
+-- DUPLICATED, not allocated:
+--
+--     Our Place / West Coast, ticket SCO-25819
+--       LAX-1  2,000 PE   +   LAX-2  2,000 PE   =  4,000 PE
+--     against a real 2,000 PE commitment, which is what
+--     queries/pipeline_recent_commitments.sql (keyed UserId+Region) reports.
+--
+-- Measured on the 2026-11-25 book: 18 (UserId, Region) groups, 3,192 PE of
+-- excess. Mostly inert in the gastank, because extract_pipeline_only only sizes
+-- merchants with NO current stock and most of these already hold inventory --
+-- but slotting and planning read this sheet directly and were seeing phantom
+-- committed cube, so they UNDER-stated headroom at LAX-1/LAX-2, DFW-4/DFW-15
+-- and the rest.
+--
+-- THE COUNT MUST MATCH THE ROWS PART A ACTUALLY EMITS, which is why the live
+-- inventory exclusion is repeated here. Part A has `WHERE d.UserId IS NULL`, so
+-- a merchant with access at 3 FCs but inventory at 1 emits only 2 rows; dividing
+-- by 3 would under-allocate and quietly lose a third of the commitment.
+--
+-- Same convention as RegionSplitCount above (the 2026-09-28 multi-select region
+-- fix): ALLOCATE the demand across the sites, preserving the network total.
+IF OBJECT_ID('tempdb.dbo.#access_fc_count') IS NOT NULL DROP TABLE #access_fc_count;
+CREATE TABLE #access_fc_count WITH (HEAP, DISTRIBUTION=HASH(UserId)) AS
+SELECT
+    a.UserId,
+    a.Region,
+    COUNT(DISTINCT a.FulfillmentCenterId)                                   AS [FcSplitCount]
+FROM #siteaccess a
+    LEFT JOIN #liveAtSite d
+        ON d.UserId = a.UserId AND d.FulfillmentCenterId = a.FulfillmentCenterId
+WHERE d.UserId IS NULL
+GROUP BY a.UserId, a.Region;
+
+
+-- ─────────────────────────────────────────────────────────────────────────────
 -- 5. FINAL OUTPUT
 -- ─────────────────────────────────────────────────────────────────────────────
 
@@ -526,17 +567,44 @@ SELECT
         WHEN e.UserId IS NOT NULL                          THEN 'SF'
         ELSE 'Access Only'
     END                                                                     AS [input_source],
-    COALESCE(c.ticket_SKUs,    e.sf_SKUs,    0)                             AS [SKUs],
-    COALESCE(c.ticket_SPM,     e.sf_SPM,     0)                             AS [SPM],
-    COALESCE(c.ticket_D2C_SPM, 0)                                           AS [D2C_SPM],
-    COALESCE(c.ticket_B2B_SPM, 0)                                           AS [B2B_SPM],
+    -- DEMAND IS ALLOCATED ACROSS THE MERCHANT'S FCs IN THIS REGION, NOT REPEATED
+    -- (2026-11-25). The region-level ticket/opp joins once per access FC, so
+    -- without the divisor the same commitment lands in full at every site. See
+    -- #access_fc_count above for the measurement and why the divisor is the
+    -- count of EMITTED rows.
+    --
+    -- UPO IS DELIBERATELY NOT DIVIDED: it is Units Per Order, a RATE. Splitting
+    -- a rate across sites is meaningless and would halve a merchant's order
+    -- profile. Only extensive quantities are allocated -- the same line the
+    -- RegionSplitCount block draws (it divides SKUs/SPM/PEs/cube and leaves
+    -- rates alone).
+    -- NOTE THE 1.0: ticket_PEs/SKUs/SPM and FcSplitCount are both integral, so a
+    -- bare `/` is INTEGER DIVISION in Synapse and 329 PE across 2 FCs would come
+    -- out as 164 + 164 = 328, silently losing a PE per split. Forcing decimal
+    -- keeps the allocation exact. COALESCE(NULLIF(...,0),1) makes a missing or
+    -- zero count a no-op divide rather than a NULL row or a divide-by-zero --
+    -- it cannot happen by construction (the count is GROUP BY'd over the very
+    -- rows this join emits), but a silent NULL here would blank the demand.
+    COALESCE(c.ticket_SKUs,    e.sf_SKUs,    0) * 1.0
+        / COALESCE(NULLIF(fcq.FcSplitCount, 0), 1)                          AS [SKUs],
+    COALESCE(c.ticket_SPM,     e.sf_SPM,     0) * 1.0
+        / COALESCE(NULLIF(fcq.FcSplitCount, 0), 1)                          AS [SPM],
+    COALESCE(c.ticket_D2C_SPM, 0) * 1.0
+        / COALESCE(NULLIF(fcq.FcSplitCount, 0), 1)                          AS [D2C_SPM],
+    COALESCE(c.ticket_B2B_SPM, 0) * 1.0
+        / COALESCE(NULLIF(fcq.FcSplitCount, 0), 1)                          AS [B2B_SPM],
     COALESCE(c.ticket_UPO,     0)                                           AS [UPO],
-    COALESCE(c.ticket_PEs,     e.sf_PEs,     0)                             AS [PEs],
-    COALESCE(c.ticket_PEs,     e.sf_PEs,     0) * 60                        AS [EstimatedCube],
+    COALESCE(c.ticket_PEs,     e.sf_PEs,     0) * 1.0
+        / COALESCE(NULLIF(fcq.FcSplitCount, 0), 1)                          AS [PEs],
+    COALESCE(c.ticket_PEs,     e.sf_PEs,     0) * 60.0
+        / COALESCE(NULLIF(fcq.FcSplitCount, 0), 1)                          AS [EstimatedCube],
     -- Expected location demand by type (network-average distribution coefficients)
-    ROUND(COALESCE(c.ticket_PEs, e.sf_PEs, 0) * 0.8794, 1)                 AS [Exp_Pallet_Locs],
-    ROUND(COALESCE(c.ticket_PEs, e.sf_PEs, 0) * 0.1004, 1)                 AS [Exp_Shelf_Locs],
-    ROUND(COALESCE(c.ticket_PEs, e.sf_PEs, 0) * 0.0110, 1)                 AS [Exp_Bin_Locs],
+    ROUND(COALESCE(c.ticket_PEs, e.sf_PEs, 0) * 0.8794
+          / COALESCE(NULLIF(fcq.FcSplitCount, 0), 1), 1)                    AS [Exp_Pallet_Locs],
+    ROUND(COALESCE(c.ticket_PEs, e.sf_PEs, 0) * 0.1004
+          / COALESCE(NULLIF(fcq.FcSplitCount, 0), 1), 1)                    AS [Exp_Shelf_Locs],
+    ROUND(COALESCE(c.ticket_PEs, e.sf_PEs, 0) * 0.0110
+          / COALESCE(NULLIF(fcq.FcSplitCount, 0), 1), 1)                    AS [Exp_Bin_Locs],
     COALESCE(c.ticket_arrival_date, e.sf_arrival_date)                      AS [expected_arrival],
     COALESCE(e.sf_stage, c.ticket_status)                                   AS [stage],
     e.sf_record_type                                                        AS [sf_record_type],
@@ -601,6 +669,11 @@ FROM #siteaccess a
         ON d.UserId = a.UserId AND d.FulfillmentCenterId = a.FulfillmentCenterId
     LEFT JOIN #hasanyinventory inv_any
         ON inv_any.UserId = a.UserId
+    -- How many FCs this merchant's region-level commitment must be split across.
+    -- Built from the SAME rows this query emits (post live-inventory exclusion),
+    -- so the allocation always sums back to the original commitment.
+    LEFT JOIN #access_fc_count fcq
+        ON fcq.UserId = a.UserId AND fcq.Region = a.Region
 WHERE d.UserId IS NULL
 
 UNION ALL
