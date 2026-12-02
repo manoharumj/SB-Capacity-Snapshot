@@ -49,7 +49,28 @@ SELECT DISTINCT
     fi.UserId
 FROM dbo.Fact_InventoryDailySnapshot fis
 JOIN dbo.FACT_Item fi ON fi.InventoryId = fis.InventoryId
-WHERE fis.SnapshotDate = CAST(DATEADD(DAY, -1, GETDATE()) AS DATE)
+WHERE fis.SnapshotDate = (
+        -- MOST RECENT AVAILABLE DAY, not a hardcoded yesterday (2026-12-01).
+        --
+        -- This was `= CAST(DATEADD(DAY, -1, GETDATE()) AS DATE)`. The daily
+        -- snapshot ETL does not always land before this chain runs: on the
+        -- 2026-12-01 21:14 build the 11-30 snapshot was not yet written, the
+        -- cohort came back EMPTY, and because every later step inner-joins
+        -- #active the whole query returned 0 rows. That empty result was then
+        -- cached over a healthy merchant_fc_week.pkl, which is the entire
+        -- actuals side of build_momentum_overlay -- so the momentum step died
+        -- with `KeyError: 'lift_feb_pe'`, an empty-DataFrame symptom three
+        -- modules away from the cause. The 11-30 snapshot existed by 22:50.
+        --
+        -- Taking MAX over a short lookback is self-healing: a late or skipped
+        -- ETL day costs at most a slightly older cohort, never an empty one.
+        -- The window is bounded so a genuinely broken feed still fails loudly
+        -- rather than silently scoping the build to a cohort from weeks ago.
+        SELECT MAX(s2.SnapshotDate)
+        FROM dbo.Fact_InventoryDailySnapshot s2
+        WHERE s2.SnapshotDate >= CAST(DATEADD(DAY, -8, GETDATE()) AS DATE)
+          AND s2.SnapshotDate <= CAST(GETDATE() AS DATE)
+      )
   AND fis.Quantity > 0
   AND fi.UserId IS NOT NULL
   AND fi.UserId <> 323936;

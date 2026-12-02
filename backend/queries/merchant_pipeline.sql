@@ -180,50 +180,78 @@ WHERE _rn = 1;
 --    #liveInRegion: (UserId, RegionName) — region level.
 --                   Used in Parts B/C where no specific FC is assigned yet;
 --                   exclude merchants who are already live anywhere in that region.
+--
+-- SOURCE: Fact_InventoryDailySnapshot, NOT Fact_InventoryAmounts (2026-11-25).
+--
+-- Fact_InventoryAmounts is a LIVE table with no date column and no load marker.
+-- When this query ran while that table was mid-reload, #liveAtSite came back
+-- substantially empty, `WHERE d.UserId IS NULL` passed nearly everything, and
+-- merchants who have held stock for YEARS were emitted as fresh pipeline. It
+-- fails silently: no error, no row-count anomaly, and the SQL reads correctly.
+--
+-- Measured on the 2026-11-25 10:00 build: the sheet carried 3,943 FC-assigned
+-- pairs / 66,645.8 PE. The IDENTICAL query two hours later returned 1,994 pairs
+-- / 27,137.3 PE, with only 5 genuinely new. 1,954 pairs and ~39,500 PE of
+-- already-landed commitment had entered the sheet as demand -- AMOS SWEETS at
+-- ONT-17 (live two years, expected_arrival 2024-09-23), Tuft & Paw at EWR-9
+-- holding 1,013 locations against a 1,342 PE "incoming", Tin Can at ONT-1
+-- showing a 2,000 PE planned arrival on top of its own forecast row, which is
+-- the report that started this. Slotting, planning and the alert lists all read
+-- this sheet, so every one of them saw phantom committed cube that day.
+--
+-- It also silently corrupts #access_fc_count below, which counts the merchant's
+-- NOT-YET-LIVE FCs: an under-populated exclusion inflates the divisor and
+-- UNDER-allocates each site's share (Our Place split 666.7 x 3 in that build
+-- against a correct 1,000 x 2).
+--
+-- The daily snapshot is written once per completed day and is what
+-- user_breakdown.sql already reads, so this also makes "live" mean ONE thing
+-- across the codebase instead of two. The 7-day window is deliberate: a single
+-- bad snapshot day cannot empty the exclusion, and a merchant who held stock
+-- any day this week is live today. UserId comes from fact_item -- the snapshot
+-- carries InventoryId, not UserId.
+--
+-- TRADE-OFF, accepted: up to a day of lag, so a merchant receiving their very
+-- first unit this morning stays in the pipeline sheet until tomorrow. That is
+-- the safe direction of error -- one day of a genuinely-new row outranks 1,954
+-- landed commitments reappearing as demand.
 -- ─────────────────────────────────────────────────────────────────────────────
-IF OBJECT_ID('tempdb.dbo.#liveAtSite') IS NOT NULL DROP TABLE #liveAtSite;
-CREATE TABLE #liveAtSite WITH (HEAP, DISTRIBUTION=HASH(UserId)) AS
+IF OBJECT_ID('tempdb.dbo.#liveraw') IS NOT NULL DROP TABLE #liveraw;
+CREATE TABLE #liveraw WITH (HEAP, DISTRIBUTION=HASH(UserId)) AS
 
 SELECT DISTINCT
-    a.UserId,
-    a.FulfillmentCenterID                                                   AS [FulfillmentCenterId]
-FROM dbo.Fact_InventoryAmounts a
-    JOIN dbo.DIM_Shelf b
-        ON a.ShelfID = b.ShelfId
-    JOIN dbo.DIM_FulfillmentCenter fc
-        ON fc.FulfillmentCenterId = a.FulfillmentCenterID
-WHERE a.Deleted = 0
-      AND b.Deleted = 0
-      AND LEFT(b.binnumber, 6) NOT IN ('P-01-V','P-01-T','P-01-F','P-01-S','P-99-D',
-                                        'Z-99-D','P-01-Y','P-02-F','P-02-A')
-      AND b.BinTypeId IN (1, 2)
-      AND a.ShelfID > 1
-      AND fc.FulfillmentCenterTypeDesc IN ('SFN', 'Innovation Center');
-
-IF OBJECT_ID('tempdb.dbo.#liveInRegion') IS NOT NULL DROP TABLE #liveInRegion;
-CREATE TABLE #liveInRegion WITH (HEAP, DISTRIBUTION=HASH(UserId)) AS
-
-SELECT DISTINCT
-    a.UserId,
+    fi.UserId                                                               AS [UserId],
+    b.FulfillmentCenterId                                                   AS [FulfillmentCenterId],
     CASE
         WHEN fc.NearestAirport_Code_SequenceNumber IN ('PHX-3')            THEN 'Arizona'
         WHEN fc.NearestAirport_Code_SequenceNumber IN ('RNO-3','LAS-1')   THEN 'Nevada'
         ELSE fc.RegionName
     END                                                                     AS [RegionName]
-FROM dbo.Fact_InventoryAmounts a
+FROM dbo.Fact_InventoryDailySnapshot fis
     JOIN dbo.DIM_Shelf b
-        ON a.ShelfID = b.ShelfId
+        ON b.ShelfId = fis.ShelfId
+    JOIN dbo.fact_item fi
+        ON fi.InventoryId = fis.InventoryId
     JOIN dbo.DIM_FulfillmentCenter fc
-        ON fc.FulfillmentCenterId = a.FulfillmentCenterID
-WHERE a.Deleted = 0
+        ON fc.FulfillmentCenterId = b.FulfillmentCenterId
+WHERE fis.SnapshotDate >= CAST(DATEADD(DAY, -7, GETDATE()) AS DATE)
+      AND fis.SnapshotDate <  CAST(GETDATE() AS DATE)
+      AND fis.Quantity > 0
       AND b.Deleted = 0
       AND LEFT(b.binnumber, 6) NOT IN ('P-01-V','P-01-T','P-01-F','P-01-S','P-99-D',
                                         'Z-99-D','P-01-Y','P-02-F','P-02-A')
       AND b.BinTypeId IN (1, 2)
-      AND a.ShelfID > 1
+      AND fis.ShelfId > 1
+      AND fc.IsTestFulfillmentCenter = 0
       AND fc.FulfillmentCenterTypeDesc IN ('SFN', 'Innovation Center');
 
+IF OBJECT_ID('tempdb.dbo.#liveAtSite') IS NOT NULL DROP TABLE #liveAtSite;
+CREATE TABLE #liveAtSite WITH (HEAP, DISTRIBUTION=HASH(UserId)) AS
+SELECT DISTINCT UserId, FulfillmentCenterId FROM #liveraw;
 
+IF OBJECT_ID('tempdb.dbo.#liveInRegion') IS NOT NULL DROP TABLE #liveInRegion;
+CREATE TABLE #liveInRegion WITH (HEAP, DISTRIBUTION=HASH(UserId)) AS
+SELECT DISTINCT UserId, RegionName FROM #liveraw;
 -- ─────────────────────────────────────────────────────────────────────────────
 -- 3b. Global inventory check — merchants with inventory ANYWHERE in the network
 --     Used to tag "Existing Expansion" vs "New Merchant" (not for exclusion)

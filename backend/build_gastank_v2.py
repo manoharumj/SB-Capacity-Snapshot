@@ -506,6 +506,27 @@ def _ttl_hours(name: str) -> int:
 def _is_cache_fresh(path: Path) -> bool:
     if not path.exists():
         return False
+
+    # AN EMPTY PICKLE IS NEVER FRESH (2026-12-01).
+    #
+    # Both write paths already refuse to CACHE a 0-row pull, but nothing
+    # protected the READ path -- so an empty pickle that got onto disk some
+    # other way was served as a valid cache until its TTL expired. On the
+    # 2026-12-01 build merchant_fc_week.pkl was empty before the chain even
+    # started; the chain logged "cached merchant_fc_week: 0 rows (age 96min,
+    # TTL 12h) -> skip query", never re-pulled it, and build_momentum_overlay
+    # -- whose entire actuals side is that pickle -- died with
+    # `KeyError: 'lift_feb_pe'`, an empty-DataFrame symptom three modules from
+    # the cause. Treating empty as stale makes the chain self-heal: the next
+    # run re-queries instead of inheriting the hole.
+    try:
+        if path.stat().st_size == 0 or len(pd.read_pickle(path)) == 0:
+            logger.warning("  cache %s is EMPTY - treating as stale, will re-query", path.name)
+            return False
+    except Exception as e:                    # unreadable == unusable
+        logger.warning("  cache %s unreadable (%s) - treating as stale", path.name, e)
+        return False
+
     mtime = path.stat().st_mtime
     age = datetime.now().timestamp() - mtime
     # _cache_path() names every pickle "<name>.pkl", so the stem IS the cache
