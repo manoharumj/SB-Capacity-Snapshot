@@ -529,10 +529,20 @@ def _book_evidence(book: pd.DataFrame | None, idx) -> pd.DataFrame:
 
     b = book.copy()
     b["_pe"] = pd.to_numeric(b.get("Inbound_Cube"), errors="coerce").fillna(0.0) / 60.0
-    eta = pd.to_datetime(b.get("ETA_original"), errors="coerce")
+    # ONLY THE POWER BI BOOK CARRIES THE ORIGINAL ETA. The `inbound_wro` sheet has
+    # already snapped past-due rows to the current week in SQL, so by the time the
+    # book reaches here the original date is GONE — not zero, unknowable. Report it
+    # as NA rather than 0, which would read as "nothing is past due" on a book where
+    # a third of it usually is. (Before 2026-12-09 this line raised AttributeError:
+    # b.get() on a missing column returns None, and pd.to_datetime(None) is a scalar
+    # NaT with no .notna() — so the sheet path had never run end to end.)
+    has_eta = "ETA_original" in b.columns
+    eta = (pd.to_datetime(b["ETA_original"], errors="coerce") if has_eta
+           else pd.Series(pd.NaT, index=b.index))
     carried = pd.to_datetime(b.get("Date"), errors="coerce")
     # Re-dated by the overdue policy: the original ETA sits before the carried date.
-    b["_overdue_pe"] = b["_pe"].where(eta.notna() & carried.notna() & (eta < carried), 0.0)
+    b["_overdue_pe"] = (b["_pe"].where(eta.notna() & carried.notna() & (eta < carried), 0.0)
+                        if has_eta else pd.Series(pd.NA, index=b.index, dtype="Float64"))
     b["_eta"] = eta
 
     grp = b.groupby(["SiteName", "UserId"])

@@ -175,8 +175,44 @@ transfer_units AS (
              t.DestinationFulfillmentCenterId, t.[Final Destination]
 ),
 merch_dims AS (
+    -- THE ZERO-DIMS FALLBACK, AND WHY IT EXCLUDES IMPOSSIBLE ROWS (2026-12-09).
+    --
+    -- `final` below prices a SKU with no recorded dims at this merchant average.
+    -- Averaged over the merchant's WHOLE catalogue, one impossible row poisons
+    -- every zero-dims SKU that merchant books, however unrelated.
+    --
+    -- Caught on the 2026-12-09 book: UserId 256171 ("Shipbob", an internal test
+    -- account) owns two rows whose L, W and H are each the InventoryId itself --
+    -- 24,402,986 inches a side, 8.4e18 cu ft a unit. The SKUs actually on its
+    -- four open WROs have dims of ZERO, so each took this average, and 583 units
+    -- priced out at 7.7e16 PE against a 75,589 PE book. Dropping the account
+    -- alone gives 4,006 rows / 35,851,683 units / 75,589 PE.
+    --
+    -- #wro_dims_fix cannot catch this and should not: both its branches apply a
+    -- DIVISOR and validate that the result lands in a sane range, and no divisor
+    -- turns 8.4e18 into a tee shirt. It correctly declines; the raw value then
+    -- reached the average untouched. Unusable dims and ABSENT dims are the same
+    -- condition, and this CTE is already the answer to the second one.
+    --
+    -- The gate is the same impossibility test used elsewhere in this project: a
+    -- single unit larger than the biggest location type (DoublePallet, 120 cu ft)
+    -- cannot be stowed as one unit, so the recording is wrong whatever the item.
+    -- It sits ABOVE every legitimate pallet-sized SKU seen (the largest real one
+    -- is a 65.7 cu ft "Mental Boost - PALLET"), so no real item is excluded.
+    -- Zero-dims rows are excluded too -- averaging a zero in understates the
+    -- fallback for exactly the SKUs that depend on it.
+    --
+    -- THIS IS NOT A CLAMP. No output is capped; impossible rows are kept out of
+    -- an AVERAGE they were never evidence for. Their own per-SKU cube is still
+    -- whatever FACT_Item says, corrected by #wro_dims_fix where a divisor lands.
+    -- Self-healing: keyed on live dims, so a source correction restores the row.
+    -- Also protects Paperlike GmbH (UK), whose 8 mm-recorded SKUs (610.9 cu ft,
+    -- 339 in a side) the mm branch already corrects per SKU but not in here.
     SELECT i.UserId,
-           AVG((i.LengthDec * i.WidthDec * i.HeightDec) * 0.00058) [Vol]
+           AVG(CASE WHEN ((i.LengthDec * i.WidthDec * i.HeightDec) * 0.00058)
+                         BETWEEN 0.000001 AND 120.0
+                    THEN (i.LengthDec * i.WidthDec * i.HeightDec) * 0.00058
+               END) [Vol]
     FROM dbo.FACT_Item i
         JOIN live_wro w ON w.UserId = i.UserId
     WHERE i.UserId <> 323936
