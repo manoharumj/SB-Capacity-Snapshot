@@ -124,7 +124,18 @@ INBOUND_LAYERING_MODE = "max"
 # them into drawdown unless data strongly indicates exit. Network reality is
 # ~58% YoY growth (108k → 171k PE Jan-Dec 2025), so flat or modestly growing
 # established merchants is closer to truth than floor-less projections.
-STEADY_STATE_FOR_ALL_ESTABLISHED = True
+#
+# TURNED OFF 2026-12-14 (user decision, "receive what you ship off"). Scored
+# against actuals the floor biased every forecast UP: hist_inbound shows 71-77%
+# of merchant-sites ship more than they receive in a typical month, and the
+# floor forbade that for every established merchant in every month while
+# keeping lumpy inbound months. The 3 Nov upload projected Dec 2026 at 311,601
+# PE vs 275,061 actual (11.7% too high); established merchants were projected
+# +9.9K and actually shed 16.5K through peak. A/B at the 2026-11-15 anchor:
+# Dec 309,494 -> 301,989, Jan 321,065 -> 305,703; no merchant >=50 PE fell
+# below 50% of Now by Jul 2027 (SEASONAL_FLOOR_MIN_RATIO still guards the
+# melting case this floor was originally added for).
+STEADY_STATE_FOR_ALL_ESTABLISHED = False
 
 # Per-merchant overrides on top of the default. Use to apply the same floor
 # to new_lite merchants you've confirmed are steady (or to leave a comment

@@ -55,23 +55,79 @@ UNION ALL   SELECT CAST(DATEFROMPARTS(YEAR(DATEADD(MONTH, -11, GETDATE())), MONT
 UNION ALL   SELECT CAST(DATEFROMPARTS(YEAR(DATEADD(MONTH, -12, GETDATE())), MONTH(DATEADD(MONTH, -12, GETDATE())), 1) AS DATE);
 
 -- ── 2) Inventory totals at each month boundary, per (UserId, FC) ──
--- Single scan of Fact_InventoryDailySnapshot, filtered to 13 specific dates.
--- HASH(UserId) so the self-join below stays colocated.
+--
+-- BOUNDARY LEVEL = MEDIAN OF THE 7 DAILY SNAPSHOTS AROUND IT (2026-12-14).
+-- The mass balance reads on-hand on exactly one day per month, so a snapshot
+-- that is wrong on that day becomes a month of receipts. Live case: PHX-3,
+-- InventoryId 21704969 (uid 386041), read 44 / 26 on 11-29/11-30, then
+-- 120,398,199 on 12-01 and 12-02, then 32 from 12-06. Read on 12-01 alone it
+-- booked 120.4M units of November inbound — 67% of the whole network's
+-- November inbound — and a matching 120.4M fall in December.
+-- Each InventoryId's boundary level is now the LOWER of (a) its reading on
+-- the boundary day, as before, and (b) the median of its DAILY TOTALS from
+-- D-3 to D+3. The two agree on any real step in stock, whichever side of the
+-- boundary it falls, so receipts and drawdowns read exactly as before. They
+-- differ only when the boundary day sits ABOVE the days around it, i.e. an
+-- upward transient, and then the median wins. A transient lasting more than
+-- half the window survives (b) — Love in Faith @ FTW-1 carried an extra ~23M
+-- units for 4-6 days at a time in Jul/Aug 2026 — and falls back to (a) plus
+-- the month-pair netting below, which already handled it; taking the median
+-- alone made that case worse (June inbound 714K -> 36.2M), which is why this
+-- is a MIN and not a plain median. Downward one-day dips are not corrected
+-- (unchanged from before).
+-- No size, ratio or ID is named. Absent on the boundary day = not held, as
+-- before. Cost: 91 snapshot days scanned instead of 13 (~85s measured).
+IF OBJECT_ID('tempdb..#window_dates') IS NOT NULL DROP TABLE #window_dates;
+CREATE TABLE #window_dates
+WITH (HEAP, DISTRIBUTION = ROUND_ROBIN) AS
+SELECT md.BoundaryDate, CAST(DATEADD(DAY, o.Offset, md.BoundaryDate) AS DATE) AS DayDate
+FROM #month_dates md
+CROSS JOIN (          SELECT -3 AS Offset UNION ALL SELECT -2 UNION ALL SELECT -1
+            UNION ALL SELECT  0 UNION ALL SELECT  1 UNION ALL SELECT  2 UNION ALL SELECT 3) o;
+
+IF OBJECT_ID('tempdb..#item_boundary') IS NOT NULL DROP TABLE #item_boundary;
+CREATE TABLE #item_boundary
+WITH (HEAP, DISTRIBUTION = HASH(InventoryId)) AS
+SELECT
+    x.BoundaryDate, x.InventoryId, x.FulfillmentCenterId,
+    -- lower of the boundary-day reading and the window median (see header)
+    CASE WHEN x.DayOfQty < x.MedianQty THEN x.DayOfQty ELSE x.MedianQty END AS LevelQty
+FROM (
+    SELECT DISTINCT
+        d.BoundaryDate,
+        d.InventoryId,
+        d.FulfillmentCenterId,
+        PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY CAST(d.DayQty AS FLOAT))
+            OVER (PARTITION BY d.BoundaryDate, d.InventoryId, d.FulfillmentCenterId) AS MedianQty,
+        -- absent on the boundary day = not held, exactly as the old single-day read
+        CAST(ISNULL(MAX(CASE WHEN d.SnapshotDate = d.BoundaryDate THEN d.DayQty END)
+            OVER (PARTITION BY d.BoundaryDate, d.InventoryId, d.FulfillmentCenterId), 0) AS FLOAT) AS DayOfQty
+    FROM (
+        -- the snapshot holds one row per item per LOCATION, so total each day first;
+        -- a median over raw rows would be a median of location quantities
+        SELECT wd.BoundaryDate, fis.SnapshotDate, fis.InventoryId, fis.FulfillmentCenterId,
+               SUM(CAST(fis.Quantity AS BIGINT)) AS DayQty
+        FROM dbo.Fact_InventoryDailySnapshot fis
+        JOIN #window_dates wd ON wd.DayDate = fis.SnapshotDate
+        WHERE fis.Quantity >= 0
+        GROUP BY wd.BoundaryDate, fis.SnapshotDate, fis.InventoryId, fis.FulfillmentCenterId
+    ) d
+) x;
+
 IF OBJECT_ID('tempdb..#inv_boundary') IS NOT NULL DROP TABLE #inv_boundary;
 CREATE TABLE #inv_boundary
 WITH (HEAP, DISTRIBUTION = HASH(UserId)) AS
 SELECT
-    fis.SnapshotDate,
+    ib.BoundaryDate AS SnapshotDate,
     fi.UserId,
-    fis.FulfillmentCenterId,
-    SUM(CAST(fis.Quantity AS BIGINT)) AS InventoryUnits
-FROM dbo.Fact_InventoryDailySnapshot fis
-JOIN dbo.FACT_Item fi  ON fi.InventoryId = fis.InventoryId
-JOIN #month_dates md   ON md.BoundaryDate = fis.SnapshotDate
-WHERE fis.Quantity > 0
+    ib.FulfillmentCenterId,
+    CAST(ROUND(SUM(ib.LevelQty), 0) AS BIGINT) AS InventoryUnits
+FROM #item_boundary ib
+JOIN dbo.FACT_Item fi ON fi.InventoryId = ib.InventoryId
+WHERE ib.LevelQty > 0
   AND fi.UserId IS NOT NULL
   AND fi.UserId <> 323936
-GROUP BY fis.SnapshotDate, fi.UserId, fis.FulfillmentCenterId;
+GROUP BY ib.BoundaryDate, fi.UserId, ib.FulfillmentCenterId;
 
 -- ── 3) Outbound units per (UserId, FC, MonthStart), 12-month window ──
 -- Single scan of dw.Fact_Shipment (same source as hist_outbound.sql — uses
@@ -217,8 +273,10 @@ WHERE fc.FulfillmentCenterTypeId IN (1, 2)
   -- (the incomplete current month is already excluded in `balanced`, above)
   -- drop spine rows for a pair that genuinely had nothing either side
   AND NOT (n.Start_Inv_Units = 0 AND n.End_Inv_Units = 0 AND n.Outbound_Units = 0)
-OPTION (LABEL = 'CapacityDash:HistInboundV2:v2');
+OPTION (LABEL = 'CapacityDash:HistInboundV2:v3');
 
 DROP TABLE #month_dates;
+DROP TABLE #window_dates;
+DROP TABLE #item_boundary;
 DROP TABLE #inv_boundary;
 DROP TABLE #out_monthly;
