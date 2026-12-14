@@ -1,7 +1,8 @@
-"""
+r"""
 Dumps the raw historical query output to Excel for validation.
 Run from project root:
-    .venv\Scripts\python.exe dump_historical.py
+    .venv\Scripts\python.exe -m backend.dump_historical
+(must be run as a MODULE - it imports backend.config / backend.db)
 """
 import pandas as pd
 from backend.config import settings
@@ -13,7 +14,10 @@ print("Running historical query (MFA prompt may appear)...")
 df = run_query(load_sql("historical.sql").replace("{start_date}", HISTORY_START_DATE))
 
 print(f"Rows: {len(df):,}  |  Columns: {list(df.columns)}")
-print(f"Weekstart range: {df['weekstart'].min()} → {df['weekstart'].max()}")
+# ASCII only in console output. A U+2192 arrow here raised UnicodeEncodeError
+# on a cp1252 Windows console and killed the script BEFORE the to_excel below,
+# so this dumper silently never produced a file (2026-12-14).
+print(f"Weekstart range: {df['weekstart'].min()} -> {df['weekstart'].max()}")
 print(f"Sites: {df['SiteName'].nunique()}")
 
 out = "data/historical_raw.xlsx"

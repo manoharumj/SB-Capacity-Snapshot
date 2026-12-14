@@ -36,10 +36,31 @@ SELECT
 	--   3 = Shelf           → 6.71 cu ft
 	--   4 = Half-pallet     → 30   cu ft
 	--   5 = Double-pallet   → 120  cu ft
-	--   6 = Tote            → 0.11 cu ft
-	--   7 = Cart            → 2    cu ft
-	--   8 = Floor           → 80   cu ft
-	--  10/11 = Cage/Rack    → 3    cu ft
+	--   6 = RingBin         → 0.11 cu ft
+	--   7 = ShoeShelf       → 2    cu ft
+	--   8 = TallPallet      → 80   cu ft   (UNRECONCILED, see below)
+	--  10 = DrawerBinS      → 3    cu ft   (SUSPECT, see below)
+	--  11 = DrawerBinL      → 3    cu ft   (SUSPECT, see below)
+	--
+	-- NAMES CORRECTED 2026-12-14. TypeIds 6/7/10/11 were commented here as
+	-- Tote / Cart / Cage / Rack. dbo.DIM_PackageType says RingBin / ShoeShelf /
+	-- DrawerBinS / DrawerBinL, and the dimension is authoritative. Note the
+	-- NUMBERS were right all along: the capacity team's storage chart gives
+	-- RingBin 4x12x4 = 0.11 cu ft and ShoeShelf 12x12x24 = 2.00 cu ft, which
+	-- reproduce these two exactly. Only the labels were wrong -- someone named
+	-- the slot by guess and the guess outlived the measurement. No numeric
+	-- change here; this is a naming fix so the next reader isn't misled.
+	-- (The same wrong names are in CLAUDE.md's TypeId table -- fixed there too.)
+	--
+	-- TWO VALUES ABOVE ARE STILL OPEN, deliberately left alone:
+	--   10/11 both carry 3 cu ft, but the chart measures DrawerBinS
+	--   23x14x7 = 1.12 and DrawerBinL 23x17x10 = 2.19 -- neither is 3, and the
+	--   two are not equal. This OVERSTATES drawer-bin cube.
+	--   8 carries 80, while CUBE_PER_LOC_BY_TYPE says 60 and the PE factor
+	--   (1.25 x 60) implies 75. All 2,988 TallPallet locations are at MDW-14,
+	--   so beam spacing there settles it.
+	-- Both are physical cu-ft, a DIFFERENT quantity from pe_factors.py's
+	-- PE-per-location -- do not "fix" either with numbers from that module.
 	-- Unknown TypeIds: CASE returns NULL → SUM excludes them (same as ELSE NULL).
 	CASE
 	WHEN a.TypeId = 1 THEN 0.91

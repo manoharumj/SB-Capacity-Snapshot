@@ -28,8 +28,31 @@ PE is counted per type through `pe_factors.pe_factor_series`, so per-site
 overrides (ABE-5's double-pallet BulkPallet) apply here exactly as everywhere
 else, and no dims-derived quantity is involved at any point.
 
-`DIM_Shelf` is current state, so this carries no date axis and cannot go stale
-the way the `historical` snapshot does.
+`DIM_Shelf` is current state, so the QUERY carries no date axis and cannot go
+stale the way the `historical` snapshot does.
+
+THE CACHE CAN, AND DID (2026-12-14). The sentence above used to stop at "cannot
+go stale", and that half-truth cost six weeks of capacity. `DIM_Shelf` not
+having a date axis says nothing about how old the PICKLE is, and `load_location
+_master` had NO TTL — `if CACHE.exists(): return it`, forever. The file was
+written 2026-11-03 and still being served on 2026-12-14, so every capacity
+number downstream was a six-week-old building.
+
+What it looked like from outside: the workbook disagreed with live WMS at 38 of
+71 sites, in BOTH directions, and no filter, slice or conversion explained it.
+Sites that had built racking read master-LOW (YYZ-7 DoublePallet 1,292 cached
+vs 2,140 live; ONT-16 BulkPallet 37 vs 143) and sites that had torn it out read
+master-HIGH (ABE-1 -2,508 Pallette, DFW-11 -1,705, ONT-6 -1,983). A stale
+snapshot is the only cause that errs in both directions at once, which is the
+tell we should have read sooner. DFW-16 did not exist on 2026-11-03 at all, so
+it was absent from the master entirely and `build_momentum_overlay`'s "sites
+absent from the master fall back to the old ratio" path quietly MANUFACTURED
+883 PE of reach capacity and 1,562 PE of total for it, from the very
+extrapolation this module exists to replace.
+
+A TTL is now enforced below. Note the fallback makes a stale or missing master
+fail SILENTLY and plausibly rather than loudly — so the TTL is the only control
+there is.
 """
 from __future__ import annotations
 
@@ -43,10 +66,33 @@ logger = logging.getLogger(__name__)
 CACHE = Path(__file__).resolve().parent.parent / "data" / ".gastank_v2_cache" / "fc_locations.pkl"
 
 
+# Hours before the cached master is re-pulled. Locations are built and torn out
+# continuously, so this is live operational data, not a settled historical fact
+# — 12h matches the chain's other fast-moving commitment-side caches
+# (merchant_pipeline, inbound_wro, universe, merchant_dim) rather than the 168h
+# the seasonality pulls hold. Override with FC_LOCATIONS_TTL_HOURS.
+CACHE_TTL_HOURS = 12
+
+
+def _cache_age_hours() -> float:
+    import time
+    return (time.time() - CACHE.stat().st_mtime) / 3600.0
+
+
 def load_location_master(refresh: bool = False) -> pd.DataFrame:
-    """The raw master: one row per (site, IsReachable, LocValidity, TypeId)."""
+    """The raw master: one row per (site, IsReachable, LocValidity, TypeId).
+
+    Honours CACHE_TTL_HOURS. Before 2026-12-14 this returned any cache that
+    existed, with no age check at all — see the module docstring.
+    """
+    import os
+    ttl = float(os.environ.get("FC_LOCATIONS_TTL_HOURS", CACHE_TTL_HOURS))
     if not refresh and CACHE.exists():
-        return pd.read_pickle(CACHE)
+        age = _cache_age_hours()
+        if age <= ttl:
+            return pd.read_pickle(CACHE)
+        logger.warning("fc_locations cache is %.1fh old (TTL %.0fh) — re-pulling "
+                       "the location master", age, ttl)
     from backend.db import run_query, load_sql
     df = run_query(load_sql("fc_locations.sql"))
     CACHE.parent.mkdir(parents=True, exist_ok=True)

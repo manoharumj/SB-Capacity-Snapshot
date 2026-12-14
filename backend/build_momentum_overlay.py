@@ -461,6 +461,40 @@ pl_pallet = _pl[_pl["_pallet_face"]].groupby(["SiteName", "Month"])["SKUs"].sum(
 rc = sheets["reach_capacity"].set_index("SiteName")["Total_reachable_locs"]
 tc = sheets["reach_capacity"].set_index("SiteName")["CreatedLocations"]
 srm = occ_mom.join(occ_model["Reach_PE_Occupied_Model"]).reset_index()
+
+# ── EMPTY SITES KEEP THEIR CAPACITY (2026-12-14) ───────────────────────────
+# `srm` is indexed by the (SiteName, Month) pairs that MERCHANT rows produce.
+# A live site with zero merchants produces no rows, so it falls out of the
+# join entirely and takes its capacity with it — the site simply ceases to
+# exist downstream. That is backwards: a newly-launched empty building is
+# pure headroom, which is the single most useful thing on a capacity plan,
+# and it is invisible precisely when it is most worth steering inventory to.
+# Caught on MKE-3 Kenosha 2 (WI): 22,800 reachable locations / 3,133 PE of
+# reachable capacity present in BOTH the location master and `historical`,
+# absent from every sheet of the 12.01 and 12.14 exports.
+#
+# Re-add any capacity-master site that produced no merchant rows, with an
+# explicit zero occupancy across the whole month axis. The capacity columns
+# below then populate from the master as they do for every other site, and
+# Reach_Fill_Pct comes out a true 0.0 rather than a missing row. This cannot
+# change an existing site's numbers: it only adds (SiteName, Month) pairs
+# that were absent, and only for sites the master knows about.
+try:
+    from backend.fc_locations import capacity_by_site as _cbs_all
+    _master_sites = set(_cbs_all()["SiteName"].astype(str))
+except Exception as _e:
+    _master_sites = set()
+    print(f"empty-site backfill: location master unavailable ({_e})", flush=True)
+_missing = sorted(_master_sites - set(srm["SiteName"].astype(str)))
+if _missing:
+    _pad = pd.DataFrame([{"SiteName": s_, "Month": m_,
+                          "Reach_PE_Occupied_Momentum": 0.0,
+                          "Reach_PE_Occupied_Model": 0.0,
+                          "_reach_locs": 0.0}
+                         for s_ in _missing for m_ in MONTHS])
+    srm = pd.concat([srm, _pad], ignore_index=True)
+    print(f"empty-site backfill: re-added {len(_missing)} site(s) with capacity "
+          f"but no merchant rows -> {', '.join(_missing)}", flush=True)
 srm["SKUs_Live"] = srm.set_index(["SiteName", "Month"]).index.map(skus).fillna(0).astype(int)
 srm["Pipeline_SKUs_Live"] = (srm.set_index(["SiteName", "Month"]).index.map(pl_skus)
                                 .fillna(0).astype(int))

@@ -75,7 +75,7 @@ No test suite or linter is configured.
 
 When `data_source == "excel"` and no live load is in flight, `get_payload()` kicks off a background thread that attempts the live DB load; the frontend polls `/api/health` every 15 seconds and automatically reloads when `data_source` transitions to `"live"`.
 
-(An older draft of this doc also listed a `"partial_live"` state for the universe-only-loaded case. That state isn't currently emitted by `main.py` — only `live` and `excel` are. If you reintroduce a partial state, update the frontend badge mapping in `api.js` to match.)
+- `"partial_live"` — universe (and the fast queries) came back from Synapse but `historical` is still loading. Emitted by `main.py` (~line 677) so the badge reads LOADING rather than claiming a full live load; `api.js` maps it in four places (171, 221, 226, 241), and the poller reloads when it advances to `"live"`. **This doc previously said the state was unused and that `api.js` would need updating if it were reintroduced — both halves were wrong (corrected 2026-12-12, observed live on a refresh).**
 
 **Frontend global state**: `setData(payload)` in `filters.js` populates module-level vars (`ALL_SITES`, `ALL_REGIONS`, `SITE_HISTORY`, etc.) and also mirrors them onto `window.*` so that `alerts.js`, `charts.js`, and other modules can access the same data without imports. Pre-seeded lazy caches (`window._unitForecastData`, `window._lastExcelDiag`) prevent redundant fetches on first panel open.
 
@@ -222,8 +222,10 @@ Defined in `transform.py` and documented in the dashboard methodology strip:
 | 3 | Shelf | 6.71 |
 | 4 | Half-pallet | 30.0 |
 | 5 | Double-pallet | 120.0 |
-| 6 | Tote | 0.11 |
-| 7 | Cart | 2.0 |
+| 6 | RingBin | 0.11 |
+| 7 | ShoeShelf | 2.0 |
+
+**TypeId names corrected 2026-12-14.** 6 and 7 were listed here (and in `historical.sql`'s comments) as Tote and Cart. `dbo.DIM_PackageType` says **RingBin** and **ShoeShelf**, and the dimension is authoritative. The cu-ft NUMBERS were right all along — the storage chart gives RingBin 4x12x4 = 0.11 and ShoeShelf 12x12x24 = 2.00, reproducing both exactly — so this is a pure naming fix with no numeric effect. It is the same failure mode `pe_factors.py` documents for the PE factors: the types someone had a real measurement for were right, and the ones named by guess were not. Two values in `historical.sql` remain **unreconciled and are deliberately untouched**: TypeIds 10/11 (DrawerBinS/DrawerBinL) both carry 3 cu ft where the chart measures 1.12 and 2.19 — not equal to each other, and both below 3, so drawer-bin cube is overstated; and TypeId 8 (TallPallet) carries 80 against `CUBE_PER_LOC_BY_TYPE`'s 60 and the 75 implied by its PE factor. All 2,988 TallPallet locations are at MDW-14, so beam spacing there settles it. These are physical cu-ft, a different quantity from `pe_factors.py`'s PE-per-location — do not reconcile one with the other.
 
 **Historical SQL date granularity** (`historical.sql`): data is stored at three resolutions — monthly snapshots pre-2026, Sunday week-starts from 2026 up to 14 days ago, and daily for the last 14 days. This affects how trend lines look and why gap sizes vary on the timeline charts.
 
