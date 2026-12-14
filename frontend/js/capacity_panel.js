@@ -37,6 +37,24 @@
       .finally(() => { _building = false; });
   };
 
+  // Projection file build date (2026-12-14). The date above is when THIS page
+  // payload was assembled -- always today -- so on its own it made a month-old
+  // projection look fresh. Show the file's own build date, amber > 3 days,
+  // red > 7 (thresholds come from the backend).
+  function _projFileBadge(pf) {
+    if (!pf || !pf.built) {
+      const why = pf && pf.level === 'missing' ? 'no projection file' : 'projection age unknown';
+      return `<span style="color:#c0392b;font-weight:600">${_esc(why)}</span>`;
+    }
+    const col = pf.level === 'red' ? '#c0392b' : pf.level === 'amber' ? '#d68910' : 'inherit';
+    const wt  = pf.level === 'ok' ? '400' : '600';
+    const tip = `${pf.name} built ${pf.built} (${pf.age_days} days old). ` +
+                `Rebuilt only by the chain's canonical step (--profile full).`;
+    const note = pf.level === 'ok' ? '' : ` &mdash; ${_esc(String(pf.age_days))} days old`;
+    return `<span title="${_esc(tip)}" style="color:${col};font-weight:${wt}">` +
+           `projection built ${_esc(pf.built)}${note}</span>`;
+  }
+
   // ── Shell with sub-tabs ────────────────────────────────────────────────
   function _renderShell(root) {
     const ds = (_co && _co.data_status) || {};
@@ -48,6 +66,7 @@
             <div class="cap-title">Capacity</div>
             <div class="cap-meta">
               ${_esc((gen || '').split('T')[0] || gen)}
+              &middot; ${_projFileBadge(ds.projection_file)}
               &middot; projection: ${_esc(ds.projection_source || '—')}
               (${ds.horizon_weeks || '?'} wk)
               &middot; ${_co ? Object.keys(_co.sites || {}).length : 0} sites

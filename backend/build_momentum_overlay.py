@@ -524,11 +524,33 @@ except Exception as _e:
     print(f"capacity: location master unavailable ({_e}) — falling back to the "
           f"occupied-mix extrapolation", flush=True)
 
+_cap_fallback_logged: set = set()
+
+
 def _cap(col, fallback):
-    """Master value where we have one, old extrapolation where we do not."""
+    """Master value where we have one, old extrapolation where we do not.
+
+    LOUD about the fallback (2026-12-14). The extrapolation fills in a
+    plausible-looking capacity for any site missing from the master, and it
+    did so silently -- DFW-16 got 883 PE reach / 1,562 PE total that way while
+    the master cache was six weeks stale. A site on this path has a MODELLED
+    capacity, not a counted one, so name it in the build log every time.
+    """
     if _capm is None or col not in _capm.columns:
+        if col not in _cap_fallback_logged:
+            _cap_fallback_logged.add(col)
+            print(f"WARNING capacity {col}: location master unavailable -- ALL sites "
+                  f"use the occupied-mix extrapolation (modelled, not counted)",
+                  flush=True)
         return fallback
     v = srm["SiteName"].map(_capm[col])
+    miss = v.isna() & pd.Series(fallback).reindex(v.index).notna()
+    if miss.any() and col not in _cap_fallback_logged:
+        _cap_fallback_logged.add(col)
+        sites = sorted(srm.loc[miss, "SiteName"].astype(str).unique())
+        print(f"WARNING capacity {col}: {len(sites)} site(s) absent from the location "
+              f"master -- using the occupied-mix extrapolation (modelled, not "
+              f"counted): {', '.join(sites)}", flush=True)
     return v.fillna(fallback)
 
 srm["Total_Reachable_Locs"] = _cap("Total_Reachable_Locs", srm["SiteName"].map(rc))

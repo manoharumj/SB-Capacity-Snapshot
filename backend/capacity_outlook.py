@@ -201,6 +201,7 @@ def build_capacity_outlook(
         "type_tabs":    occupancy.get("type_tabs", []) if occupancy else [],
         "thresholds":   {**THRESHOLDS, **(sb_top.get("thresholds") or {})},
         "data_status":  {
+            "projection_file":        _projection_file_status(),
             "projection_source":      "forecast_ts",
             "projection_method":      "explicit_inbound_minus_outbound",
             "projection_method_note": "running[t+1] = max(0, running[t] + (pipeline+wro)[t+1] - outbound[t+1]). Regression baseline ('organic') intentionally excluded — it double-counts when explicit forecast is present. Original regression-based projections preserved under sites[*].plan.st.w13_pct_regression and .mt.w26_pct_regression for reference.",
@@ -330,3 +331,32 @@ def get_capacity_outlook(
         occupancy=occupancy,
         include_occupancy_detail=include_occupancy_detail,
     )
+
+
+# ── Projection file age (2026-12-14) ─────────────────────────────────────
+# The panel header used to show only `generated_at` -- when THIS payload was
+# assembled, i.e. always "today" -- beside the projection file's NAME. The
+# file itself is only rewritten by the chain's `canonical` step, which the
+# default `--profile glidepath` skips, so on 2026-12-14 the dashboard read a
+# 2026-11-16 projection under a 2026-12-14 date. A fresh date beside old data
+# is worse than no date. Surface the file's own build date and age.
+AMBER_DAYS = 3   # chain runs ~daily: 3 days = a build was skipped
+RED_DAYS = 7     # a different week's building
+
+
+def _projection_file_status() -> dict:
+    from datetime import datetime
+    try:
+        from backend.site_occupancy import _resolve_v2_path
+        path, mtime = _resolve_v2_path()
+    except Exception as exc:  # never break the panel over a status field
+        return {"name": None, "built": None, "age_days": None,
+                "level": "unknown", "error": str(exc)}
+    if path is None or mtime is None:
+        return {"name": None, "built": None, "age_days": None, "level": "missing"}
+    age = (datetime.now().timestamp() - mtime) / 86400.0
+    level = "red" if age > RED_DAYS else "amber" if age > AMBER_DAYS else "ok"
+    return {"name": path.name,
+            "built": datetime.fromtimestamp(mtime).date().isoformat(),
+            "age_days": round(age, 1), "level": level,
+            "amber_days": AMBER_DAYS, "red_days": RED_DAYS}
