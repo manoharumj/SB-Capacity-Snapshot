@@ -995,7 +995,15 @@ def _site_plan_lookup() -> pd.DataFrame:
         logger.info("  Site Plan.xlsx not present — skipping new-launch fallback")
         return pd.DataFrame(columns=["prefix", "Region_plan", "Code_plan", "FCId_plan"])
     try:
-        sp = pd.read_excel(plan_path, engine="openpyxl", header=1)
+        # Header row is located, not assumed: the SITE PLAN tab carries it on
+        # row 3, the old Sheet1 file on row 2 (see db.site_plan_sheet).
+        from backend.db import site_plan_header_index, SITE_PLAN_SHEETS
+        import openpyxl as _ox
+        _names = _ox.load_workbook(plan_path, read_only=True).sheetnames
+        _sheet = next((n for n in SITE_PLAN_SHEETS if n in _names), 0)
+        sp = pd.read_excel(plan_path, engine="openpyxl", sheet_name=_sheet,
+                           header=site_plan_header_index())
+        sp.columns = [str(c).strip() for c in sp.columns]
     except Exception as e:
         logger.warning("  Site Plan.xlsx read failed: %s", e)
         return pd.DataFrame(columns=["prefix", "Region_plan", "Code_plan", "FCId_plan"])

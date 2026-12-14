@@ -53,7 +53,13 @@ def main(site_plan_xlsx: Path | None = None,
     sp_df["airport_norm"] = sp_df["airport"].astype(str).str.upper().str.strip()
 
     sp_xlsx = site_plan_xlsx or (DATA / "Site Plan.xlsx")
-    sp_raw  = pd.read_excel(sp_xlsx, sheet_name="Sheet1", header=1)
+    # Sheet name and header row are located, not assumed (2026-12-14: the
+    # SITE PLAN tab carries headers on row 3 -- see db.site_plan_sheet).
+    import openpyxl as _ox
+    from backend.db import site_plan_sheet as _sps
+    _ws, _hdr = _sps(_ox.load_workbook(sp_xlsx, read_only=False, data_only=True))
+    sp_raw  = pd.read_excel(sp_xlsx, sheet_name=_ws.title, header=_hdr - 1)
+    sp_raw.columns = [str(c).strip() for c in sp_raw.columns]
     sp_raw.columns      = [str(c).strip() for c in sp_raw.columns]
     sp_raw["airport_norm"] = sp_raw["Airport Code"].astype(str).str.upper().str.strip()
     extra_cols = ["airport_norm","Est. CuFt SB Storage Avail.","Est. Pallet Eqvl. Storage",

@@ -3975,7 +3975,9 @@ async function buildGrowthPanel() {
 
         html += `<tr style="border-bottom:1px solid #1e1e1c;${i%2===0?'':'background:#1e1e1c;'}">
           <td style="padding:7px 10px;min-width:260px;">
-            <div style="font-size:12px;font-weight:600;color:#e8e6e1;">${l.name}</div>
+            <div style="font-size:12px;font-weight:600;color:${l.is_placeholder ? '#8a8880' : '#e8e6e1'};">${l.name}${l.is_placeholder
+              ? `<span title="Sized placeholder from the Site Plan, not a named building yet" style="background:rgba(138,136,128,0.12);color:#8a8880;border:1px dashed #5a5953;border-radius:2px;padding:1px 5px;font-size:9px;font-weight:600;margin-left:6px;">PLANNED</span>`
+              : ''}</div>
             <div style="font-size:9px;color:#5a5953;font-family:'IBM Plex Mono',monospace;">${l.region}${l.airport ? ' · '+l.airport : ''}</div>
             ${notes}
           </td>

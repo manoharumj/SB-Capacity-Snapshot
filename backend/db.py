@@ -1041,22 +1041,108 @@ _LOCTYPE_NORM = {
 }
 
 
+# ── Locating the sheet, header row and colour legend (2026-12-14) ─────────
+# Site Plan.xlsx is now a values+formatting copy of the SITE PLAN tab of the
+# OL3 Site Forecast workbook. That tab differs from the old file in three ways
+# every reader used to assume: the sheet is "SITE PLAN" not "Sheet1", headers
+# sit on row 3 not row 2, and five extra columns shift every position. Readers
+# below find the header row by its "Location: Name" cell and address columns
+# by NAME, so a future layout change moves nothing.
+#
+# The row-1 band is a LEGEND: each label cell ("New 2026-2027", "New 2028",
+# "New 2029", "Planned Exit", "RISK / Debate") is filled in the colour the
+# planners paint site rows with. We read the key from the sheet itself rather
+# than hard-coding theme colours, so recolouring the legend re-keys the parser.
+SITE_PLAN_SHEETS = ("SITE PLAN", "Site Plan", "Sheet1")
+
+
+def site_plan_sheet(wb):
+    """(worksheet, header_row_1indexed) for a Site Plan workbook."""
+    ws = next((wb[n] for n in SITE_PLAN_SHEETS if n in wb.sheetnames), wb.active)
+    for r in range(1, 11):
+        if any(str(c.value).strip() == "Location: Name"
+               for c in ws[r] if c.value is not None):
+            return ws, r
+    raise ValueError(f"Site Plan: no 'Location: Name' header in the first 10 rows of {ws.title!r}")
+
+
+def site_plan_header_index() -> int:
+    """0-indexed header row for pandas read_excel(header=...)."""
+    import openpyxl
+    wb = openpyxl.load_workbook(SITE_PLAN_EXCEL, read_only=True, data_only=True)
+    try:
+        ws = next((wb[n] for n in SITE_PLAN_SHEETS if n in wb.sheetnames), wb.active)
+        for r, row in enumerate(ws.iter_rows(min_row=1, max_row=10, values_only=True), start=1):
+            if any(str(v).strip() == "Location: Name" for v in row if v is not None):
+                return r - 1
+    finally:
+        wb.close()
+    raise ValueError("Site Plan: header row not found")
+
+
+def _is_placeholder_code(code) -> bool:
+    import re
+    c = str(code).strip() if code is not None else ""
+    return not re.match(r"^[A-Za-z]{2,4}-\d", c)
+
+
+def _fill_key(cell) -> str | None:
+    """Stable identity for a cell's fill colour, or None if unfilled."""
+    f = cell.fill
+    if not f or not f.fill_type:
+        return None
+    c = f.fgColor
+    if c is None:
+        return None
+    if c.type == "theme":
+        return f"theme{c.theme}{round(c.tint or 0, 2):+.2f}"
+    if c.type == "rgb" and c.rgb:
+        rgb = str(c.rgb).upper()[-6:]
+        return None if rgb == "FFFFFF" else rgb   # white = visually unfilled
+    if c.type == "indexed":
+        return f"idx{c.indexed}"
+    return None
+
+
+def _site_plan_legend(ws) -> dict:
+    """fill_key -> band label, read from the row-1 legend cells."""
+    legend = {}
+    for c in ws[1]:
+        v = c.value
+        if not isinstance(v, str):
+            continue
+        k = _fill_key(c)
+        if k is None:
+            continue
+        lab = v.strip()
+        low = lab.lower()
+        if low.startswith("new"):
+            legend[k] = ("launch", lab)
+        elif "exit" in low:
+            legend[k] = ("planned_exit", lab)
+        elif "risk" in low or "debate" in low:
+            legend[k] = ("risk", lab)
+    return legend
+
+
 def _parse_site_plan() -> list[dict]:
     """
-    Read Site Plan.xlsx (Sheet1) and return one dict per real site row.
-    Font colour FFFF0000 (red) marks already-closed sites.
+    Read Site Plan.xlsx and return one dict per real site row.
+    Red font marks closed sites; fills are decoded via the row-1 legend
+    (see _site_plan_legend and the colour rules in the loop below).
     Derives status from colour + dates: Closed / To be Closed / New Launch / Existing.
     """
     import math, openpyxl
     from datetime import datetime, date
 
     wb = openpyxl.load_workbook(SITE_PLAN_EXCEL, data_only=True)
-    ws = wb["Sheet1"]
+    ws, hdr = site_plan_sheet(wb)
     all_rows = list(ws.iter_rows(values_only=False))
 
-    # Row 2 (index 1) is the header row
-    headers = [c.value for c in all_rows[1]]
-    H = {h: i for i, h in enumerate(headers) if h}
+    headers = [c.value for c in all_rows[hdr - 1]]
+    H = {str(h).strip(): i for i, h in enumerate(headers) if h}
+    legend = _site_plan_legend(ws)
+    skipped: dict[str, list[str]] = {"do_not_use": [], "unrecognised_fill": [], "risk": []}
 
     today = date.today()
     records: list[dict] = []
@@ -1078,7 +1164,7 @@ def _parse_site_plan() -> list[dict]:
             return None
         return v
 
-    for row in all_rows[2:]:
+    for row in all_rows[hdr:]:
         loc_type_raw = row[H["Location"]].value if "Location" in H else None
         site_name    = row[H["Location: Name"]].value if "Location: Name" in H else None
 
@@ -1100,6 +1186,27 @@ def _parse_site_plan() -> list[dict]:
         except Exception:
             pass
         is_red = font_rgb == "FFFF0000"
+
+        # Planners' colour coding (2026-12-14, user directive):
+        #   red font                     -> closed
+        #   "DO NOT USE" in the name     -> excluded
+        #   fill in the row-1 legend     -> New <year> launch / Planned Exit / Risk
+        #   a fill NOT in the legend     -> ignored, and named in the log, so a
+        #                                   row nobody has classified can't
+        #                                   quietly enter the plan (e.g. the pink
+        #                                   'New ONT SIC' on the 2026-12 sheet)
+        #   Risk / Debate                -> ignored the same way: undecided
+        if "do not use" in site_name.lower():
+            skipped["do_not_use"].append(site_name)
+            continue
+        fk = _fill_key(name_cell)
+        band_kind, band_label = legend.get(fk, (None, None)) if fk else (None, None)
+        if fk and band_kind is None and not is_red:
+            skipped["unrecognised_fill"].append(f"{site_name} [{fk}]")
+            continue
+        if band_kind == "risk":
+            skipped["risk"].append(site_name)
+            continue
 
         dom_region  = row[H["Dom Region"]].value if "Dom Region" in H else None
         sqft        = row[H["Sq Footage (SB Utilized)"]].value if "Sq Footage (SB Utilized)" in H else None
@@ -1145,8 +1252,19 @@ def _parse_site_plan() -> list[dict]:
             "is_ftz":               is_ftz,
             "is_merchant_specific": merch_spec,
             "notes":                notes,
+            "plan_band":            band_label,
+            "planned_exit":         band_kind == "planned_exit",
+            # A sized placeholder ("D2C-centric 300k [GT]") rather than a real
+            # building. Counted in the plan (user directive 2026-12-14) but
+            # labelled. Real sites always have a digit straight after the dash
+            # (ONT-20, NA-5, "ONT-1 SC"); planners give placeholders a region
+            # stem and a letter (SOC-N1, WES-N1, MID-DG, MID-B2B/Ryze).
+            "is_placeholder":       _is_placeholder_code(airport),
         })
 
+    for why, names in skipped.items():
+        if names:
+            logger.info("Site Plan: skipped %d row(s) (%s): %s", len(names), why, "; ".join(names))
     return records
 
 
@@ -1235,6 +1353,8 @@ def build_site_forecast_from_plan() -> dict:
             "cuft":          s["cuft"],
             "airport":       s["airport_code"],
             "notes":         s["notes"],
+            "plan_band":     s.get("plan_band"),
+            "is_placeholder": s.get("is_placeholder", False),
         })
     launches.sort(key=lambda x: (x["open_date"] or "9999"))
 
@@ -1362,16 +1482,16 @@ def update_site_plan_row(site_name: str, fields: dict) -> bool:
     DATE_FIELDS = {"open_date", "close_date", "contractual_end_date", "launch_contract_date"}
 
     wb = openpyxl.load_workbook(str(SITE_PLAN_EXCEL), data_only=False)
-    ws = wb["Sheet1"]
+    ws, hdr = site_plan_sheet(wb)
     raw_rows = list(ws.iter_rows(values_only=False))
 
-    headers = [c.value for c in raw_rows[1]]
-    H      = {h: i   for i, h in enumerate(headers) if h}      # 0-indexed
-    col_1i = {h: i+1 for i, h in enumerate(headers) if h}      # 1-indexed
+    headers = [c.value for c in raw_rows[hdr - 1]]
+    H      = {str(h).strip(): i   for i, h in enumerate(headers) if h}      # 0-indexed
+    col_1i = {str(h).strip(): i+1 for i, h in enumerate(headers) if h}      # 1-indexed
 
-    # Locate target row (1-indexed, data starts at Excel row 3)
+    # Locate target row (data starts the row after the header)
     target = None
-    for row_idx, row in enumerate(raw_rows[2:], start=3):
+    for row_idx, row in enumerate(raw_rows[hdr:], start=hdr + 1):
         if "Location: Name" not in H:
             continue
         val = row[H["Location: Name"]].value
