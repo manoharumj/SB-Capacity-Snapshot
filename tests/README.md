@@ -18,3 +18,12 @@ Run from the repo root (no database or `data/` files needed):
 
 The SQL checks only catch a fix being reverted or edited away. They do not
 prove the query returns the right numbers; that needs a test database.
+
+
+## Chat agent (2026-12-18)
+
+Not bug pins like the files above: these cover the new `backend/chat_agent/` and `evals/` code before it ships.
+
+- `test_chat_tools.py` — every tool on a hand-built `ChatContext`: site resolution (code, name, case, Site Plan names like `CJ Logistics (PA: ABE-5)`), unknown and ambiguous sites return errors, invalid input returns `INVALID_JSON`, stale pipeline is excluded, snapshots round-trip and drop e-mails, DataFrames are accepted (a real crash found on the live data).
+- `test_chat_agent.py` — the streaming loop with a scripted fake client (no API cost): tool round-trip, request settings per model, refusals, the 8-round limit, and the invented-site-code check.
+- `test_chat_eval_scoring.py` — the eval scorers, since a scorer bug moves every score silently.

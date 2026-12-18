@@ -127,6 +127,8 @@ When `data_source == "excel"` and no live load is in flight, `get_payload()` kic
 | `frontend/js/alerts.js` / `alert_panel.js` | Capacity alert logic and alert panel rendering |
 | `frontend/js/brief.js` | Triggers `.docx` brief generation via `POST /api/generate-brief` (body: `{regions: [...]}`) |
 | `frontend/js/chat.js` | Claude-powered capacity chat agent; streams responses from `POST /api/chat`; renders lightweight markdown (bold, bullets) in-place during streaming |
+| `backend/chat_agent/` | The agent behind `POST /api/chat` (2026-12-18). `context.py`: `ChatContext`, one serialisable snapshot of what the tools read (`from_live()` cached 5 min; `save()`/`load()` for evals; merchant e-mails dropped; pipeline kept only for Active/Future freshness). `tools.py`: 8 read-only tools (`list_sites`, `get_site`, `get_region_summary`, `get_network_outlook`, `search_pipeline`, `get_inbound_wro`, `find_merchant`, `list_site_plan_events`), pydantic-validated, unknown sites return an error with close matches. `agent.py`: streaming manual tool loop; model `CHAT_MODEL` (default `claude-opus-5-5`), effort `CHAT_EFFORT` (default `medium`), server-side refusal fallbacks on, max 8 tool rounds, post-answer check that flags any site code not in the data, one JSONL line per request in `data/chat_logs/` (tools, tokens, $, latency). `PE_util_pct` is deliberately not exposed: in the payload it equals `product_cube_pct` on 68 of 74 sites, so it is not an independent metric |
+| `evals/` | Chat eval set (`chat_cases.py`, gold computed from a frozen snapshot), rule-based scorers (`scoring.py`), runner (`python -m evals.run_chat_eval`). Results table in `docs/EVALS.md` |
 | `frontend/js/admin_notes.js` | Admin notes UI: modal to create/edit/delete site/region/network annotations; calls `GET|POST|PUT|DELETE /api/admin/notes` |
 | `frontend/js/site_plan_admin.js` | Site Plan editor UI (Tools → Edit Site Plan): loads `Site Plan.xlsx` rows via `GET /api/admin/site-plan`, inline-edits fields (open/close dates, sq ft, status, region, notes), persists via `POST /api/admin/site-plan/update` which also rebuilds `site_forecast.json` |
 | `frontend/index.html` | Single-page app shell |
@@ -191,7 +193,8 @@ Other notable API endpoints (not reflected by a dedicated file):
 - `GET /api/excel-diagnostics` — per-sheet row count + latest date for `fallback.xlsx`; frontend "Data Freshness" panel
 - `POST /api/send-alert-email` — sends HTML alert digest to `ALERT_RECIPIENTS` via smtplib
 - `GET|POST|PUT|DELETE /api/admin/notes` — CRUD for persistent admin annotations (see `backend/admin_notes.py`)
-- `POST /api/chat` — streams a Claude response grounded in the live dashboard payload + pipeline + planning data + admin notes; requires `ANTHROPIC_API_KEY` in `.env`; uses `claude-haiku-4-5-20251001`
+- `POST /api/chat` — streams a Claude answer built from tool calls over the dashboard data (`backend/chat_agent/`); request/response contract with `chat.js` unchanged (text history in, plain text chunks out); requires `ANTHROPIC_API_KEY` in `.env`. `CHAT_ENGINE=legacy` restores the old path (whole dashboard in one system prompt, `claude-haiku-4-5-20251001`), kept for eval comparison
+- `GET /api/chat/eval-snapshot` — writes `data/chat_eval/snapshot_<date>.json`, the frozen data the eval runs against
 - `GET /api/accuracy/snapshot` — manually trigger a forecast accuracy snapshot
 - `GET /api/accuracy/backfill?weeks_back=N` — retroactively compute accuracy from existing history (idempotent, cap 104 weeks)
 - `GET /api/accuracy/data` — return per-site accuracy metrics from `data/accuracy.xlsx`
@@ -200,7 +203,7 @@ Other notable API endpoints (not reflected by a dedicated file):
 - `GET /api/user-history` — per-merchant inventory grain (UserId × Site × Date × TypeId, last 14 days); split out of `/api/all` and lazy-fetched by the frontend after main paint to keep initial render fast. Pre-compresses the response body and caches the gzipped bytes (so warm hits don't re-gzip ~200 MB on every request); falls back to raw bytes if `Accept-Encoding` doesn't include gzip.
 - `GET /api/unit-forecast-merchant` — per-merchant unit forecast (Date × FC × UserID grain) from Analytics DB; lazy-fetched, Excel-first cache, 12h staleness window. Used for per-merchant outbound attribution and churn-aware planning. Returns `source: "excel_cache"` / `"analytics_db_seed"` / `"unavailable"`.
 - `GET /api/hist-seasonality` — combined per-(UserId, FC, MonthStart) inbound + outbound history (last 12 months) used to derive gas-tank seasonality multipliers. Excel-first with background DB refresh; returns `source: "excel_cache"` / `"live_db_seed"` / `"excel_fallback"` / `"no_data"`. Backed by `hist_inbound.sql` + `hist_outbound.sql`.
-- `GET /api/chat/refresh-context` — force-rebuilds the chat system prompt context (clears cached payload snapshot used by `/api/chat`)
+- `GET /api/chat/refresh-context` — clears both chat caches (the agent's `ChatContext` and the legacy prompt) so the next message rebuilds them
 - `GET /api/admin/site-plan` — loads all `Site Plan.xlsx` rows as JSON for the Site Plan editor UI
 - `POST /api/admin/site-plan/update` — patches a single site's fields in `Site Plan.xlsx` and triggers `site_forecast.json` rebuild (this and the GET above are the only endpoints that mutate `Site Plan.xlsx`)
 
@@ -247,6 +250,7 @@ Most keys are read by `backend/config.py` via pydantic-settings (uppercase in `.
 | `CACHE_TTL_MINUTES` | In-memory cache TTL (default: `60`) |
 | `APP_HOST` / `APP_PORT` | Uvicorn bind (defaults: `127.0.0.1` / `8000`) |
 | `ANTHROPIC_API_KEY` | Required for `POST /api/chat`; install `anthropic>=0.40.0` (`pip install anthropic`) |
+| `CHAT_MODEL` / `CHAT_EFFORT` / `CHAT_ENGINE` | Chat agent model (default `claude-opus-5-5`), effort (default `medium`), and `legacy` to switch back to the old prompt-stuffing chat |
 
 **Replit migration env vars** (only needed when `PBI_CLIENT_ID` is set; switches `db.py` to query a Power BI semantic model via `executeQueries` instead of ODBC, for headless environments where `ActiveDirectoryInteractive` auth can't open a browser):
 

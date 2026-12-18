@@ -7,6 +7,7 @@ Run locally with:
 """
 
 import logging
+import os
 import traceback
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -3762,7 +3763,26 @@ def chat_refresh_context():
     """Force-invalidate the chat system prompt cache so the next message rebuilds it."""
     _chat_prompt_cache["prompt"] = None
     _chat_prompt_cache["built_at"] = 0.0
+    from backend.chat_agent.context import clear_live_cache
+    clear_live_cache()
     return {"status": "ok", "message": "Chat context cache cleared — will rebuild on next message."}
+
+
+@app.get("/api/chat/eval-snapshot", tags=["chat"])
+def chat_eval_snapshot():
+    """Freeze the chat agent's current data to data/chat_eval/snapshot_<date>.json.
+
+    Evals run against a frozen snapshot so their gold answers do not move when
+    the data refreshes. Run this once from the live server, then point
+    `python -m evals.run_chat_eval --snapshot` at the file.
+    """
+    from backend.chat_agent.context import ChatContext, clear_live_cache
+    clear_live_cache()
+    ctx = ChatContext.from_live()
+    out = Path(__file__).parent.parent / "data" / "chat_eval" / f"snapshot_{datetime.now():%Y-%m-%d}.json"
+    ctx.save(out)
+    return {"status": "ok", "path": str(out), "sites": len(ctx.sites), "pipeline_rows": len(ctx.pipeline),
+            "wro_rows": len(ctx.inbound_wro), "has_planning": bool(ctx.planning.get("sites"))}
 
 
 @app.post("/api/chat", tags=["chat"])
@@ -3776,6 +3796,13 @@ def chat_endpoint(req: ChatRequest):
         import anthropic as _anthropic
     except ImportError:
         raise HTTPException(status_code=501, detail="anthropic package not installed. Run: pip install anthropic>=0.40.0")
+
+    # CHAT_ENGINE=legacy restores the old single prompt with the whole dashboard in it.
+    if os.getenv("CHAT_ENGINE", "agent").lower() != "legacy":
+        from backend.chat_agent.agent import CapacityAgent
+        from backend.chat_agent.context import ChatContext
+        agent = CapacityAgent(ChatContext.from_live)
+        return StreamingResponse(agent.stream(req.messages), media_type="text/plain; charset=utf-8")
 
     system_prompt = _get_cached_system_prompt()
 
