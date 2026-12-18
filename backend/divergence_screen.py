@@ -549,7 +549,10 @@ def _book_evidence(book: pd.DataFrame | None, idx) -> pd.DataFrame:
     ev = pd.DataFrame({
         "Booked WRO PE": grp["_pe"].sum(),
         "Open WROs": grp["WroId"].nunique() if "WroId" in b.columns else grp.size(),
-        "Past-Due WRO PE": grp["_overdue_pe"].sum(),
+        # min_count=1: a plain .sum() turns an all-NA group into 0.0, which
+        # undid the NA above and still read "nothing is past due" on the sheet
+        # path (found by tests/test_divergence_screen.py, 2026-12-18).
+        "Past-Due WRO PE": grp["_overdue_pe"].sum(min_count=1),
         "Oldest WRO ETA": grp["_eta"].min(),
     })
     ev["WroIds"] = (grp["WroId"].apply(

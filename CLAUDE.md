@@ -27,7 +27,7 @@ http://127.0.0.1:8000/docs
 GET http://127.0.0.1:8000/api/refresh
 ```
 
-No test suite or linter is configured.
+Regression tests live in `tests/` (no DB or `data/` needed): `pip install -r requirements-dev.txt`, then `python -m pytest`. Each test pins a bug that already reached a build; see `tests/README.md`. No linter is configured.
 
 **Note**: `data/` is gitignored. The app will start without it but will return errors until `data/fallback.xlsx` exists. Run `python -m backend.build_fallback` (requires DB access) to populate it, or copy from a colleague's machine.
 
